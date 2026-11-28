@@ -7,7 +7,7 @@ Quantaureum is a post-quantum Layer 1 blockchain written in Go. It is an indepen
 | Network | Chain ID | Status |
 |---|---|---|
 | Mainnet | 1668 | Running, maintainer-operated validators only. No public staking, no exchange listing, no independent validators. Not a public launch. |
-| Testnet | 1669 | Not currently running. RPC, explorer and faucet endpoints have returned 502 since 2026-11-12. Do not rely on it for integration until this row says Open. |
+| Testnet | 1669 | Not currently running: the RPC, explorer and faucet endpoints are all offline (HTTP 502 / connection timeout as of 2026-11-28). Do not rely on it for integration until this row says Open. |
 
 Mainnet parameters exist in code and the maintainer runs nodes against them to validate sync and state-root behaviour. That is not a launch. A public mainnet launch will be announced in this README, in Releases, and on the website at the same time, with a block explorer and a validator list.
 
