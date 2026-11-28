@@ -60,7 +60,8 @@ replace (
 )
 
 // Core module dependencies:
-// - pgregory.net/rapid: Property-based testing library (used for all property tests)
-// - github.com/cloudflare/circl: Post-quantum cryptography (Dilithium signatures)
-// - golang.org/x/crypto: Standard cryptographic primitives (scrypt, blake2b, etc.)
-// - github.com/spf13/cobra: CLI framework for qauctl and qaud commands
+// - github.com/cloudflare/circl: Post-quantum cryptography (Dilithium3 / ML-DSA-65, Kyber768 / ML-KEM-768)
+// - golang.org/x/crypto: Standard cryptographic primitives (scrypt, blake2b)
+// - github.com/spf13/cobra: CLI framework for qauctl and qaud
+// - github.com/consensys/gnark: ZK proof circuits (quantum/, qzkp/, pedersen/)
+// - github.com/jchv/go-webview2: Windows desktop wallet GUI (separate module planned)
