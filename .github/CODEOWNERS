@@ -1,0 +1,8 @@
+# Consensus, crypto and RPC changes require maintainer review
+/consensus/   @Quantaureum
+/crypto/      @Quantaureum
+/rpc/         @Quantaureum
+/params/      @Quantaureum
+/p2p/         @Quantaureum
+/.github/     @Quantaureum
+go.mod        @Quantaureum
