@@ -75,7 +75,7 @@ func TestREG03_ClockRollbackStillYieldsPositiveBound(t *testing.T) {
 func TestREG03_OverLimitClaimDoesNotPoisonOtherPeers(t *testing.T) {
 	s := newREG03Syncer(t, -1200, time.Minute, 12*time.Second)
 
-	s.HandleStatusMessage(&p2p.StatusMessage{NetworkID: 1668, BestHeight: 1 << 40}, p2p.PeerID("attacker"))
+	s.HandleStatusMessage(&p2p.StatusMessage{NetworkID: 1668, BestHeight: 1 << 40}, p2p.PeerID("attacker"), false)
 	if s.IsSyncing() {
 		t.Fatal("an implausible claim alone must not enable the sync/production gate")
 	}
@@ -86,7 +86,7 @@ func TestREG03_OverLimitClaimDoesNotPoisonOtherPeers(t *testing.T) {
 		t.Fatal("an implausible claim must not be recorded as a peer height")
 	}
 
-	s.HandleStatusMessage(&p2p.StatusMessage{NetworkID: 1668, BestHeight: 100}, p2p.PeerID("honest"))
+	s.HandleStatusMessage(&p2p.StatusMessage{NetworkID: 1668, BestHeight: 100}, p2p.PeerID("honest"), true)
 	if !s.IsSyncing() {
 		t.Fatal("a credible peer height must still enable sync mode")
 	}
@@ -94,7 +94,7 @@ func TestREG03_OverLimitClaimDoesNotPoisonOtherPeers(t *testing.T) {
 		t.Fatalf("highestKnown=%d want 100", s.highestKnown)
 	}
 
-	s.HandleStatusMessage(&p2p.StatusMessage{NetworkID: 1668, BestHeight: 1 << 40}, p2p.PeerID("attacker2"))
+	s.HandleStatusMessage(&p2p.StatusMessage{NetworkID: 1668, BestHeight: 1 << 40}, p2p.PeerID("attacker2"), false)
 	if len(s.peerHeights) != 1 {
 		t.Fatalf("an over-limit claim must not add a peer height, got %d entries", len(s.peerHeights))
 	}

@@ -348,6 +348,15 @@ type PeerMessage struct {
 	From    PeerID
 	Type    uint8 // Message type (e.g., MsgTypeTSSRound1Commit)
 	Payload []byte
+	// Authenticated reports whether the sender proved ownership of the
+	// identity it claims in the payload. Only the status path sets it: the
+	// host verifies the status frame's Dilithium3 signature (and its V2
+	// freshness/session-nonce controls) before forwarding, and the syncer
+	// uses it to decide whether the advertised BestHeight may drive the sync
+	// state machine. AUDIT FIX (qau.p2p/statusch-unauthenticated-forward-
+	// height-drive, qau.node/syncer-status-consumer-unauthenticated-height-
+	// drive): an unsigned status must not be able to push the node forward.
+	Authenticated bool
 }
 
 // BlockRequest requests blocks by height or hash

@@ -3693,7 +3693,18 @@ func (s *Syncer) HandleBlockResponse(resp *p2p.BlockResponse) error {
 // track per-peer heights. highestKnown is recomputed as the max of our own
 // currentHeight and all peers' latest advertised heights, so it decays when a
 // peer is reset and re-advertises a lower height.
-func (s *Syncer) HandleStatusMessage(status *p2p.StatusMessage, from p2p.PeerID) {
+//
+// AUTHENTICATION (AUDIT FIX qau.p2p/statusch-unauthenticated-forward-height-
+// drive + qau.node/syncer-status-consumer-unauthenticated-height-drive):
+// authenticated reports whether the p2p host verified the frame's Dilithium3
+// signature and identity binding before forwarding it. An UNAUTHENTICATED
+// frame may confirm that a peer is present and may report a height at or
+// below our own (harmless bookkeeping), but it must NOT move highestKnown
+// forward, must not enable sync mode, and must not trigger block requests:
+// otherwise any connected peer can drive the sync state machine with a
+// plausible-but-forged height. Forward sync authority belongs to peers that
+// proved the identity they advertise.
+func (s *Syncer) HandleStatusMessage(status *p2p.StatusMessage, from p2p.PeerID, authenticated bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -3704,8 +3715,8 @@ func (s *Syncer) HandleStatusMessage(status *p2p.StatusMessage, from p2p.PeerID)
 		return
 	}
 
-	syncLog.Info("HandleStatusMessage: peer=%s peerNetworkID=%d, ourNetworkID=%d, peerHeight=%d, ourHeight=%d, ourHighestKnown=%d, peerGenesisHash=%x",
-		from.String()[:min(len(from.String()), 16)], status.NetworkID, s.networkID, status.BestHeight, s.currentHeight, s.highestKnown, status.GenesisHash[:8])
+	syncLog.Info("HandleStatusMessage: peer=%s authenticated=%v peerNetworkID=%d, ourNetworkID=%d, peerHeight=%d, ourHeight=%d, ourHighestKnown=%d, peerGenesisHash=%x",
+		from.String()[:min(len(from.String()), 16)], authenticated, status.NetworkID, s.networkID, status.BestHeight, s.currentHeight, s.highestKnown, status.GenesisHash[:8])
 
 	if status.NetworkID != s.networkID {
 		syncLog.Info("Ignoring status from peer with wrong NetworkID: got %d, want %d",
@@ -3745,6 +3756,16 @@ func (s *Syncer) HandleStatusMessage(status *p2p.StatusMessage, from p2p.PeerID)
 	// This unblocks waitForInitialSync so it no longer falls into genesis-
 	// producer mode when peers are connected but slow to advertise height.
 	s.peerStatusReceived = true
+
+	// AUDIT FIX: an unauthenticated frame may only confirm presence and
+	// report a height we have already reached. Anything that would move the
+	// node forward (highestKnown growth, sync-mode entry, bulk block
+	// requests, genesis resync) requires a host-verified (signed) status.
+	if !authenticated && status.BestHeight > s.currentHeight {
+		syncLog.Warn("HandleStatusMessage: unauthenticated peer %s advertised forward height %d (ours %d) — height not adopted; "+
+			"forward sync requires a signature-verified status", from, status.BestHeight, s.currentHeight)
+		return
+	}
 
 	// AUDIT run-4 REG-03 (ported from node 8245a07): set before the
 	// plausibility check so a status that is merely over-limit still proves a

@@ -12,6 +12,11 @@ import (
 // reach statusCh so cold-start sync is not blocked waiting for a signed
 // validator status. The validator→PeerID mapping, however, stays gated by
 // verification (the H-01 anti-hijack invariant).
+//
+// AUDIT FIX (qau.p2p/statusch-unauthenticated-forward-height-drive): the
+// forwarded PeerMessage now carries the verification result. Forwarding is
+// still unconditional (REG-01), but the syncer uses Authenticated to refuse
+// forward height drives from unsigned/forged frames.
 func TestREG01_HeightForwardedWhileMappingStaysVerified(t *testing.T) {
 	h := &Host{
 		statusCh:         make(chan PeerMessage, 8),
@@ -24,6 +29,9 @@ func TestREG01_HeightForwardedWhileMappingStaysVerified(t *testing.T) {
 	h.handleBaseProtocol(&Message{Type: MsgTypeStatus, From: PeerID("peer-unsigned"), Payload: unsignedPayload})
 	if len(h.statusCh) != 1 {
 		t.Fatalf("unsigned status must still be forwarded as a height hint, got %d entries", len(h.statusCh))
+	}
+	if pm := <-h.statusCh; pm.Authenticated {
+		t.Fatal("an unsigned status must be forwarded with Authenticated=false")
 	}
 	if len(h.validatorPeerMap) != 0 {
 		t.Fatal("unsigned status must not create a validator mapping")
@@ -44,8 +52,11 @@ func TestREG01_HeightForwardedWhileMappingStaysVerified(t *testing.T) {
 		ValidatorSignature: []byte{0x01, 0x02, 0x03},
 	})
 	h.handleBaseProtocol(&Message{Type: MsgTypeStatus, From: PeerID("peer-forged"), Payload: forgedPayload})
-	if len(h.statusCh) != 2 {
+	if len(h.statusCh) != 1 {
 		t.Fatalf("forged status must still be forwarded as a height hint, got %d entries", len(h.statusCh))
+	}
+	if pm := <-h.statusCh; pm.Authenticated {
+		t.Fatal("a forged signature must be forwarded with Authenticated=false")
 	}
 	if _, ok := h.validatorPeerMap[forgedAddr]; ok {
 		t.Fatal("forged status must not register a validator mapping")
@@ -68,8 +79,11 @@ func TestREG01_HeightForwardedWhileMappingStaysVerified(t *testing.T) {
 	validPayload := EncodeStatusMessage(valid)
 	validPeer := PeerID("peer-valid")
 	h.handleBaseProtocol(&Message{Type: MsgTypeStatus, From: validPeer, Payload: validPayload})
-	if len(h.statusCh) != 3 {
+	if len(h.statusCh) != 1 {
 		t.Fatalf("validly signed status must be forwarded, got %d entries", len(h.statusCh))
+	}
+	if pm := <-h.statusCh; !pm.Authenticated {
+		t.Fatal("a validly signed status must be forwarded with Authenticated=true")
 	}
 	if got := h.validatorPeerMap[forgedAddr]; got != validPeer {
 		t.Fatalf("validly signed status must register the mapping: got %q want %q", got, validPeer)

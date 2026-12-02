@@ -9616,7 +9616,7 @@ func (n *Node) statusProcessingLoop() {
 						nodeLog.Error("statusProcessingLoop: message panic recovered: %v", r)
 					}
 				}()
-				n.handleIncomingStatus(pm.Payload, pm.From)
+				n.handleIncomingStatus(pm.Payload, pm.From, pm.Authenticated)
 			}()
 		}
 	}
@@ -10143,7 +10143,7 @@ func (n *Node) parseAttestation(data []byte) (*consensus.Attestation, error) {
 }
 
 // handleIncomingStatus handles an incoming status message from a peer
-func (n *Node) handleIncomingStatus(data []byte, from p2p.PeerID) {
+func (n *Node) handleIncomingStatus(data []byte, from p2p.PeerID, authenticated bool) {
 	nodeLog.Info("Received status message, data_len=%d", len(data))
 
 	status, err := p2p.DecodeStatusMessage(data)
@@ -10152,10 +10152,10 @@ func (n *Node) handleIncomingStatus(data []byte, from p2p.PeerID) {
 		return
 	}
 
-	nodeLog.Info("Peer status: height=%d, network=%d", status.BestHeight, status.NetworkID)
+	nodeLog.Info("Peer status: height=%d, network=%d, authenticated=%v", status.BestHeight, status.NetworkID, authenticated)
 
 	if n.syncer != nil {
-		n.syncer.HandleStatusMessage(status, from)
+		n.syncer.HandleStatusMessage(status, from, authenticated)
 	} else {
 		nodeLog.Warn("handleIncomingStatus: syncer is nil!")
 	}

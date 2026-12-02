@@ -31,7 +31,7 @@ func TestH02_HandleStatusMessageRejectsImplausibleHeight(t *testing.T) {
 	s.HandleStatusMessage(&p2p.StatusMessage{
 		NetworkID:  1668,
 		BestHeight: 1 << 40,
-	}, p2p.PeerID("attacker"))
+	}, p2p.PeerID("attacker"), false)
 	if s.IsSyncing() {
 		t.Fatal("implausible height must not enable the sync/production gate")
 	}
@@ -39,7 +39,7 @@ func TestH02_HandleStatusMessageRejectsImplausibleHeight(t *testing.T) {
 	s.HandleStatusMessage(&p2p.StatusMessage{
 		NetworkID:  1668,
 		BestHeight: 100,
-	}, p2p.PeerID("honest"))
+	}, p2p.PeerID("honest"), true)
 	if !s.IsSyncing() {
 		t.Fatal("credible height must still enable sync mode")
 	}
