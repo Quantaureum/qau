@@ -25,44 +25,45 @@ func newL09Provider() *l09Provider {
 	}
 }
 
-// AUDIT L-09: with the activation value left at 0 the gate is inert — the
-// wired elector must elect exactly the same sequencer as an untouched one
-// (i.e. "inactive behavior is identical to current behavior").
-func TestL09_MinVRFEpochZeroMatchesUnwiredBehavior(t *testing.T) {
-	bare := NewQPOSSequencerElector(newL09Provider())
-	wired := NewQPOSSequencerElector(newL09Provider())
-	wired.SetMinVRFEpoch(0)
+// AUDIT FIX (node/rollup-minvrfepoch-zero): the zero value is no longer an
+// implicit "gate off". A default-constructed elector (minVRFEpoch == 0) must
+// FAIL CLOSED on a zero seed for every epoch instead of falling back to the
+// publicly predictable keccak256(epoch) % n index.
+func TestL09_DefaultFailsClosedOnZeroSeed(t *testing.T) {
+	e := NewQPOSSequencerElector(newL09Provider())
 
 	for _, epoch := range []uint64{0, 1, 7, 1000000} {
-		want, err := bare.GetCurrentSequencer(epoch)
-		if err != nil {
-			t.Fatalf("unwired elector failed for epoch %d: %v", epoch, err)
+		if _, err := e.GetCurrentSequencer(epoch); !errors.Is(err, ErrVRFSeedNotAvailable) {
+			t.Fatalf("epoch %d: default (0 = from genesis) must defer election on a zero seed, got %v", epoch, err)
 		}
-		got, err := wired.GetCurrentSequencer(epoch)
-		if err != nil {
-			t.Fatalf("epoch %d: activation 0 must not defer election: %v", epoch, err)
-		}
-		if got != want {
-			t.Fatalf("epoch %d: activation 0 changed the elected sequencer: got %x want %x", epoch, got, want)
-		}
-
-		wantNext, err := bare.GetNextSequencer(epoch)
-		if err != nil {
-			t.Fatalf("unwired elector failed for next epoch %d: %v", epoch, err)
-		}
-		gotNext, err := wired.GetNextSequencer(epoch)
-		if err != nil {
-			t.Fatalf("next epoch %d: activation 0 must not defer election: %v", epoch, err)
-		}
-		if gotNext != wantNext {
-			t.Fatalf("next epoch %d: activation 0 changed the elected sequencer: got %x want %x", epoch, gotNext, wantNext)
+		if _, err := e.GetNextSequencer(epoch); !errors.Is(err, ErrVRFSeedNotAvailable) {
+			t.Fatalf("next epoch %d: default (0 = from genesis) must defer election on a zero seed, got %v", epoch, err)
 		}
 	}
 }
 
-// AUDIT L-09: with a positive activation the gate actually fires (proving the
-// wiring is functional, not dead code), while epochs below the threshold keep
-// the bootstrap fallback.
+// AUDIT FIX: the legacy unbounded fallback is available only through the
+// explicit MinVRFEpochDisabled sentinel, and it elects exactly the pre-audit
+// keccak256(epoch) index.
+func TestL09_MinVRFEpochDisabledRestoresLegacyFallback(t *testing.T) {
+	e := NewQPOSSequencerElector(newL09Provider())
+	e.SetMinVRFEpoch(MinVRFEpochDisabled)
+
+	addrs := e.getValidators()
+	for _, epoch := range []uint64{0, 1, 7, 1000000} {
+		got, err := e.GetCurrentSequencer(epoch)
+		if err != nil {
+			t.Fatalf("epoch %d: disabled sentinel must elect via the legacy fallback, got %v", epoch, err)
+		}
+		want := addrs[computeSequencerIndex(epoch, types.Hash{}, len(addrs))]
+		if got != want {
+			t.Fatalf("epoch %d: legacy fallback sequencer = %x, want %x", epoch, got, want)
+		}
+	}
+}
+
+// AUDIT L-09: with a positive activation the gate fires at/above the
+// threshold, while epochs below it keep the bootstrap fallback.
 func TestL09_MinVRFEpochPositiveDefersElection(t *testing.T) {
 	e := NewQPOSSequencerElector(newL09Provider())
 	e.SetMinVRFEpoch(1)

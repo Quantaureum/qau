@@ -37,7 +37,7 @@ func TestRLLP_R5_04_DifferentSeedsProduceDifferentSequencers(t *testing.T) {
 	indices := make(map[int]bool)
 	for _, seed := range seeds {
 		provider := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seed}
-		elector := NewQPOSSequencerElector(provider)
+		elector := newLegacyBootstrapElector(provider)
 		seq, err := elector.GetCurrentSequencer(epoch)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -69,7 +69,7 @@ func TestRLLP_R5_04_SameSeedIsDeterministic(t *testing.T) {
 	epoch := uint64(7)
 
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seed}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	seq1, err := elector.GetCurrentSequencer(epoch)
 	if err != nil {
@@ -85,7 +85,7 @@ func TestRLLP_R5_04_SameSeedIsDeterministic(t *testing.T) {
 	}
 
 	// A second elector instance with the same provider state must agree.
-	elector2 := NewQPOSSequencerElector(provider)
+	elector2 := newLegacyBootstrapElector(provider)
 	seq3, err := elector2.GetCurrentSequencer(epoch)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -103,7 +103,7 @@ func TestRLLP_R5_04_SameSeedIsDeterministic(t *testing.T) {
 func TestRLLP_R5_04_BootstrapSeedFallbackHashMixed(t *testing.T) {
 	addrs := makeTestValidatorAddrs(7)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0, seed: types.Hash{}}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	for epoch := uint64(0); epoch < 20; epoch++ {
 		seq, err := elector.GetCurrentSequencer(epoch)
@@ -136,7 +136,7 @@ func TestRLLP_R5_04_NextSequencerUsesSameSeedButDifferentEpoch(t *testing.T) {
 	addrs := makeTestValidatorAddrs(5)
 	seed := types.Hash{0x01, 0x02, 0x03}
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0, seed: seed}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	current, err := elector.GetCurrentSequencer(0)
 	if err != nil {
@@ -168,7 +168,7 @@ func TestRLLP_R5_04_SequenceNotEqualEpochModulo(t *testing.T) {
 	addrs := makeTestValidatorAddrs(5)
 	seed := types.Hash{0xDE, 0xAD, 0xBE, 0xEF}
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0, seed: seed}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	matches := 0
 	const numEpochs = 20
@@ -200,7 +200,7 @@ func TestRLLP_R5_04_GetEpochSeedDelegatedToProvider(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	seed := types.Hash{0x77}
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0, seed: seed}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	// The elector should call provider.GetEpochSeed(epoch) and use the result.
 	gotSeed := elector.getEpochSeed(0)
@@ -223,7 +223,7 @@ func TestRLLP_R5_04_GetEpochSeedDelegatedToProvider(t *testing.T) {
 // (or one that returns zero seed) does not panic and falls back to the
 // hash-mixed bootstrap mode.
 func TestRLLP_R5_04_NilProviderReturnsZeroSeed(t *testing.T) {
-	elector := NewQPOSSequencerElector(nil)
+	elector := newLegacyBootstrapElector(nil)
 	seed := elector.getEpochSeed(0)
 	if seed != (types.Hash{}) {
 		t.Errorf("nil provider should return zero seed, got %x", seed[:4])
@@ -265,8 +265,8 @@ func TestRLLP_R5_04_SeedBreaksPredictability(t *testing.T) {
 
 	p1 := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seed1}
 	p2 := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seed2}
-	e1 := NewQPOSSequencerElector(p1)
-	e2 := NewQPOSSequencerElector(p2)
+	e1 := newLegacyBootstrapElector(p1)
+	e2 := newLegacyBootstrapElector(p2)
 
 	seq1, err := e1.GetCurrentSequencer(epoch)
 	if err != nil {

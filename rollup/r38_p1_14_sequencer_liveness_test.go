@@ -49,6 +49,11 @@ func TestR38P1_14_RecordBatchReceived_ProductionWiring(t *testing.T) {
 
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
+	// AUDIT (node/rollup-minvrfepoch-zero): the default gate now fails
+	// closed on a zero seed. This test exercises the production liveness
+	// wiring, so give the provider the non-zero seed a live chain supplies
+	// instead of opting into the legacy fallback.
+	provider.seed = types.Hash{0x01}
 	elector := NewQPOSSequencerElector(provider)
 
 	engine, err := NewRollupEngine(cfg)

@@ -246,11 +246,13 @@ type Config struct {
 	TxChainIDEnforcementActivationEpoch uint64 `json:"txChainIDEnforcementActivationEpoch,omitempty"`
 	// RollupMinVRFEpochActivation is the first rollup epoch at which a
 	// zero-hash VRF epoch seed refuses sequencer election (P3-RL-05, audit
-	// L-09). 0 / unset = gate inactive: the legacy bootstrap fallback
-	// (keccak256(epoch) % n) stays in effect. Activation changes sequencer
-	// election, so it MUST be identical on every node of the rollup network;
-	// the activation epoch itself is a governance decision (pending) — this
-	// field only carries it.
+	// L-09). 0 / unset = effective from genesis: a zero seed is fail-closed
+	// and the predictable keccak256(epoch) % n bootstrap fallback is no
+	// longer unbounded. Set to 18446744073709551615 (math.MaxUint64, the
+	// rollup.MinVRFEpochDisabled sentinel) to explicitly restore the legacy
+	// unbounded fallback. Activation changes sequencer election, so it MUST
+	// be identical on every node of the rollup network; a nonzero bootstrap
+	// window is a governance decision — this field carries it.
 	RollupMinVRFEpochActivation uint64 `json:"rollupMinVRFEpochActivation,omitempty"`
 	// VRFProofEnforcementActivationEpoch is an optional independent override
 	// for the epoch at which VRF proof enforcement activates (audit H-04 /

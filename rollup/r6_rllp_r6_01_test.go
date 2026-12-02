@@ -29,7 +29,7 @@ func TestRLLP_R6_01_NotRawEpochModulo(t *testing.T) {
 	addrs := makeTestValidatorAddrs(7)
 	seed := types.Hash{0xAA, 0xBB, 0xCC, 0xDD}
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0, seed: seed}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	const numEpochs = 30
 	rawMatches := 0
@@ -68,7 +68,7 @@ func TestRLLP_R6_01_VRFSeedBreaksPredictability(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		seed := types.Hash{byte(i + 1)}
 		provider := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seed}
-		elector := NewQPOSSequencerElector(provider)
+		elector := newLegacyBootstrapElector(provider)
 		seq, err := elector.GetCurrentSequencer(epoch)
 		if err != nil {
 			t.Fatalf("seed %d: unexpected error: %v", i, err)
@@ -100,8 +100,8 @@ func TestRLLP_R6_01_AttackerCannotPredictNextEpoch(t *testing.T) {
 	providerA := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seedA}
 	providerB := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seedB}
 
-	electorA := NewQPOSSequencerElector(providerA)
-	electorB := NewQPOSSequencerElector(providerB)
+	electorA := newLegacyBootstrapElector(providerA)
+	electorB := newLegacyBootstrapElector(providerB)
 
 	nextA, err := electorA.GetNextSequencer(epoch)
 	if err != nil {
@@ -135,7 +135,7 @@ func TestRLLP_R6_01_AttackerCannotPredictNextEpoch(t *testing.T) {
 func TestRLLP_R6_01_BootstrapFallbackStillHashMixed(t *testing.T) {
 	addrs := makeTestValidatorAddrs(7)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0, seed: types.Hash{}}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	const numEpochs = 20
 	rawModMatches := 0
@@ -178,9 +178,9 @@ func TestRLLP_R6_01_ElectionDeterministicForSameSeed(t *testing.T) {
 
 	// Three independent elector instances with the same provider state.
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: epoch, seed: seed}
-	elector1 := NewQPOSSequencerElector(provider)
-	elector2 := NewQPOSSequencerElector(provider)
-	elector3 := NewQPOSSequencerElector(provider)
+	elector1 := newLegacyBootstrapElector(provider)
+	elector2 := newLegacyBootstrapElector(provider)
+	elector3 := newLegacyBootstrapElector(provider)
 
 	seq1, err := elector1.GetCurrentSequencer(epoch)
 	if err != nil {

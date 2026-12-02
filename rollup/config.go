@@ -74,10 +74,12 @@ type RollupConfig struct {
 	// epoch seed REFUSES sequencer election (P3-RL-05): at/above this epoch
 	// GetCurrentSequencer/GetNextSequencer return ErrVRFSeedNotAvailable
 	// instead of the predictable keccak256(epoch) % n bootstrap fallback.
-	// 0 (default) = inactive, election stays byte-identical to the legacy
-	// behavior. Activation changes sequencer election, so it MUST be
-	// identical on every node of the rollup network; the epoch itself is a
-	// governance decision — this field carries it, it does not pick a value.
+	// 0 (default) = effective from genesis: the predictable fallback is
+	// fail-closed, not unbounded. Set to rollup.MinVRFEpochDisabled
+	// (max uint64) to explicitly opt into the legacy unbounded fallback.
+	// Activation changes sequencer election, so it MUST be identical on
+	// every node of the rollup network; the epoch is a governance decision
+	// — this field carries it, it does not pick a value.
 	MinVRFEpochActivation uint64
 	// RLLP- (2026-07-16): L2 bridge address that users send withdrawal
 	// transactions to (tx.To == BridgeAddress && tx.Value > 0). When set,
