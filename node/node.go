@@ -8314,12 +8314,29 @@ func (n *Node) graphqlHandlerConfig(addr string) *graphql.HandlerConfig {
 	} else {
 		nodeLog.Warn("GraphQL: invalid trusted-proxy configuration, forwarded headers will be ignored: %v", err)
 	}
-	if !isNonLoopbackAddr(addr) {
-		return cfg
-	}
+	// AUDIT FIX (qau.graphql/loopback-listener-ignores-api-key): the operator
+	// API key applies to EVERY listener, loopback included. A loopback bind
+	// is an exposure choice, not an authentication mode: the endpoint can be
+	// reached through a local reverse proxy or by any process on the host.
+	// Previously the loopback early-return skipped QAU_GRAPHQL_API_KEY, so an
+	// operator who set the documented key still got 401 on the default bind
+	// while the same key worked after rebinding to a non-loopback address.
 	if key := os.Getenv("QAU_GRAPHQL_API_KEY"); key != "" {
 		cfg.APIKey = key
-		nodeLog.Info("GraphQL: API-key authentication enabled for non-loopback listener %s", addr)
+		nodeLog.Info("GraphQL: API-key authentication enabled on %s", addr)
+		return cfg
+	}
+	if !isNonLoopbackAddr(addr) {
+		// Shipped default: loopback listener with no key configured. The
+		// handler fails closed when no credentials exist, which left the
+		// default endpoint unusable (every request 401). Make the local-only
+		// posture explicit instead of accidental: authentication is disabled
+		// for the loopback endpoint with a loud warning, and the handler
+		// still rejects mutation operations in auth-disabled mode (read-only).
+		cfg.AuthDisabled = true
+		nodeLog.Warn("SECURITY: GraphQL is bound to loopback %s and QAU_GRAPHQL_API_KEY is unset — "+
+			"authentication is DISABLED for this local endpoint (read-only; mutations still require a key). "+
+			"Set QAU_GRAPHQL_API_KEY to require authentication. Never proxy this listener externally without a key.", addr)
 		return cfg
 	}
 	nodeLog.Error("SECURITY: GraphQL is bound to non-loopback %s but QAU_GRAPHQL_API_KEY is not set — "+
