@@ -16,6 +16,18 @@ Thanks for contributing to Quantaureum. Fill out the sections below so reviewers
 - [ ] Documentation only
 - [ ] CI / build change
 
+## Change class
+
+- [ ] Routine (docs, tests, tooling, non-consensus bug fix)
+- [ ] Critical (protocol rules, cryptography, wire format, storage compatibility, public RPC API, release tooling)
+
+## Review
+
+- [ ] Reviewed by a non-author maintainer: @
+- [ ] REVIEW GAP: no independent reviewer available. This PR is a critical change merged on self-review. Logged in docs/REVIEW-GAPS.md with the date and the reason.
+
+Merging a critical change with the second box ticked is allowed only when the gap is logged. Merging without ticking either box is not allowed.
+
 ## Affected components
 <!-- e.g. consensus, p2p, qvm, RPC, wallet, contracts/.., .github/... -->
 

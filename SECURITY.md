@@ -14,13 +14,18 @@ We take security vulnerabilities seriously. Please **do not** open a public GitH
 
 1. Email security@quantaureum.com with a description of the vulnerability
 2. Include steps to reproduce if possible
-3. We will acknowledge receipt within 48 hours
+3. We will acknowledge receipt within the severity-based targets in the Response Timeline below.
 
 ### Response Timeline
 
-- **Acknowledgment**: Within 48 hours
-- **Initial Assessment**: Within 7 days
-- **Fix or Mitigation**: Depends on severity (Critical: 24h, High: 72h, Medium: 7d, Low: 30d)
+These targets reflect a single-maintainer team. They are what we commit to, not what we aspire to.
+
+| Severity | Acknowledge | Fix or mitigation |
+|----------|-------------|-------------------|
+| Critical | 24 h | 7 days (containment within 24 h if exploitable on a live network) |
+| High | 48 h | 14 days |
+| Medium | 72 h | 30 days |
+| Low | 7 days | Next release |
 
 ### Disclosure Policy
 
@@ -31,6 +36,8 @@ We take security vulnerabilities seriously. Please **do not** open a public GitH
 ## Bug Bounty
 
 Modeled on the Ethereum Foundation's early bounty program — which allocated a **fixed, capped pool** of 25,000 ETH for security researchers — Quantaureum allocates a **fixed bug-bounty fund of 25,000 QAU** (0.125% of the 20,000,000 QAU supply), drawn from the on-chain **Ecosystem Fund**. The pool is capped: each reward draws down the balance and payouts stop once it is exhausted. Funds are never taken from user balances.
+
+Rewards are paid in QAU from the ecosystem fund. QAU has no public market and no established price today; treat the bounty as recognition plus a future allocation, not as a cash equivalent. We state this plainly so researchers can decide whether to engage.
 
 | Severity | Examples | Reward (QAU) |
 |----------|----------|--------------|
