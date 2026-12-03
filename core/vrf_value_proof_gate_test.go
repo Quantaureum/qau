@@ -25,6 +25,7 @@ import (
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/types"
+	"golang.org/x/crypto/sha3"
 )
 
 // vrfGateDevBV returns a devMode validator (devnet semantics: no crypto
@@ -139,5 +140,122 @@ func TestVRFEnforcementEpochStillRequiresProof(t *testing.T) {
 	_, _, err := bv.ValidateBlock(block, parent)
 	if !errors.Is(err, ErrInvalidVRFProof) {
 		t.Fatalf("enforcement epoch must reject a missing VRF value, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// R39-VRF-REPLAY: the value-carrying branch must not re-litigate historical
+// blocks against TODAY's validator registry / VRF output derivation.
+//
+// A historical block is signed by its era's proposer and its VRF fields are
+// part of the signed header, so no third party can alter the value, and the
+// block signature check (which resolves the proposer through the same
+// registry) still runs. What can legitimately differ is the VRF OUTPUT
+// DERIVATION: a pre-CRND-03 producer emitted a value computed the old way,
+// and replaying that block against today's VerifyVRF rejects an honest
+// historical block. History must be accepted as signed; live validation
+// keeps the full cryptographic check, because that is where a proposer picks
+// the next epoch seed.
+// ---------------------------------------------------------------------------
+
+// vrfGateReplayBV returns a NON-devMode validator with a real key pair, so the
+// block signature can be made valid while the VRF output deliberately does not
+// match today's derivation.
+func vrfGateReplayBV(t *testing.T, syncing bool) (*BlockValidator, *crypto.KeyPair) {
+	t.Helper()
+	kp, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	bv := NewBlockValidator(1333, 30_000_000)
+	bv.SetValidatorLookup(&mockValidatorLookup{isValidator: true, pubKey: kp.Public.Bytes()})
+	bv.SetKeyVersionValidator(&mockKeyVersionValidator{})
+	bv.SetSyncingMode(syncing)
+	return bv, kp
+}
+
+// vrfGateHistoricalBlock builds a self-consistent block whose proof is a valid
+// signature for the seed, but whose CLAIMED output was produced under an
+// earlier VRF output-derivation era (SHA3(domain||pubKey||seed) instead of
+// today's SHA3(domain||proof||pubKey)). The whole header is signed by the
+// proposer key, exactly as during production.
+func vrfGateHistoricalBlock(t *testing.T, bv *BlockValidator, kp *crypto.KeyPair) (*encoding.Block, *encoding.BlockHeader) {
+	t.Helper()
+	parent := makeValidParentHeader()
+	child := makeValidChildHeader(parent, bv)
+
+	proof, _, err := consensus.GenerateVRF(kp.Private, child.ParentHash)
+	if err != nil {
+		t.Fatalf("GenerateVRF: %v", err)
+	}
+
+	// Pre-CRND-03 public derivation: the output was a hash of (pubKey, seed),
+	// which was valid at production time but is not today's derivation.
+	h := sha3.New256()
+	h.Write([]byte("QUANTAUREUM_VRF_V1"))
+	h.Write(kp.Public.Bytes())
+	h.Write(child.ParentHash[:])
+	var eraValue types.Hash
+	h.Sum(eraValue[:0])
+
+	child.VRFProof = proof.Proof
+	child.VRFValue = eraValue
+	child.VRFAccumulator = consensus.ComputeNextVRFAccumulator(
+		parent.VRFAccumulator, parent.Epoch, child.Epoch, eraValue)
+	child.StateRoot = types.Hash{0xAA}
+	child.ReceiptRoot = types.Hash{0xBB}
+
+	sig, err := kp.Private.Sign(bv.computeSigningData(child))
+	if err != nil {
+		t.Fatalf("sign block: %v", err)
+	}
+	child.Signature = sig
+	return &encoding.Block{Header: child, Transactions: nil}, parent
+}
+
+// TestVRFHistoricalReplayAcceptsEraProof is the regression: during initial
+// sync (syncingMode) a correctly signed historical block whose VRF output
+// predates the current derivation must be accepted. Before the replay gate it
+// was rejected by VerifyVRF (ErrInvalidVRFOutput) and sync stalled.
+func TestVRFHistoricalReplayAcceptsEraProof(t *testing.T) {
+	bv, kp := vrfGateReplayBV(t, true)
+	block, parent := vrfGateHistoricalBlock(t, bv, kp)
+
+	if _, _, err := bv.ValidateBlock(block, parent); err != nil {
+		t.Fatalf("historical replay must accept an era-signed VRF value, got %v", err)
+	}
+}
+
+// TestVRFLiveValidationStillVerifiesEraProof pins the other half: outside
+// sync the same block is live input, so a value whose claimed output does not
+// match today's derivation must be rejected — the e706994 anti-grinding
+// property is preserved on the live path.
+func TestVRFLiveValidationStillVerifiesEraProof(t *testing.T) {
+	bv, kp := vrfGateReplayBV(t, false)
+	block, parent := vrfGateHistoricalBlock(t, bv, kp)
+
+	_, _, err := bv.ValidateBlock(block, parent)
+	// ValidateVRFProof wraps every crypto failure (including the output
+	// mismatch) in ErrInvalidVRFProof.
+	if !errors.Is(err, ErrInvalidVRFProof) {
+		t.Fatalf("live validation must reject a VRF output outside the current derivation with ErrInvalidVRFProof, got %v", err)
+	}
+}
+
+// TestVRFHistoricalReplayStillRequiresProofPresence keeps the presence check
+// unconditional: even during replay a block that claims a value without any
+// proof at all is rejected.
+func TestVRFHistoricalReplayStillRequiresProofPresence(t *testing.T) {
+	bv, _ := vrfGateReplayBV(t, true)
+	parent := makeValidParentHeader()
+	block := vrfGateBlock(parent, bv)
+	block.Header.VRFValue = types.Hash{0x42}
+	block.Header.VRFAccumulator = consensus.ComputeNextVRFAccumulator(
+		parent.VRFAccumulator, parent.Epoch, block.Header.Epoch, block.Header.VRFValue)
+	block.Header.VRFProof = nil
+
+	_, _, err := bv.ValidateBlock(block, parent)
+	if !errors.Is(err, ErrInvalidVRFProof) {
+		t.Fatalf("historical replay must still reject a VRF value without a proof, got %v", err)
 	}
 }

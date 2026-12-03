@@ -1417,6 +1417,7 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 		vrfEnforced := v.vrfEnforced
 		hardeningEpoch := v.vrfEnforcedEpoch
 		configuredSeed := v.vrfSeed
+		syncingMode := v.syncingMode
 		v.mu.RUnlock()
 		// QR-40: epoch-gated activation. The gate is keyed on the BLOCK's
 		// epoch, not on height and not on a "non-genesis" string: every
@@ -1463,17 +1464,41 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 			// behavior: ValidateVRFProof returns after presence checks in
 			// devMode (chain 1333), where cryptographic verification is
 			// deliberately skipped.
+			//
+			// R39-VRF-REPLAY (audit qau.vdf/pre-activation-vrf-proof-
+			// retroactive-history-verification): the CRYPTOGRAPHIC half is
+			// gated on !syncingMode. During initial sync the block is
+			// HISTORY: its proof was produced under the VRF output derivation
+			// of ITS era, and that derivation can legitimately differ from
+			// today's (CRND-03 changed it; the audit's other open question is
+			// whether pre-CRND-03 value-carrying blocks are part of the
+			// deployed history). Re-litigating that with today's derivation
+			// rejects honest blocks and stalls replay. No third party can
+			// exploit the relaxation: the whole header — VRF fields included
+			// — is covered by the proposer's block signature, so only the
+			// historical proposer could have chosen these bytes, and the
+			// signature check below still resolves that proposer through the
+			// same registry. Live validation — the actual grinding surface,
+			// where a proposer chooses the next epoch seed — keeps the full
+			// cryptographic check.
+			//
+			// The PRESENCE check stays unconditional in both modes: a value
+			// is never accepted without a proof, so a value-only block can
+			// only come from a buggy/legacy producer, never from this fix's
+			// relaxation.
 			if len(block.Header.VRFProof) == 0 {
 				return nil, nil, fmt.Errorf("%w: VRF value present without a VRF proof at height %d (epoch %d, enforcement inactive)",
 					ErrInvalidVRFProof, block.Header.Height, block.Header.Epoch)
 			}
-			vrfSeed := configuredSeed
-			if vrfSeed == (types.Hash{}) {
-				vrfSeed = block.Header.ParentHash
-			}
-			if err := v.ValidateVRFProof(block.Header, vrfSeed); err != nil {
-				return nil, nil, fmt.Errorf("VRF proof verification failed at height %d (value present outside enforcement): %w",
-					block.Header.Height, err)
+			if !syncingMode {
+				vrfSeed := configuredSeed
+				if vrfSeed == (types.Hash{}) {
+					vrfSeed = block.Header.ParentHash
+				}
+				if err := v.ValidateVRFProof(block.Header, vrfSeed); err != nil {
+					return nil, nil, fmt.Errorf("VRF proof verification failed at height %d (value present outside enforcement): %w",
+						block.Header.Height, err)
+				}
 			}
 		}
 	}
