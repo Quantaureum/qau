@@ -60,7 +60,8 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 		TotalStake:         big.NewInt(0),
 	}
 
-	validators := q.validators.Validators()
+	liveValidators := q.validators.Validators()
+	validators := liveValidators
 	// M4-F4: resolve every census index against the canonical (address-sorted)
 	// validator order for this epoch. The census indices are positions in a
 	// validator slice; resolving them through the live insertion order makes
@@ -70,6 +71,12 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// derives identical rewards from the same census. Legacy epochs (before
 	// the activation) keep the live slice unchanged.
 	validators = CanonicalRewardValidators(epoch, validators)
+
+	// R39-CANON-SLASH: q.slashedValidators is keyed by LIVE insertion position,
+	// but every index consult below is a CANONICAL position. Translate the set
+	// into the canonical domain; when the canonical order is inactive this is
+	// the identity (same slice), preserving legacy behavior byte-for-byte.
+	slashed := canonicalSlashedLookup(liveValidators, validators, q.slashedValidators)
 	startSlot := EpochStartSlot(epoch)
 	endSlot := startSlot + SlotsPerEpoch - 1
 
@@ -80,7 +87,7 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// calculations.
 	for i, v := range validators {
 		if v.Active {
-			if _, slashed := q.slashedValidators[i]; slashed {
+			if _, isSlashed := slashed[i]; isSlashed {
 				continue
 			}
 			rewards.TotalStake.Add(rewards.TotalStake, v.Stake)
@@ -135,7 +142,7 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 			if rewarded[att.ValidatorIndex] {
 				continue
 			}
-			if _, slashed := q.slashedValidators[att.ValidatorIndex]; slashed {
+			if _, isSlashed := slashed[att.ValidatorIndex]; isSlashed {
 				rewarded[att.ValidatorIndex] = true // mark to avoid re-checking
 				continue
 			}
@@ -155,7 +162,7 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 			// proposer separately received one full base reward per proposed slot,
 			// which coupled total issuance to the validator count and handed
 			// proposers 32/(N+32) of everything (84.2% at N=6).
-			baseReward := q.calculateBaseRewardUnlocked(att.ValidatorIndex, validators)
+			baseReward := q.calculateBaseRewardUnlocked(att.ValidatorIndex, validators, slashed)
 			attesterShare := new(big.Int).Mul(baseReward, big.NewInt(WeightDenominator-ProposerWeight))
 			attesterShare.Div(attesterShare, big.NewInt(WeightDenominator))
 			proposerContribution := new(big.Int).Mul(baseReward, big.NewInt(ProposerWeight))
@@ -202,7 +209,7 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 			// gently; only sustained downtime (≥ threshold blocks) escalates
 			// to a consensus slash. See SLASH-H2 test for the penalty-tier
 			// invariant (DowntimePenalty=10x InactivityPenalty).
-			baseReward := q.calculateBaseRewardUnlocked(i, validators)
+			baseReward := q.calculateBaseRewardUnlocked(i, validators, slashed)
 			penalty := new(big.Int).Mul(baseReward, big.NewInt(2)) // 2x base reward as penalty
 
 			rewards.Penalties[i] = penalty
@@ -248,7 +255,7 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 		if proposerIdx < 0 || proposerIdx >= len(validators) {
 			continue
 		}
-		if _, slashed := q.slashedValidators[proposerIdx]; slashed {
+		if _, isSlashed := slashed[proposerIdx]; isSlashed {
 			continue
 		}
 		if !validators[proposerIdx].Active {
@@ -290,31 +297,32 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// Process slashing penalties
 	// CONS- slashedValidators is now map[int]*SlashedEntry.
 	for validatorIdx, entry := range q.slashedValidators {
-		if entry == nil {
+		if entry == nil || entry.Epoch != epoch {
 			continue
 		}
-		if entry.Epoch == epoch {
-			if validatorIdx < len(validators) {
-				// FIX: All validators in q.slashedValidators were already
-				// processed by SlashValidator (ReduceStake + DeactivateValidator)
-				// or SlashingManager.slash() (SlashStake + SetActive), both of
-				// which reduced the stake at slash time. Applying another 1/32
-				// penalty here would double-charge the validator.
-				//
-				// The previous C21-002 fix only skipped validators with Active=false,
-				// but SetActive can fail (error logged, non-fatal), leaving the
-				// validator Active with already-reduced stake. Since being in
-				// q.slashedValidators guarantees the stake was already reduced,
-				// skip ALL slashed validators regardless of Active status.
-				if validators[validatorIdx].Active {
-					// The validator was slashed (stake reduced) but is still Active.
-					// This indicates SetActive may have failed during slash().
-					// Log for investigation — the validator should have been
-					// deactivated but was not.
-					qposAdvLogger.Warnf("validator %d slashed in epoch %d but still Active; stake already reduced by slash, skipping epoch penalty to avoid double-charge", validatorIdx, epoch)
-				}
-				continue
-			}
+		// R39-CANON-SLASH: the map is keyed by LIVE position, so this
+		// diagnostic must read the live slice — `validators` is the canonical
+		// (address-sorted) slice whenever the canonical order is active.
+		if validatorIdx < 0 || validatorIdx >= len(liveValidators) || liveValidators[validatorIdx] == nil {
+			continue
+		}
+		// FIX: All validators in q.slashedValidators were already
+		// processed by SlashValidator (ReduceStake + DeactivateValidator)
+		// or SlashingManager.slash() (SlashStake + SetActive), both of
+		// which reduced the stake at slash time. Applying another 1/32
+		// penalty here would double-charge the validator.
+		//
+		// The previous C21-002 fix only skipped validators with Active=false,
+		// but SetActive can fail (error logged, non-fatal), leaving the
+		// validator Active with already-reduced stake. Since being in
+		// q.slashedValidators guarantees the stake was already reduced,
+		// skip ALL slashed validators regardless of Active status.
+		if liveValidators[validatorIdx].Active {
+			// The validator was slashed (stake reduced) but is still Active.
+			// This indicates SetActive may have failed during slash().
+			// Log for investigation — the validator should have been
+			// deactivated but was not.
+			qposAdvLogger.Warnf("validator %d slashed in epoch %d but still Active; stake already reduced by slash, skipping epoch penalty to avoid double-charge", validatorIdx, epoch)
 		}
 	}
 

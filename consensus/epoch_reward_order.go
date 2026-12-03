@@ -90,6 +90,68 @@ func CanonicalRewardValidators(epoch uint64, vList []*Validator) []*Validator {
 	return SortValidatorsByAddress(vList)
 }
 
+// canonicalSlashedLookup resolves the live-index-keyed slashed set
+// (QPOS.slashedValidators) into the index domain of canonical.
+//
+// QPOS.slashedValidators is keyed by ValidatorSet LIVE insertion position
+// (SlashValidator and the investigation path store the index they resolved
+// against q.validators), while computeEpochRewardsUnlocked resolves the
+// validator slice through CanonicalRewardValidators once the canonical order
+// is active. The SAME key then names a different validator in the two domains:
+// a node whose live order differs from the address-sorted order would exclude
+// the wrong validator from TotalStake/attester rewards and mis-check proposer
+// eligibility, diverging from a node rebuilt in sorted order.
+//
+// live and canonical are the same slice when the canonical order is inactive
+// (CanonicalRewardValidators returns its input), and the translation is then
+// the identity: the live map is returned unchanged so legacy epochs stay
+// byte-for-byte identical. When the orders differ, every live position is
+// translated through the validator ADDRESS (live[i].Address -> canonical
+// position). Entries that cannot be resolved (out-of-range index, nil
+// validator, address absent from canonical) are dropped: they never named a
+// validator in the canonical domain, which is the only domain consulted.
+func canonicalSlashedLookup(live, canonical []*Validator, slashed map[int]*SlashedEntry) map[int]*SlashedEntry {
+	if slashed == nil {
+		return nil
+	}
+
+	// Identity fast path: the canonical order is inactive (or the live order
+	// already equals it), so live positions ARE canonical positions.
+	if len(live) == len(canonical) {
+		same := true
+		for i := range live {
+			if live[i] != canonical[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return slashed
+		}
+	}
+
+	canonicalIndex := make(map[types.Address]int, len(canonical))
+	for i, v := range canonical {
+		if v == nil {
+			continue
+		}
+		canonicalIndex[v.Address] = i
+	}
+
+	resolved := make(map[int]*SlashedEntry, len(slashed))
+	for liveIdx, entry := range slashed {
+		if liveIdx < 0 || liveIdx >= len(live) || live[liveIdx] == nil {
+			continue
+		}
+		idx, ok := canonicalIndex[live[liveIdx].Address]
+		if !ok {
+			continue
+		}
+		resolved[idx] = entry
+	}
+	return resolved
+}
+
 // CanonicalizeCensusIndices translates an epoch census from the LIVE
 // insertion-order index domain into the canonical (address-sorted) domain.
 //

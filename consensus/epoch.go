@@ -509,12 +509,19 @@ func (q *QPOS) ProcessEpochRewards(epoch uint64) *EpochRewards {
 // (address-sorted) slice on the M4-F4 reward path, so that the stake looked
 // up at validatorIndex is the stake of the validator the census index actually
 // refers to, independent of the node's insertion order.
-func (q *QPOS) calculateBaseRewardUnlocked(validatorIndex int, validators []*Validator) *big.Int {
+//
+// slashedLookup MUST be expressed in the SAME index domain as validators:
+// QPOS.slashedValidators is keyed by LIVE insertion position, so the
+// canonical reward path passes the map translated by canonicalSlashedLookup.
+// When validators is nil the live slice is used and the lookup falls back to
+// q.slashedValidators (the live-keyed map), matching the legacy behavior.
+func (q *QPOS) calculateBaseRewardUnlocked(validatorIndex int, validators []*Validator, slashedLookup map[int]*SlashedEntry) *big.Int {
 	if q.validators == nil || validatorIndex < 0 {
 		return big.NewInt(0)
 	}
 	if validators == nil {
 		validators = q.validators.Validators()
+		slashedLookup = q.slashedValidators
 	}
 	if validatorIndex >= len(validators) {
 		return big.NewInt(0)
@@ -528,7 +535,7 @@ func (q *QPOS) calculateBaseRewardUnlocked(validatorIndex int, validators []*Val
 	totalBalance := big.NewInt(0)
 	for i, v := range validators {
 		if v.Active {
-			if _, slashed := q.slashedValidators[i]; slashed {
+			if _, isSlashed := slashedLookup[i]; isSlashed {
 				continue
 			}
 			totalBalance.Add(totalBalance, v.Stake)
