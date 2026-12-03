@@ -47,7 +47,16 @@ import (
 //
 // When propSource is nil (legacy ProcessEpochRewards, local P2P attestations),
 // the formula falls back to the local derivation for backward compatibility.
-func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uint64) []*Attestation, propSource func(slot uint64) int) *EpochRewards {
+//
+// CENSUS-PROP-STRICT (audit R7): propSource's second result reports whether the
+// on-chain table actually CARRIES an entry for the slot. A non-authoritative
+// source (propSource == nil) keeps the legacy local derivation, but an
+// authoritative table with a missing entry must NOT fall through to it: the
+// zero-valued map lookup is not a proposer. The slot is skipped (credited to
+// nobody), its share of the proposer pool is voided, and the census anomaly is
+// recorded, so an incomplete/censored census cannot silently redirect the
+// reward to canonical index 0.
+func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uint64) []*Attestation, propSource func(slot uint64) (int, bool)) *EpochRewards {
 	rewards := &EpochRewards{
 		Epoch:              epoch,
 		ProposerRewards:    make(map[int]*big.Int),
@@ -238,7 +247,14 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// R59-CENSUS-PROP is preserved: the credited proposer comes from the
 	// on-chain census (propSource) and is never re-derived from node-local
 	// state, so every node computes the identical map.
+	//
+	// CENSUS-PROP-STRICT (audit R7): a table entry that is ABSENT for an
+	// attested slot is unverified evidence, not "index 0". Such slots are
+	// skipped (nobody is credited) and collected so the anomaly is recorded;
+	// they still occupy a share of the pool denominator, so the unverifiable
+	// share is voided rather than redistributed to the other proposers.
 	creditedSlots := make([]int, 0, SlotsPerEpoch)
+	missingProposerSlots := make([]uint64, 0, SlotsPerEpoch)
 	for slot := startSlot; slot <= endSlot; slot++ {
 		// Skip slots with no attestations: block was either not proposed
 		// or not attested → no proposer reward for that slot.
@@ -247,7 +263,17 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 		}
 		proposerIdx := -1
 		if propSource != nil {
-			proposerIdx = propSource(slot)
+			idx, present := propSource(slot)
+			if !present {
+				// The authoritative on-chain table has no entry for this
+				// attested slot. Fail closed: the zero value of the map
+				// lookup would credit canonical index 0, a validator that
+				// may not have proposed this slot, and would hide the
+				// suppressed census evidence.
+				missingProposerSlots = append(missingProposerSlots, slot)
+				continue
+			}
+			proposerIdx = idx
 		}
 		if proposerIdx < 0 {
 			proposerIdx = q.getProposerIndexForSlotUnlocked(slot, q.validators)
@@ -264,15 +290,31 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 		creditedSlots = append(creditedSlots, proposerIdx)
 	}
 
+	// Record the census anomaly once per epoch (not once per slot). The
+	// running count is exposed via CensusProposerAnomalyCount and the log line
+	// names the affected slots so an operator can identify an incomplete or
+	// censored boundary census.
+	if len(missingProposerSlots) > 0 {
+		q.censusProposerAnomalies += uint64(len(missingProposerSlots))
+		qposAdvLogger.Warnf("epoch %d census anomaly: no proposer-table entry for attested slot(s) %v; their proposer rewards are not issued",
+			epoch, missingProposerSlots)
+	}
+
 	// With no proposed-and-attested slot in the epoch the pool is NOT issued.
 	// That is deliberate and consistent with the attester side: unearned
 	// issuance is never created rather than being rolled forward or handed to
 	// an arbitrary validator.
+	//
+	// CENSUS-PROP-STRICT: unverifiable slots stay in the denominator. Their
+	// per-slot share is therefore voided instead of being handed to the
+	// remaining proposers — a census builder cannot enlarge anyone's payout by
+	// omitting entries. With a complete table this is byte-identical to the
+	// pre-strict arithmetic (len(creditedSlots) == numSlots).
 	if len(creditedSlots) > 0 && proposerPool.Sign() > 0 {
-		numSlots := big.NewInt(int64(len(creditedSlots)))
+		numSlots := big.NewInt(int64(len(creditedSlots) + len(missingProposerSlots)))
 		perSlot := new(big.Int).Div(proposerPool, numSlots)
-		// Integer division leaves at most len(creditedSlots)-1 wei unassigned.
-		// Give the remainder to the earliest credited slot so the pool is
+		// Integer division leaves at most numSlots-1 wei unassigned. Give the
+		// remainder to the earliest credited slot so the CREDITED part is
 		// distributed exactly and deterministically — dropping it would make
 		// total issuance depend on the slot count again, in the last digit.
 		remainder := new(big.Int).Sub(proposerPool, new(big.Int).Mul(perSlot, numSlots))
@@ -329,6 +371,17 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	return rewards
 }
 
+// CensusProposerAnomalyCount returns the number of epoch-census slots this
+// node skipped because the on-chain proposer table carried no entry for an
+// attested slot (CENSUS-PROP-STRICT, audit R7). A non-zero count is evidence
+// that a boundary census was incomplete or censored: those slots were paid to
+// nobody rather than being credited to the zero-valued index 0.
+func (q *QPOS) CensusProposerAnomalyCount() uint64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.censusProposerAnomalies
+}
+
 // ComputeEpochRewardsFromCensus computes epoch rewards DETERMINISTICALLY from
 // an on-chain attestation census carried in the epoch-boundary block header.
 // This eliminates the path-dependence of locally P2P-collected attestations so
@@ -339,8 +392,13 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 // of Ethereum's block.proposer_index). The proposer reward is credited to the
 // census-declared proposer, never re-derived from node-local state — so nodes
 // with divergent local VRF-accumulator/shuffle history still converge on the
-// same rewards. A nil/partial proposers map falls back to local derivation for
-// the affected slots (safe, but only reachable on the legacy path).
+// same rewards.
+//
+// A nil proposers map keeps the legacy local-derivation fallback (pre-R59
+// callers and ProcessEpochRewards). A NON-NIL map is authoritative: a slot
+// with no entry is skipped and recorded as a census anomaly (CENSUS-PROP-
+// STRICT, audit R7) instead of falling back to local derivation or crediting
+// the zero-valued index.
 //
 // epoch must be > 0 (epoch 0 is genesis and has no rewards; callers should
 // guard against it). The result is cached into q.epochRewards[epoch] so that
@@ -377,14 +435,20 @@ func (q *QPOS) ComputeEpochRewardsFromCensus(epoch uint64, census []*Attestation
 		bySlot[att.Slot] = append(bySlot[att.Slot], att)
 	}
 
+	// CENSUS-PROP-STRICT (audit R7): only a NIL table falls back to the local
+	// derivation. A non-nil table is authoritative, so the shared core must be
+	// able to tell "entry present" from "entry absent" — the zero value of a
+	// missing map lookup is not a proposer.
+	var propSource func(slot uint64) (int, bool)
+	if proposers != nil {
+		propSource = func(slot uint64) (int, bool) {
+			idx, ok := proposers[slot]
+			return idx, ok
+		}
+	}
 	rewards := q.computeEpochRewardsUnlocked(epoch, func(slot uint64) []*Attestation {
 		return bySlot[slot]
-	}, func(slot uint64) int {
-		if proposers == nil {
-			return -1
-		}
-		return proposers[slot]
-	})
+	}, propSource)
 
 	if q.epochRewards == nil {
 		q.epochRewards = make(map[uint64]*EpochRewards)
