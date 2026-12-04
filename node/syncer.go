@@ -1740,6 +1740,25 @@ func (s *Syncer) rollbackFailedApply(blk *encoding.Block) error {
 	return nil
 }
 
+// rollbackRebuildApply undoes the state transition that an apply of block
+// height committed during a REBUILD before the block was rejected.
+//
+// Unlike rollbackFailedApply it deliberately keeps the block in the canonical
+// store: a rebuild applies blocks that an earlier download already stored, so
+// removing them is not this call's mutation to revert and would destroy chain
+// data the node still serves. Only the state is rewound and the rollback owns
+// the execution frame for its duration (R6-03): applyBlockInternal has already
+// released its own frame by the time the caller sees the error, so nothing
+// nests.
+func (s *Syncer) rollbackRebuildApply(height uint64) error {
+	if s.stateDB == nil || height == 0 {
+		return nil
+	}
+	return s.stateDB.WithExecutionFrame(func() error {
+		return s.stateDB.RollbackToHeight(height)
+	})
+}
+
 // SetStrictStateRoot enables or disables strict state-root validation.
 // When enabled, a state-root mismatch causes applyBlock to return an error
 // (rejecting the block) instead of only logging a warning.
@@ -1931,6 +1950,13 @@ func (s *Syncer) stateRootEnforcementActive(height uint64) bool {
 // re-execution of its contents is invalid and must never enter the chain. The
 // M4 fleet incident was caused by exactly such blocks (producers with a
 // divergent local state stamping their own root) being accepted.
+//
+// The rejection MUST wrap ErrStateRootMismatch. The block's transition has
+// already been committed by the caller when this check runs, so the only
+// rollback paths (ProcessBlock's M4-F1 handler and rebuildRange's per-block
+// recovery) are keyed on that sentinel. A bare error here bypassed both,
+// leaving the state committed past a block the node itself had just rejected
+// (R8 audit: state-root-enforcement-not-rolled-back-in-rebuild).
 func (s *Syncer) enforceStateRoot(blk *encoding.Block, stateRoot types.Hash) error {
 	if !s.stateRootEnforcementActive(blk.Header.Height) {
 		return nil
@@ -1938,8 +1964,8 @@ func (s *Syncer) enforceStateRoot(blk *encoding.Block, stateRoot types.Hash) err
 	if stateRoot == blk.Header.StateRoot {
 		return nil
 	}
-	return fmt.Errorf("block %d stateRoot enforcement: header=%x computed=%x — rejecting (stateRoot enforcement active)",
-		blk.Header.Height, blk.Header.StateRoot[:8], stateRoot[:8])
+	return fmt.Errorf("block %d %w: stateRoot enforcement: header=%x computed=%x — rejecting (stateRoot enforcement active)",
+		blk.Header.Height, ErrStateRootMismatch, blk.Header.StateRoot[:8], stateRoot[:8])
 }
 
 // R63CanonicalTrustCount returns how many times the R63-STATE-ROOT-TRUST
@@ -5521,6 +5547,30 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 		// State root mismatches are logged as warnings but do not block rebuild.
 		if err := s.applyBlockInternal(blk, true); err != nil {
 			failed++
+			// R8 audit (state-root-enforcement-not-rolled-back-in-rebuild): a
+			// state-root rejection (strict mismatch, enforcement, gas mismatch)
+			// is detected AFTER applyBlockInternal already committed this
+			// block's transition. Leaving that commit in place would keep the
+			// state past a block the node itself re-executed as non-matching,
+			// and the LastCommittedHeight guard above would then skip this
+			// height on every later rebuild — the divergence could never be
+			// cleared. Rewind the state to the block's parent and STOP the
+			// range fail-closed: applying the remaining blocks over the gap
+			// would build a state nobody verified. The block stays canonical
+			// (see rollbackRebuildApply).
+			if errors.Is(err, ErrStateRootMismatch) {
+				if rbErr := s.rollbackRebuildApply(h); rbErr != nil {
+					s.reportStateFatal(rbErr.Error())
+					syncLog.Error("rebuildState: block %d rejected by state-root validation and the state "+
+						"rollback DID NOT complete: %v — store and state may now disagree; state trust is broken (R8)",
+						h, rbErr)
+					break
+				}
+				syncLog.Error("rebuildState: block %d rejected by state-root validation (%v) — state rolled "+
+					"back to height %d and the range stopped (fail-closed); the block remains in the store (R8)",
+					h, err, h-1)
+				break
+			}
 			if failed <= 10 {
 				syncLog.Warn("rebuildState: applyBlock failed for block %d: %v", h, err)
 			}
