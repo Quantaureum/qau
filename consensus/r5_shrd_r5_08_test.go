@@ -191,11 +191,15 @@ func TestR5_SHRD_R5_08_ReceiveBlockStampsReceivedAt(t *testing.T) {
 	}
 
 	// Build a child block to receive via ReceiveBlock.
+	childStateRoot, err := chain.ComputeStateRoot(2, computeShardBlockHash(parent.Header), types.Hash{}, types.Hash{})
+	if err != nil {
+		t.Fatalf("ComputeStateRoot failed: %v", err)
+	}
 	childHeader := &ShardBlockHeader{
 		ShardID:      chain.shardID,
 		Height:       2,
 		ParentHash:   computeShardBlockHash(parent.Header),
-		StateRoot:    chain.ComputeStateRoot(2, computeShardBlockHash(parent.Header), types.Hash{}, types.Hash{}),
+		StateRoot:    childStateRoot,
 		TxRoot:       computeTxRoot(nil),
 		CrossMsgRoot: computeCrossMsgRoot(nil),
 		Timestamp:    uint64(time.Now().Unix()),
