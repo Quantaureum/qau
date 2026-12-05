@@ -819,7 +819,18 @@ func (sc *ShardChain) PrepareBlockSigningHash(proposer types.Address, txs [][]by
 	}
 	txRoot := computeTxRoot(txs)
 	crossMsgRoot := computeCrossMsgRoot(crossMsgs)
-	stateRoot := computeStateRootLocked(sc.stateDB, sc.shardID, height, parentHash, txRoot, crossMsgRoot)
+	stateRoot, err := computeStateRootLocked(sc.stateDB, sc.shardID, height, parentHash, txRoot, crossMsgRoot)
+	if err != nil {
+		// R9 fail-closed: the state index is unavailable (or the commit
+		// failed for any other reason). Anchoring the content-derived
+		// commitment here would put a fake state root on the block header
+		// and eventually on the main chain. Refuse to prepare the block
+		// instead — the producer treats this as state-trust-broken and
+		// abandons the slot.
+		shardLogger.Warn("prepare block rejected: state root computation failed",
+			map[string]any{"shard_id": sc.shardID, "height": height, "error": err.Error()})
+		return nil, nil, fmt.Errorf("shard %d height %d: %w", sc.shardID, height, err)
+	}
 
 	header := &ShardBlockHeader{
 		ShardID:      sc.shardID,
@@ -894,9 +905,18 @@ func (sc *ShardChain) InjectMetrics(m *ShardMetrics) {
 // StateRoot computation priority:
 //  1. If stateDB is set, call CommitWithBlock(height) to get the real Verkle
 //     trie root. If this returns a non-zero hash, use it.
-//  2. If stateDB is nil, or CommitWithBlock returns zero (empty state), fall
-//     back to a deterministic non-zero "state commitment" derived from the
-//     block contents (shardID, height, parentHash, txRoot, crossMsgRoot).
+//  2. If stateDB is nil, or CommitWithBlock returns zero without an error
+//     (empty state), fall back to a deterministic non-zero "state commitment"
+//     derived from the block contents (shardID, height, parentHash, txRoot,
+//     crossMsgRoot).
+//
+// R9 fail-closed: if CommitWithBlock returns an error — in particular
+// ErrStateIndexUnavailable, which means the account data is durable but the
+// Verkle index is not derivable — the error is propagated and NO state root
+// is produced. Previously any CommitWithBlock error was silently discarded
+// and the code fell through to the content commitment, letting a
+// stateDB-backed shard anchor a fake root. Callers must refuse to propose
+// (or anchor) a block when this returns an error.
 //
 // The fallback commitment is NOT a real state root — it does not commit to
 // account balances or contract storage. It is a data-availability commitment
@@ -905,7 +925,7 @@ func (sc *ShardChain) InjectMetrics(m *ShardMetrics) {
 // SetStateDB), the fallback is only used for empty states.
 //
 // Caller must NOT hold sc.mu (this method acquires the read lock internally).
-func (sc *ShardChain) ComputeStateRoot(height uint64, parentHash, txRoot, crossMsgRoot types.Hash) types.Hash {
+func (sc *ShardChain) ComputeStateRoot(height uint64, parentHash, txRoot, crossMsgRoot types.Hash) (types.Hash, error) {
 	sc.mu.RLock()
 	sdb := sc.stateDB
 	shardID := sc.shardID
@@ -915,16 +935,24 @@ func (sc *ShardChain) ComputeStateRoot(height uint64, parentHash, txRoot, crossM
 
 // computeStateRootLocked is the lock-free inner logic of ComputeStateRoot.
 // It is called by ProposeBlock which already holds sc.mu (write lock).
-func computeStateRootLocked(sdb *state.StateDB, shardID, height uint64, parentHash, txRoot, crossMsgRoot types.Hash) types.Hash {
+//
+// R9 fail-closed: any CommitWithBlock error (including
+// state.ErrStateIndexUnavailable) aborts the computation instead of falling
+// through to the content commitment. Only an error-free zero root (empty
+// state) may use the deterministic fallback.
+func computeStateRootLocked(sdb *state.StateDB, shardID, height uint64, parentHash, txRoot, crossMsgRoot types.Hash) (types.Hash, error) {
 	if sdb != nil {
 		root, err := sdb.CommitWithBlock(height)
-		if err == nil && root != (types.Hash{}) {
-			return root
+		if err != nil {
+			return types.Hash{}, fmt.Errorf("compute state root: %w", err)
 		}
-		// CommitWithBlock returned zero (empty state) or failed.
+		if root != (types.Hash{}) {
+			return root, nil
+		}
+		// CommitWithBlock returned zero without an error (empty state).
 		// Fall through to deterministic fallback.
 	}
-	return computeShardStateCommitment(shardID, height, parentHash, txRoot, crossMsgRoot)
+	return computeShardStateCommitment(shardID, height, parentHash, txRoot, crossMsgRoot), nil
 }
 
 // computeShardStateCommitment computes a deterministic non-zero hash from the

@@ -540,6 +540,14 @@ type QPOS struct {
 	// Reward tracking per epoch
 	epochRewards map[uint64]*EpochRewards
 
+	// CENSUS-PROP-STRICT (audit R7): number of epoch-census slots this node
+	// skipped because the on-chain proposer table carried no entry for an
+	// attested slot. The map zero value is not a proposer, so those slots are
+	// credited to nobody instead of being paid to canonical index 0. Written
+	// by computeEpochRewardsUnlocked under q.mu; read via
+	// CensusProposerAnomalyCount.
+	censusProposerAnomalies uint64
+
 	// Proposer boost tracking for fork choice
 	proposerBoostRoot types.Hash
 	proposerBoostSlot uint64

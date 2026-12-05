@@ -5446,14 +5446,28 @@ func (n *Node) initRollup() error {
 		qpos := n.blockProducer.QPOS()
 		adapter := &qposSequencerAdapter{qpos: qpos}
 		elector := rollup.NewQPOSSequencerElector(adapter)
-		// AUDIT L-09 (run-19 wiring completion): carry the governance-decided
-		// activation epoch from config into the elector. 0 / unset keeps the
-		// gate inert (byte-identical election); a nonzero epoch makes the
-		// elector REQUIRE VRF-derived election from that epoch on, retiring
-		// the predictable keccak256(epoch) % n fallback (P3-RL-05).
-		if n.config.RollupMinVRFEpochActivation > 0 {
-			elector.SetMinVRFEpoch(n.config.RollupMinVRFEpochActivation)
-			nodeLog.Info("Rollup sequencer election: VRF gate activates at epoch %d (P3-RL-05)", n.config.RollupMinVRFEpochActivation)
+		// AUDIT L-09 (run-19 wiring completion): carry the activation epoch
+		// from config into the elector.
+		//
+		// AUDIT FIX (node/rollup-minvrfepoch-zero): the config is applied
+		// UNCONDITIONALLY. Previously a zero/unset value skipped
+		// SetMinVRFEpoch entirely, so the shipped default left the
+		// predictable keccak256(epoch) % n bootstrap fallback unbounded.
+		// The elector now treats 0 as "gate from genesis" (fail closed on a
+		// zero VRF seed) and requires the explicit rollup.MinVRFEpochDisabled
+		// sentinel for the legacy behavior — mirroring the TxChainID
+		// enforcement convention.
+		activation := n.config.RollupMinVRFEpochActivation
+		elector.SetMinVRFEpoch(activation)
+		switch activation {
+		case rollup.MinVRFEpochDisabled:
+			nodeLog.Warn("Rollup sequencer election: VRF gate DISABLED (rollupMinVRFEpochActivation=maxuint64) — " +
+				"zero-seed epochs use the predictable keccak256(epoch) %% n fallback; set a bounded bootstrap epoch for production (P3-RL-05)")
+		case 0:
+			nodeLog.Info("Rollup sequencer election: VRF gate active from genesis (P3-RL-05) — " +
+				"epochs without a VRF seed defer sequencer election instead of using the predictable fallback")
+		default:
+			nodeLog.Info("Rollup sequencer election: VRF gate activates at epoch %d (P3-RL-05)", activation)
 		}
 		engine.SetSequencerElector(elector)
 
@@ -8300,12 +8314,29 @@ func (n *Node) graphqlHandlerConfig(addr string) *graphql.HandlerConfig {
 	} else {
 		nodeLog.Warn("GraphQL: invalid trusted-proxy configuration, forwarded headers will be ignored: %v", err)
 	}
-	if !isNonLoopbackAddr(addr) {
-		return cfg
-	}
+	// AUDIT FIX (qau.graphql/loopback-listener-ignores-api-key): the operator
+	// API key applies to EVERY listener, loopback included. A loopback bind
+	// is an exposure choice, not an authentication mode: the endpoint can be
+	// reached through a local reverse proxy or by any process on the host.
+	// Previously the loopback early-return skipped QAU_GRAPHQL_API_KEY, so an
+	// operator who set the documented key still got 401 on the default bind
+	// while the same key worked after rebinding to a non-loopback address.
 	if key := os.Getenv("QAU_GRAPHQL_API_KEY"); key != "" {
 		cfg.APIKey = key
-		nodeLog.Info("GraphQL: API-key authentication enabled for non-loopback listener %s", addr)
+		nodeLog.Info("GraphQL: API-key authentication enabled on %s", addr)
+		return cfg
+	}
+	if !isNonLoopbackAddr(addr) {
+		// Shipped default: loopback listener with no key configured. The
+		// handler fails closed when no credentials exist, which left the
+		// default endpoint unusable (every request 401). Make the local-only
+		// posture explicit instead of accidental: authentication is disabled
+		// for the loopback endpoint with a loud warning, and the handler
+		// still rejects mutation operations in auth-disabled mode (read-only).
+		cfg.AuthDisabled = true
+		nodeLog.Warn("SECURITY: GraphQL is bound to loopback %s and QAU_GRAPHQL_API_KEY is unset — "+
+			"authentication is DISABLED for this local endpoint (read-only; mutations still require a key). "+
+			"Set QAU_GRAPHQL_API_KEY to require authentication. Never proxy this listener externally without a key.", addr)
 		return cfg
 	}
 	nodeLog.Error("SECURITY: GraphQL is bound to non-loopback %s but QAU_GRAPHQL_API_KEY is not set — "+
@@ -9585,7 +9616,7 @@ func (n *Node) statusProcessingLoop() {
 						nodeLog.Error("statusProcessingLoop: message panic recovered: %v", r)
 					}
 				}()
-				n.handleIncomingStatus(pm.Payload, pm.From)
+				n.handleIncomingStatus(pm.Payload, pm.From, pm.Authenticated)
 			}()
 		}
 	}
@@ -10112,7 +10143,7 @@ func (n *Node) parseAttestation(data []byte) (*consensus.Attestation, error) {
 }
 
 // handleIncomingStatus handles an incoming status message from a peer
-func (n *Node) handleIncomingStatus(data []byte, from p2p.PeerID) {
+func (n *Node) handleIncomingStatus(data []byte, from p2p.PeerID, authenticated bool) {
 	nodeLog.Info("Received status message, data_len=%d", len(data))
 
 	status, err := p2p.DecodeStatusMessage(data)
@@ -10121,10 +10152,10 @@ func (n *Node) handleIncomingStatus(data []byte, from p2p.PeerID) {
 		return
 	}
 
-	nodeLog.Info("Peer status: height=%d, network=%d", status.BestHeight, status.NetworkID)
+	nodeLog.Info("Peer status: height=%d, network=%d, authenticated=%v", status.BestHeight, status.NetworkID, authenticated)
 
 	if n.syncer != nil {
-		n.syncer.HandleStatusMessage(status, from)
+		n.syncer.HandleStatusMessage(status, from, authenticated)
 	} else {
 		nodeLog.Warn("handleIncomingStatus: syncer is nil!")
 	}

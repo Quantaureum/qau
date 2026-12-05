@@ -4351,8 +4351,14 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 		// ownership. Without this, any peer can claim an arbitrary validator
 		// address, hijacking TSS message routing.
 		if status, err := DecodeStatusMessage(msg.Payload); err == nil {
+			// AUDIT FIX (qau.p2p/statusch-unauthenticated-forward-height-drive):
+			// `verified` is hoisted out of the mapping-registration branch so
+			// the authentication result travels WITH the frame to the syncer.
+			// Before the fix every decodable status was forwarded with no
+			// authentication context, so an unsigned frame drove the sync
+			// state machine exactly like a validator-signed one.
+			verified := false
 			if status.ValidatorAddress != (types.Address{}) {
-				verified := false
 				if len(status.ValidatorPublicKey) > 0 && len(status.ValidatorSignature) > 0 && len(msg.Payload) >= 104 {
 					if pubKey, err := crypto.PublicKeyFromBytes(status.ValidatorPublicKey); err == nil {
 						basePayload := msg.Payload[:104]
@@ -4504,9 +4510,12 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 			// AUDIT run-4 REG-01 FIX (ported from node 8245a07): forward every
 			// decodable status (including non-validator peers and frames that
 			// failed the mapping checks) so the syncer can still learn a peer's
-			// height. Mapping updates remain gated by `verified` above.
+			// height. Mapping updates remain gated by `verified` above; the
+			// syncer uses the same flag to bound what an unauthenticated frame
+			// may do to the sync state machine (it may confirm presence and
+			// report a height at/below our own, but must not drive us forward).
 			select {
-			case h.statusCh <- PeerMessage{From: msg.From, Payload: msg.Payload}:
+			case h.statusCh <- PeerMessage{From: msg.From, Payload: msg.Payload, Authenticated: verified}:
 			default:
 			}
 		}

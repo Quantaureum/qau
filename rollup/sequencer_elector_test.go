@@ -29,6 +29,19 @@ func (m *mockValidatorSetProvider) GetEpochSeed(epoch uint64) types.Hash {
 	return m.seed
 }
 
+// newLegacyBootstrapElector builds an elector that EXPLICITLY opts into the
+// pre-audit unbounded bootstrap fallback (keccak256(epoch) % n for a zero
+// VRF seed). These elector/engine tests model the legacy bootstrap path, so
+// they must not silently depend on the hardened default: as of
+// node/rollup-minvrfepoch-zero, a bare NewQPOSSequencerElector fails closed
+// on a zero seed and requiring each test to restate MinVRFEpochDisabled keeps
+// "unset" (gate from genesis) distinct from "disabled" (explicit legacy).
+func newLegacyBootstrapElector(provider ValidatorSetProvider) *QPOSSequencerElector {
+	e := NewQPOSSequencerElector(provider)
+	e.SetMinVRFEpoch(MinVRFEpochDisabled)
+	return e
+}
+
 // makeTestValidatorAddrs creates n distinct validator addresses for testing.
 func makeTestValidatorAddrs(n int) []types.Address {
 	addrs := make([]types.Address, n)
@@ -47,7 +60,7 @@ func TestSequencerElector_NormalRotation(t *testing.T) {
 	// NOT the old epoch % 3. Tests compute expected indices dynamically.
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	for _, epoch := range []uint64{0, 1, 2, 3, 4, 5} {
 		seq, err := elector.GetCurrentSequencer(epoch)
@@ -64,7 +77,7 @@ func TestSequencerElector_NormalRotation(t *testing.T) {
 func TestSequencerElector_IsCurrentSequencer(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	// RLLP-R5-04: dynamically compute the current sequencer for each epoch.
 	currentIdx0 := computeSequencerIndex(0, provider.seed, len(addrs))
@@ -107,7 +120,7 @@ func TestSequencerElector_IsCurrentSequencer(t *testing.T) {
 func TestSequencerElector_GetNextSequencer(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	// RLLP-R5-04: next sequencer uses computeSequencerIndex(epoch+1, seed, n).
 	t.Run("next sequencer for epoch 0 matches epoch 1 index", func(t *testing.T) {
@@ -135,7 +148,7 @@ func TestSequencerElector_GetNextSequencer(t *testing.T) {
 
 func TestSequencerElector_EmptyValidatorSet(t *testing.T) {
 	provider := &mockValidatorSetProvider{validators: nil, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	_, err := elector.GetCurrentSequencer(0)
 	if err != ErrNoValidators {
@@ -159,7 +172,7 @@ func TestSequencerElector_EmptyValidatorSet(t *testing.T) {
 func TestSequencerElector_MultiEpochContinuousRun(t *testing.T) {
 	addrs := makeTestValidatorAddrs(5)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	// RLLP-R5-04: Run through 15 epochs and verify deterministic mapping
 	// (same epoch+seed → same sequencer). The index is keccak256(epoch) % 5
@@ -208,7 +221,7 @@ func TestRollupEngine_SequencerElector_NotConfigured(t *testing.T) {
 func TestRollupEngine_SequencerElector_LocalSequencerBuilds(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	cfg := DefaultRollupConfig()
 	engine, err := NewRollupEngine(cfg)
@@ -231,7 +244,7 @@ func TestRollupEngine_SequencerElector_LocalSequencerBuilds(t *testing.T) {
 func TestRollupEngine_SequencerElector_NonSequencerSkips(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	cfg := DefaultRollupConfig()
 	cfg.SequencerTimeout = 3
@@ -256,7 +269,7 @@ func TestRollupEngine_SequencerElector_NonSequencerSkips(t *testing.T) {
 func TestRollupEngine_SequencerElector_FailoverTakeover(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	cfg := DefaultRollupConfig()
 	cfg.SequencerTimeout = 3
@@ -306,7 +319,7 @@ func TestRollupEngine_SequencerElector_FailoverTakeover(t *testing.T) {
 func TestRollupEngine_SequencerElector_FailoverNotNextSequencer(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	cfg := DefaultRollupConfig()
 	cfg.SequencerTimeout = 3
@@ -339,7 +352,7 @@ func TestRollupEngine_SequencerElector_FailoverNotNextSequencer(t *testing.T) {
 func TestRollupEngine_SequencerElector_EpochChangeResetsMissCount(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	cfg := DefaultRollupConfig()
 	cfg.SequencerTimeout = 3
@@ -378,7 +391,7 @@ func TestRollupEngine_SequencerElector_EpochChangeResetsMissCount(t *testing.T) 
 func TestRollupEngine_SequencerElector_FailoverDisabled(t *testing.T) {
 	addrs := makeTestValidatorAddrs(3)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	cfg := DefaultRollupConfig()
 	cfg.SequencerTimeout = 0 // disable failover
@@ -407,7 +420,7 @@ func TestRollupEngine_SequencerElector_FailoverDisabled(t *testing.T) {
 func TestRollupEngine_SequencerElector_FullBatchProduction(t *testing.T) {
 	addrs := makeTestValidatorAddrs(2)
 	provider := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector := NewQPOSSequencerElector(provider)
+	elector := newLegacyBootstrapElector(provider)
 
 	cfg := DefaultRollupConfig()
 	cfg.SequencerTimeout = 2
@@ -463,7 +476,7 @@ func TestRollupEngine_SequencerElector_FullBatchProduction(t *testing.T) {
 
 	// Now test a non-sequencer node — verify no batches are produced.
 	provider2 := &mockValidatorSetProvider{validators: addrs, epoch: 0}
-	elector2 := NewQPOSSequencerElector(provider2)
+	elector2 := newLegacyBootstrapElector(provider2)
 	cfg2 := DefaultRollupConfig()
 	cfg2.SequencerTimeout = 2
 	cfg2.MinTxPerBatch = 1

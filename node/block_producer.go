@@ -2240,6 +2240,15 @@ func (bp *BlockProducer) processEpochBoundary(slot uint64) {
 	// for a slot is deterministically elected from the ON-CHAIN VRF accumulator
 	// (R55/R56), so deriving it once here and committing it in the census makes
 	// it authoritative for all nodes regardless of their local sync history.
+	//
+	// M4-F4 (audit): the collected attestations carry ValidatorIndex positions
+	// in THIS node's live insertion order (the order ProcessAttestation
+	// verified them in). The on-chain consumer resolves census indices through
+	// the canonical address-sorted order once the epoch-reward canonical order
+	// is active, so the indices must be translated into that domain BEFORE
+	// serialization; otherwise every consumer credits the position at the
+	// wrong address (and with the wrong stake-derived amount). The translation
+	// is inert (byte-identical census) before the activation epoch.
 	if census := bp.qpos.GetAttestationsForEpoch(epoch); len(census) > 0 {
 		startSlot := consensus.EpochStartSlot(epoch)
 		endSlot := startSlot + consensus.SlotsPerEpoch - 1
@@ -2257,12 +2266,25 @@ func (bp *BlockProducer) processEpochBoundary(slot uint64) {
 				proposers[att.Slot] = p
 			}
 		}
-		bp.mu.Lock()
-		if bp.epochCensus == nil {
-			bp.epochCensus = make(map[uint64][]byte)
+		vs := bp.qpos.GetValidatorSet()
+		if vs == nil && consensus.EpochRewardsUseCanonicalOrder(epoch) {
+			// The live indices cannot be translated into the canonical
+			// domain every consumer resolves against. Embed NO census rather
+			// than a wrong-attribution one: without a census every node
+			// applies zero rewards identically, whereas a live-order census
+			// would pay the wrong validators on every node.
+			bpLog.Warn("Epoch %d census skipped: validator set unavailable while the canonical reward order is active", epoch)
+		} else {
+			if vs != nil {
+				census, proposers = consensus.CanonicalizeCensusIndices(epoch, vs.Validators(), census, proposers)
+			}
+			bp.mu.Lock()
+			if bp.epochCensus == nil {
+				bp.epochCensus = make(map[uint64][]byte)
+			}
+			bp.epochCensus[epoch] = consensus.SerializeAttestationCensus(census, proposers)
+			bp.mu.Unlock()
 		}
-		bp.epochCensus[epoch] = consensus.SerializeAttestationCensus(census, proposers)
-		bp.mu.Unlock()
 	}
 
 	// P1-T2 (2026-07-14): Wire MinistryRevenue.DistributeEpochRewards into the

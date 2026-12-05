@@ -1408,17 +1408,22 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 		// activation epoch across nodes forks the chain. The old
 		// "non-genesis" error wording below is legacy text; the real gate
 		// is the block's epoch, as computed by vrfEnforcementActive.
+		//
+		// AUDIT HARDENING (vrf-accumulator-xor-unverified-input): before the
+		// activation epoch a block that CARRIES a VRF value must still prove
+		// it (see the else-branch below). Only a block that claims no value
+		// (zero hash) stays on the byte-identical legacy path.
 		v.mu.RLock()
 		vrfEnforced := v.vrfEnforced
 		hardeningEpoch := v.vrfEnforcedEpoch
 		configuredSeed := v.vrfSeed
+		syncingMode := v.syncingMode
 		v.mu.RUnlock()
 		// QR-40: epoch-gated activation. The gate is keyed on the BLOCK's
 		// epoch, not on height and not on a "non-genesis" string: every
 		// historical block (genesis, import, replay, fastboot) stays on the
 		// legacy path while blocks from the activation epoch onward require
-		// a valid VRF proof. This is the coordinated cutover the audit asked
-		// for; 0 keeps the pre-audit behavior byte-identically.
+		// a valid VRF proof. 0 keeps the value-less legacy path byte-identical.
 		if vrfEnforcementActive(block.Header.Epoch, vrfEnforced, hardeningEpoch) {
 			if len(block.Header.VRFProof) == 0 {
 				return nil, nil, fmt.Errorf("%w: VRF proof missing for non-genesis block at height %d",
@@ -1438,6 +1443,62 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 			if err := v.ValidateVRFProof(block.Header, vrfSeed); err != nil {
 				return nil, nil, fmt.Errorf("VRF proof verification failed at height %d: %w",
 					block.Header.Height, err)
+			}
+		} else if block.Header.VRFValue != (types.Hash{}) {
+			// AUDIT FIX (qau.vdf/vrf-accumulator-xor-unverified-input):
+			// Outside the enforcement epoch the accumulator equation in
+			// ValidateHeader still folds block.Header.VRFValue into the
+			// on-chain per-epoch accumulator, and that accumulator seeds
+			// proposer election for epoch+2. Skipping the proof check
+			// therefore let any proposer stamp an ARBITRARY 32-byte value
+			// into the shuffle seed (full grinding control) while the block
+			// still passed the "accumulator consistent with the header"
+			// equation, because that equation only recomputes XOR arithmetic
+			// over the unverified input.
+			//
+			// Fail closed: if a block CLAIMS a VRF value, the value must be
+			// backed by a proof and the proof must verify. A block that
+			// claims no value (zero hash) leaves the accumulator unchanged
+			// and stays on the legacy path, so pre-VRF history and
+			// key-less/devMode producers are unaffected. devnet keeps its
+			// behavior: ValidateVRFProof returns after presence checks in
+			// devMode (chain 1333), where cryptographic verification is
+			// deliberately skipped.
+			//
+			// R39-VRF-REPLAY (audit qau.vdf/pre-activation-vrf-proof-
+			// retroactive-history-verification): the CRYPTOGRAPHIC half is
+			// gated on !syncingMode. During initial sync the block is
+			// HISTORY: its proof was produced under the VRF output derivation
+			// of ITS era, and that derivation can legitimately differ from
+			// today's (CRND-03 changed it; the audit's other open question is
+			// whether pre-CRND-03 value-carrying blocks are part of the
+			// deployed history). Re-litigating that with today's derivation
+			// rejects honest blocks and stalls replay. No third party can
+			// exploit the relaxation: the whole header — VRF fields included
+			// — is covered by the proposer's block signature, so only the
+			// historical proposer could have chosen these bytes, and the
+			// signature check below still resolves that proposer through the
+			// same registry. Live validation — the actual grinding surface,
+			// where a proposer chooses the next epoch seed — keeps the full
+			// cryptographic check.
+			//
+			// The PRESENCE check stays unconditional in both modes: a value
+			// is never accepted without a proof, so a value-only block can
+			// only come from a buggy/legacy producer, never from this fix's
+			// relaxation.
+			if len(block.Header.VRFProof) == 0 {
+				return nil, nil, fmt.Errorf("%w: VRF value present without a VRF proof at height %d (epoch %d, enforcement inactive)",
+					ErrInvalidVRFProof, block.Header.Height, block.Header.Epoch)
+			}
+			if !syncingMode {
+				vrfSeed := configuredSeed
+				if vrfSeed == (types.Hash{}) {
+					vrfSeed = block.Header.ParentHash
+				}
+				if err := v.ValidateVRFProof(block.Header, vrfSeed); err != nil {
+					return nil, nil, fmt.Errorf("VRF proof verification failed at height %d (value present outside enforcement): %w",
+						block.Header.Height, err)
+				}
 			}
 		}
 	}

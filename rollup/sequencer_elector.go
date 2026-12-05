@@ -112,16 +112,26 @@ type QPOSSequencerElector struct {
 	// zero hash, REFUSE to elect a sequencer and return
 	// ErrVRFSeedNotAvailable instead — the audit's recommendation to
 	// "defer sequencer election until at least one VRF seed is
-	// available". A hard defer unconditionally would break genesis /
-	// bootstrap on devnet (where VRF accumulators populate over the
-	// first few epochs), so the gate is per-epoch: operationally,
-	// minVRFEpoch is set to a small multiple of `epochsPerVRFReset`
-	// (e.g. 3 epochs = 3 * 43200 / 12 ≈ 6 hours on mainnet) by the
-	// node startup wiring, after which the consistent-hash fallback is
-	// only legal for the bootstrap-only epochs. Default 0 preserves
-	// legacy behavior (never defer).
+	// available".
+	//
+	// AUDIT FIX (node/rollup-minvrfepoch-zero): the zero value is NOT an
+	// implicit "gate off" any more. 0 means the gate applies from genesis
+	// (fail closed on the predictable keccak256(epoch) fallback), matching
+	// the TxChainIDEnforcement convention. An operator who deliberately
+	// wants the legacy unbounded fallback must pass MinVRFEpochDisabled
+	// (max uint64), which is an explicit, greppable opt-out. The previous
+	// `minEpoch > 0` guard made "unset" and "disabled" the same value, so
+	// the shipped default left the fallback unbounded rather than confining
+	// it to a bootstrap window.
 	minVRFEpoch uint64
 }
+
+// MinVRFEpochDisabled is the explicit opt-out sentinel for SetMinVRFEpoch:
+// it keeps the legacy bootstrap fallback (keccak256(epoch) % n) legal for
+// every epoch, including epochs whose VRF seed is the zero hash. It exists so
+// that "unset" (0 = gate from genesis, the hardened default) and "disabled"
+// are distinct, explicit values.
+const MinVRFEpochDisabled uint64 = ^uint64(0)
 
 // SetMinVRFEpoch sets the minimum epoch at which the elector will REQUIRE
 // a non-zero VRF seed (P3-RL-05, 2026-08-03). Epochs >= this threshold
@@ -130,11 +140,11 @@ type QPOSSequencerElector struct {
 // Idempotent. Thread-safe; intended to be called ONCE during node
 // startup wiring before the first Get/GetCurrentSequencer call.
 //
-// Production: set this to a value > 0 once the node has observed the
-// consensus layer producing VRF accumulators reliably (e.g. set to
-// currentEpoch + 3 so the next three epochs continue to tolerate
-// bootstrap-only behavior while subsequent epochs require real VRF).
-// 0 reverts to the legacy unbounded-fallback behavior.
+// AUDIT FIX (node/rollup-minvrfepoch-zero): 0 now means "gate from genesis"
+// (fail closed on a zero seed), not "gate off". Pass MinVRFEpochDisabled for
+// the legacy unbounded fallback. A bounded bootstrap window is still
+// expressible explicitly (e.g. currentEpoch+3), which is the recommended
+// rollout: a few epochs tolerate bootstrap, everything after requires VRF.
 func (e *QPOSSequencerElector) SetMinVRFEpoch(epoch uint64) {
 	e.mu.Lock()
 	e.minVRFEpoch = epoch
@@ -174,7 +184,7 @@ func (e *QPOSSequencerElector) GetCurrentSequencer(epoch uint64) (types.Address,
 	e.mu.RLock()
 	minEpoch := e.minVRFEpoch
 	e.mu.RUnlock()
-	if seed == (types.Hash{}) && epoch >= minEpoch && minEpoch > 0 {
+	if seed == (types.Hash{}) && minEpoch != MinVRFEpochDisabled && epoch >= minEpoch {
 		return types.Address{}, fmt.Errorf("%w: epoch=%d minVRFEpoch=%d",
 			ErrVRFSeedNotAvailable, epoch, minEpoch)
 	}
@@ -235,7 +245,7 @@ func (e *QPOSSequencerElector) GetNextSequencer(epoch uint64) (types.Address, er
 	e.mu.RLock()
 	minEpoch := e.minVRFEpoch
 	e.mu.RUnlock()
-	if seed == (types.Hash{}) && epoch+1 >= minEpoch && minEpoch > 0 {
+	if seed == (types.Hash{}) && minEpoch != MinVRFEpochDisabled && epoch+1 >= minEpoch {
 		return types.Address{}, fmt.Errorf("%w: next-epoch=%d minVRFEpoch=%d",
 			ErrVRFSeedNotAvailable, epoch+1, minEpoch)
 	}

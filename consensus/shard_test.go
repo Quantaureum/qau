@@ -1454,8 +1454,14 @@ func TestShardChain_ComputeStateRoot_Deterministic(t *testing.T) {
 	txRoot := types.Hash{0x02}
 	crossMsgRoot := types.Hash{0x03}
 
-	root1 := chain.ComputeStateRoot(1, parentHash, txRoot, crossMsgRoot)
-	root2 := chain.ComputeStateRoot(1, parentHash, txRoot, crossMsgRoot)
+	root1, err := chain.ComputeStateRoot(1, parentHash, txRoot, crossMsgRoot)
+	if err != nil {
+		t.Fatalf("ComputeStateRoot failed: %v", err)
+	}
+	root2, err := chain.ComputeStateRoot(1, parentHash, txRoot, crossMsgRoot)
+	if err != nil {
+		t.Fatalf("ComputeStateRoot (repeat) failed: %v", err)
+	}
 
 	if root1 != root2 {
 		t.Fatalf("ComputeStateRoot is not deterministic: %x vs %x", root1, root2)
@@ -1465,7 +1471,10 @@ func TestShardChain_ComputeStateRoot_Deterministic(t *testing.T) {
 	}
 
 	// Different inputs should produce different roots.
-	root3 := chain.ComputeStateRoot(2, parentHash, txRoot, crossMsgRoot)
+	root3, err := chain.ComputeStateRoot(2, parentHash, txRoot, crossMsgRoot)
+	if err != nil {
+		t.Fatalf("ComputeStateRoot (height 2) failed: %v", err)
+	}
 	if root3 == root1 {
 		t.Fatal("expected different stateRoot for different height")
 	}
@@ -1500,7 +1509,10 @@ func TestShardChain_SetStateDB_RealStateRoot(t *testing.T) {
 	crossMsgRoot := types.Hash{0x03}
 
 	// ComputeStateRoot should call CommitWithBlock and return the real root.
-	root := chain.ComputeStateRoot(1, parentHash, txRoot, crossMsgRoot)
+	root, err := chain.ComputeStateRoot(1, parentHash, txRoot, crossMsgRoot)
+	if err != nil {
+		t.Fatalf("ComputeStateRoot failed: %v", err)
+	}
 	if root == (types.Hash{}) {
 		t.Fatal("expected non-zero real stateRoot from StateDB")
 	}
@@ -2808,7 +2820,7 @@ func BenchmarkShardChain_ComputeStateRoot(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = chain.ComputeStateRoot(2, types.Hash{0x01}, types.Hash{0x02}, types.Hash{0x03})
+		_, _ = chain.ComputeStateRoot(2, types.Hash{0x01}, types.Hash{0x02}, types.Hash{0x03})
 	}
 }
 
