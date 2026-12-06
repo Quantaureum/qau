@@ -1522,10 +1522,28 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 		// Fail-closed: refuse the block so sync aborts with an error.
 		if len(s.unvalidatedBlocks) >= maxUnvalidatedBlocks {
 			s.mu.Unlock()
-			syncLog.Error("ProcessBlock: unvalidated-block marker cap reached (%d entries) — "+
-				"aborting sync to prevent unbounded memory growth (IN-08), block %d",
-				maxUnvalidatedBlocks, blk.Header.Height)
-			return fmt.Errorf("sync aborted: unvalidated-block marker cap reached (%d entries) — IN-08", maxUnvalidatedBlocks)
+			// R97c-UNVALIDATED-DRAIN (2026-12-06): before refusing the block,
+			// drain every marker at or below stateVerifiedHeight — a verified
+			// cumulative state root has already proven those blocks (same
+			// reasoning as R97b). This cannot widen the fail-closed surface,
+			// and it downgrades a mid-catch-up freeze into a self-heal
+			// whenever proven markers occupy capacity. If the map is STILL at
+			// cap the block is refused exactly as before — the IN-08 abort
+			// semantics are unchanged.
+			s.mu.RLock()
+			verifiedH := s.stateVerifiedHeight
+			s.mu.RUnlock()
+			if verifiedH > 0 {
+				s.drainUnvalidatedMarkersUpTo(verifiedH)
+			}
+			s.mu.Lock()
+			if len(s.unvalidatedBlocks) >= maxUnvalidatedBlocks {
+				s.mu.Unlock()
+				syncLog.Error("ProcessBlock: unvalidated-block marker cap reached (%d entries) — "+
+					"aborting sync to prevent unbounded memory growth (IN-08), block %d",
+					maxUnvalidatedBlocks, blk.Header.Height)
+				return fmt.Errorf("sync aborted: unvalidated-block marker cap reached (%d entries) — IN-08", maxUnvalidatedBlocks)
+			}
 		}
 		s.unvalidatedBlocks[blockHash] = blk.Header.Height
 		s.mu.Unlock()
@@ -1601,12 +1619,23 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 	// stateRoot/receiptRoot have been re-verified by re-execution. Clear the
 	// unvalidated marker so consumers can trust canonical state at this hash.
 	//
-	// IMPORTANT (R38-P1-08): The clear MUST be gated by `!s.isSyncActive()`.
+	// IMPORTANT (R38-P1-08): The clear MUST NOT run on the plain sync path.
 	// Previously the delete ran UNCONDITIONALLY here, which erased the marker
 	// that the sync path had just written a few lines above — making the
-	// "unvalidated" guarantee a no-op. This is the surgical fix: only the
-	// non-sync branch (which actually ran applyBlock) gets to clear the marker.
-	if !s.isSyncActive() {
+	// "unvalidated" guarantee a no-op. This is the surgical fix: only a path
+	// that actually ran applyBlock gets to clear the marker.
+	//
+	// R97c-UNVALIDATED-DRAIN (2026-12-06): FULL sync mode re-executes every
+	// block (applyBlock runs in the branch above even while sync is active),
+	// so a marker written on the sync path for this hash is stale the moment
+	// apply succeeds. The old `!s.isSyncActive()`-only gate never cleared it,
+	// so a full-mode replay (e.g. a genesis / low-checkpoint resync) marked
+	// every block and accumulated until the fail-closed maxUnvalidatedBlocks
+	// cap aborted sync mid-replay — a chain longer than 100000 blocks could
+	// never complete a full resync. Clear whenever applyBlock actually ran;
+	// if apply FAILS the marker survives (and the M4-F1 rollback path handles
+	// it), keeping the fail-closed semantics intact.
+	if !s.isSyncActive() || s.IsFullSyncMode() {
 		s.mu.Lock()
 		delete(s.unvalidatedBlocks, blockHash)
 		s.mu.Unlock()
@@ -5771,6 +5800,19 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 		if cb != nil {
 			cb(toHeight)
 		}
+		// R97c-UNVALIDATED-DRAIN (2026-12-06): the R63 decision above marks
+		// the canonical chain through toHeight authoritative
+		// (stateVerifiedHeight = toHeight) — the same cumulative-root trust
+		// R97b-UNVALIDATED-DRAIN applies when the final verification MATCHES.
+		// Returning without the drain left every marker at or below toHeight
+		// alive (notably stranded ones below fromHeight, which no future
+		// rebuild can reach), so every mismatch rebuild leaked toward the
+		// fail-closed maxUnvalidatedBlocks cap — and once the cap froze
+		// currentHeight, startHeight == currentHeight and verified == current
+		// disarmed the rebuild triggers permanently (production RPC follower
+		// freeze, 2026-12-06). Drain so the trust decision and the fail-closed
+		// surface agree.
+		s.drainUnvalidatedMarkersUpTo(toHeight)
 		return true
 	}
 	syncLog.Info("rebuildState: state root verified at block %d (computed=%x header=%x)",
@@ -5817,31 +5859,7 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 	// monotonically toward the fail-closed maxUnvalidatedBlocks cap.
 	// Markers ABOVE toHeight are deliberately preserved — nothing has proven
 	// them.
-	s.mu.Lock()
-	toDrain := markersDrainedByVerifiedRoot(s.unvalidatedBlocks, toHeight)
-	for h := range toDrain {
-		delete(s.unvalidatedBlocks, h)
-	}
-	s.mu.Unlock()
-	if len(toDrain) > 0 {
-		cleared, failedClear := 0, 0
-		for h := range toDrain {
-			if s.blockStore == nil {
-				break
-			}
-			if err := s.blockStore.ClearBlockUnvalidated(h); err != nil {
-				failedClear++
-				if failedClear <= 3 {
-					syncLog.Warn("rebuildState: failed to clear durable unvalidated marker %x: %v", h[:8], err)
-				}
-				continue
-			}
-			cleared++
-		}
-		syncLog.Info("rebuildState: drained %d unvalidated-block markers at or below the verified "+
-			"height %d (durable cleared=%d failed=%d) — the cumulative state root proves them "+
-			"(R97b-UNVALIDATED-DRAIN)", len(toDrain), toHeight, cleared, failedClear)
-	}
+	s.drainUnvalidatedMarkersUpTo(toHeight)
 
 	// R38-P1-08 Fix 4: any marker that remains is either above the verified
 	// height (not yet proven) or failed re-application. Those must NOT be
@@ -5875,4 +5893,50 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 			remainingUnvalidated)
 	}
 	return true
+}
+
+// drainUnvalidatedMarkersUpTo clears every unvalidated-block marker at or
+// below verifiedHeight from the in-memory map and the durable block store.
+//
+// The caller must have established a trust decision that covers the
+// cumulative state through verifiedHeight: either a final state-root
+// verification that MATCHED the canonical header (R97b-UNVALIDATED-DRAIN),
+// or the R63-STATE-ROOT-TRUST acceptance of the canonical chain (R97c,
+// 2026-12-06). Chain state is cumulative — the state root at height N
+// commits to every state transition from genesis through N — so a marker at
+// height <= N records a doubt that decision has resolved; keeping it makes
+// the fail-closed surface disagree with the verified height and leaks toward
+// the maxUnvalidatedBlocks cap (IN-08 abort). Markers ABOVE verifiedHeight
+// are preserved: nothing has proven those blocks, and clearing them would
+// turn a fail-closed surface into a false all-clear.
+//
+// Callers must NOT hold s.mu.
+func (s *Syncer) drainUnvalidatedMarkersUpTo(verifiedHeight uint64) {
+	s.mu.Lock()
+	toDrain := markersDrainedByVerifiedRoot(s.unvalidatedBlocks, verifiedHeight)
+	for h := range toDrain {
+		delete(s.unvalidatedBlocks, h)
+	}
+	s.mu.Unlock()
+	if len(toDrain) == 0 {
+		return
+	}
+	cleared, failedClear := 0, 0
+	for h := range toDrain {
+		if s.blockStore == nil {
+			break
+		}
+		if err := s.blockStore.ClearBlockUnvalidated(h); err != nil {
+			failedClear++
+			if failedClear <= 3 {
+				syncLog.Warn("drainUnvalidatedMarkersUpTo: failed to clear durable unvalidated marker %x (height <= %d): %v",
+					h[:8], verifiedHeight, err)
+			}
+			continue
+		}
+		cleared++
+	}
+	syncLog.Info("drained %d unvalidated-block markers at or below the verified "+
+		"height %d (durable cleared=%d failed=%d) — the cumulative state root proves them "+
+		"(R97b/R97c-UNVALIDATED-DRAIN)", len(toDrain), verifiedHeight, cleared, failedClear)
 }
