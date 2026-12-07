@@ -1166,46 +1166,10 @@ func (s *StateDB) RecoverConsistency() error {
 	// Marker exists — rebuild the Verkle tree from BoltDB account state.
 	log.Printf("[WARN] state_db: R4-DATA-03: commit-pending marker detected — rebuilding Verkle tree from BoltDB account state")
 
-	// Create a fresh Verkle tree with the same persistent DB. The tree will
-	// load its own nodes from BoltDB via loadFromDB(), but we overwrite them
-	// by re-inserting all accounts from the authoritative BoltDB state.
-	newTrie := trie.NewVerkleTree(256, s.db)
-
-	// Iterate all accounts from BoltDB and re-insert into the new tree.
-	iter := s.db.NewIterator(accountPrefix, nil)
-	defer iter.Release()
-
-	count := 0
-	for iter.Next() {
-		key := iter.Key()
-		if len(key) <= len(accountPrefix) {
-			continue
-		}
-		addr := make([]byte, len(key)-len(accountPrefix))
-		copy(addr, key[len(accountPrefix):])
-
-		// AUDIT ROUND-3 2026-08-17 FIX: validate the address length
-		// BEFORE any use. A corrupted/short account key (len 1..7) used to
-		// reach the addr[:8] slice in the Put error message below and
-		// panic — inside the crash-recovery path, turning a graceful
-		// fail-closed error into a startup crash. Recovery must never
-		// panic on corrupt data; reject the malformed key explicitly.
-		if len(addr) != types.AddressLength {
-			return fmt.Errorf("RecoverConsistency: malformed account key (address length %d, want %d) — BoltDB data may be corrupted ()", len(addr), types.AddressLength)
-		}
-
-		value := iter.Value()
-		if err := newTrie.Put(addr, value); err != nil {
-			return fmt.Errorf("RecoverConsistency: failed to rebuild Verkle tree for account %x: %w", addr[:8], err)
-		}
-		count++
+	rebuildCount, rebuiltRoot, err := s.rebuildTrieFromAccountsLocked()
+	if err != nil {
+		return fmt.Errorf("RecoverConsistency: %w", err)
 	}
-	if err := iter.Error(); err != nil {
-		return fmt.Errorf("RecoverConsistency: iterator error: %w", err)
-	}
-
-	// Replace the stale Verkle tree with the rebuilt one.
-	s.stateTrie = newTrie
 
 	// R32-P2-05 FIX (2026-07-28): Verify the rebuilt tree's root matches
 	// the last successfully committed root. If they differ, the rebuild
@@ -1216,7 +1180,6 @@ func (s *StateDB) RecoverConsistency() error {
 	// If lastCommittedRootKey is missing (first run, or the P2-05 persist
 	// failed), skip the check — the root is defense-in-depth, not a
 	// correctness requirement, and there's no reference to compare against.
-	rebuiltRoot := s.rootLocked()
 	if persistedRootBytes, err := s.db.Get(lastCommittedRootKey); err == nil && len(persistedRootBytes) == types.HashLength {
 		var persistedRoot types.Hash
 		copy(persistedRoot[:], persistedRootBytes)
@@ -1264,8 +1227,87 @@ func (s *StateDB) RecoverConsistency() error {
 		log.Printf("[ERROR] state_db: R39-P3-01: failed to clear commit-pending marker after rebuild: %v — next startup will run RecoverConsistency again (no corruption, just wasted work)", err)
 	}
 
-	log.Printf("[INFO] state_db: R4-DATA-03: Verkle tree rebuilt from %d accounts, new root=%s", count, rebuiltRoot.String())
+	log.Printf("[INFO] state_db: R4-DATA-03: Verkle tree rebuilt from %d accounts, new root=%s", rebuildCount, rebuiltRoot.String())
 	return nil
+}
+
+// rebuildTrieFromAccountsLocked builds a fresh Verkle tree from the durable
+// account keys and swaps it in as the live tree. Returns the number of
+// accounts rebuilt and the resulting root.
+//
+// Caller must hold s.mu (RecoverConsistency and the public
+// RebuildTrieFromAccounts wrapper are the only intended callers).
+func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
+	// Create a fresh Verkle tree with the same persistent DB. The tree will
+	// load its own nodes from BoltDB via loadFromDB(), but we overwrite them
+	// by re-inserting all accounts from the authoritative BoltDB state.
+	newTrie := trie.NewVerkleTree(256, s.db)
+
+	// Iterate all accounts from BoltDB and re-insert into the new tree.
+	iter := s.db.NewIterator(accountPrefix, nil)
+	defer iter.Release()
+
+	count := 0
+	for iter.Next() {
+		key := iter.Key()
+		if len(key) <= len(accountPrefix) {
+			continue
+		}
+		addr := make([]byte, len(key)-len(accountPrefix))
+		copy(addr, key[len(accountPrefix):])
+
+		// AUDIT ROUND-3 2026-08-17 FIX: validate the address length
+		// BEFORE any use. A corrupted/short account key (len 1..7) used to
+		// reach the addr[:8] slice in the Put error message below and
+		// panic — inside the crash-recovery path, turning a graceful
+		// fail-closed error into a startup crash. Recovery must never
+		// panic on corrupt data; reject the malformed key explicitly.
+		if len(addr) != types.AddressLength {
+			return count, types.Hash{}, fmt.Errorf("malformed account key (address length %d, want %d) — BoltDB data may be corrupted ()", len(addr), types.AddressLength)
+		}
+
+		value := iter.Value()
+		if err := newTrie.Put(addr, value); err != nil {
+			return count, types.Hash{}, fmt.Errorf("failed to rebuild Verkle tree for account %x: %w", addr[:8], err)
+		}
+		count++
+	}
+	if err := iter.Error(); err != nil {
+		return count, types.Hash{}, fmt.Errorf("iterator error: %w", err)
+	}
+
+	// Replace the stale Verkle tree with the rebuilt one.
+	s.stateTrie = newTrie
+	return count, s.rootLocked(), nil
+}
+
+// RebuildTrieFromAccounts rebuilds the in-memory Verkle tree from the durable
+// account keys and returns the resulting state root.
+//
+// Why this exists: the snap-sync import path (ImportAccount) writes raw
+// account keys WITHOUT updating the trie, so a node whose state came from a
+// completed snap import has an empty in-memory tree (Root() returns the zero
+// hash) while the durable account set is the pivot-era state. Callers use the
+// returned root to verify that durable state against an independently trusted
+// root — the snap pivot marker's state root — before resuming from it.
+//
+// Unlike RecoverConsistency this is not gated on the commit-pending marker and
+// performs no verification of its own: it never mutates durable keys, it only
+// rebuilds the in-memory tree from what is already on disk.
+func (s *StateDB) RebuildTrieFromAccounts() (types.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// The rebuild only stages in-memory trie nodes, but it reads the whole
+	// durable account range and swaps the live tree; serialize it against the
+	// other durable writers (import/promote/commit) the same way ImportAccount
+	// does.
+	defer s.lockDurableGate()()
+
+	if s.db == nil {
+		return types.Hash{}, nil
+	}
+	_, root, err := s.rebuildTrieFromAccountsLocked()
+	return root, err
 }
 
 // GetAccount retrieves an account by address.
@@ -4440,6 +4482,42 @@ func (s *StateDB) pruneHistoryLocked(currentBlock uint64) {
 	}
 }
 
+// trieNodeCacheTrimThreshold bounds the state trie's in-memory node-version
+// cache (trie.VerkleTree.NodeCount). Every commit stores new node versions
+// for every internal node on each changed account's trie path and nothing
+// evicts old versions, so an untrimmed cache grows linearly with committed
+// height (~8KB per internal-node version; a multi-hundred-thousand-block
+// single-process full replay retains tens of GB). When a durable commit
+// leaves the cache above this threshold, maybeTrimTrieNodeCache drops all
+// cached versions except the current root; trimmed versions reload from the
+// persistent DB on demand. 300k entries corresponds to roughly 2.5GB of
+// retained heap — a height-independent sawtooth ceiling. Test hook: lowered
+// by tests to exercise the trim without hundreds of thousands of accounts.
+var trieNodeCacheTrimThreshold = 300_000
+
+// maybeTrimTrieNodeCache bounds the state trie's in-memory node cache after a
+// durable commit. It must only run between commits: the preceding Commit has
+// already Flushed every cached node version to the persistent DB, so dropping
+// all versions but the current root is safe (trie.VerkleTree.TrimNodeCache
+// contract) and trimmed versions reload from disk on demand via the trie's
+// AUDIT DATA-02 fallback. The check is O(1) per commit (map length under a
+// read lock); the trim itself is O(1) (map swap keeping the root entry).
+func (s *StateDB) maybeTrimTrieNodeCache() {
+	s.mu.RLock()
+	stateTrie := s.stateTrie
+	s.mu.RUnlock()
+	if stateTrie == nil {
+		return
+	}
+	if stateTrie.NodeCount() <= trieNodeCacheTrimThreshold {
+		return
+	}
+	if removed := stateTrie.TrimNodeCache(); removed > 0 {
+		log.Printf("[INFO] state_db: trimmed %d state-trie node cache entries (cache exceeded %d entries); trimmed versions reload from the persistent DB on demand",
+			removed, trieNodeCacheTrimThreshold)
+	}
+}
+
 // CommitWithBlock commits state changes and manages snapshots/pruning.
 // Rollback handling: Commit() flushes the journal atomically (it either
 // returns a root or an error with the dirty state still intact for retry);
@@ -4452,6 +4530,12 @@ func (s *StateDB) CommitWithBlock(blockHeight uint64) (types.Hash, error) {
 	if err != nil {
 		return types.Hash{}, fmt.Errorf("failed to commit state: %w", err)
 	}
+
+	// Bound the state trie's in-memory node-version cache (see
+	// maybeTrimTrieNodeCache): the durable commit above Flushed every cached
+	// version to the persistent DB, so trimming dead historical versions is
+	// safe exactly at this point.
+	s.maybeTrimTrieNodeCache()
 
 	// R57-ACC-OPT (2026-08-07): Record the last durably-committed block height
 	// so rebuildState can resume incrementally instead of re-applying the
@@ -4524,6 +4608,10 @@ func (s *StateDB) CommitWithBlockContext(ctx context.Context, blockHeight uint64
 	if err := ctx.Err(); err != nil {
 		return types.Hash{}, err
 	}
+
+	// Bound the state trie's in-memory node-version cache, exactly as
+	// CommitWithBlock does (see maybeTrimTrieNodeCache).
+	s.maybeTrimTrieNodeCache()
 
 	// R57-ACC-OPT (2026-08-07): Record the last durably-committed block height
 	// so rebuildState can resume incrementally instead of re-applying the
@@ -4861,7 +4949,15 @@ func (s *StateDB) ClearSnapImport() error {
 	defer s.lockDurableGate()()
 
 	if len(s.snapImportedKeys) == 0 {
-		return nil
+		// Empty-ledger deletes must never be reported as a successful
+		// discard. The ledger is memory-only and dies with the process, so
+		// an empty ledger here means either (a) no snap data ever arrived in
+		// this session, or (b) the session survived a restart and any
+		// previously imported keys are now untracked — silently returning
+		// nil in case (b) let a caller log "discarded imported state" while
+		// pivot-era keys stayed on disk. Fail loudly instead.
+		log.Printf("[ERROR] state_db: ClearSnapImport: import ledger is EMPTY — nothing to delete; if an import was expected, its in-memory ledger was lost (restart) or no snap data arrived, and previously imported keys cannot be surgically removed")
+		return fmt.Errorf("ClearSnapImport: import ledger is empty (nothing to delete); an empty delete is not a successful discard")
 	}
 	batch := s.db.NewBatch()
 	written := 0
@@ -4885,6 +4981,137 @@ func (s *StateDB) ClearSnapImport() error {
 		}
 	}
 	s.snapImportedKeys = nil
+	return nil
+}
+
+// stateWipePrefixes lists every durable key family the state database owns.
+// The Verkle node prefix ("vnode:") lives in the trie package; it is included
+// here so a wipe leaves no stale trie nodes that a later loadFromDB could
+// resurrect into a wrong root.
+func stateWipePrefixes() [][]byte {
+	return [][]byte{
+		accountPrefix,
+		storagePrefix,
+		codePrefix,
+		epochRewardAppliedPrefix,
+		[]byte(trie.VnodePrefix),
+		[]byte("xsnap:"),
+	}
+}
+
+// stateWipeMetadataKeys lists the single metadata anchor keys owned by the
+// state database (they carry no shared prefix family).
+func stateWipeMetadataKeys() [][]byte {
+	return [][]byte{
+		commitPendingKey,
+		lastCommittedRootKey,
+		lastCommittedHeightKey,
+	}
+}
+
+// deleteAllWithPrefix deletes every key under prefix in bounded batches.
+// Keys are materialized before each batch write (a live bbolt iterator must
+// not observe mutations from the same writer), and each round deletes at
+// least the keys it collected, so the loop always makes progress.
+func deleteAllWithPrefix(d db.Database, prefix []byte) error {
+	const chunk = 2000
+	for {
+		keys := make([][]byte, 0, chunk)
+		iter := d.NewIterator(prefix, nil)
+		for len(keys) < chunk && iter.Next() {
+			key := make([]byte, len(iter.Key()))
+			copy(key, iter.Key())
+			keys = append(keys, key)
+		}
+		iterErr := iter.Error()
+		iter.Release()
+		if iterErr != nil {
+			return fmt.Errorf("deleteAllWithPrefix(%q): iterator error: %w", prefix, iterErr)
+		}
+		if len(keys) == 0 {
+			return nil
+		}
+		batch := d.NewBatch()
+		for _, key := range keys {
+			if err := batch.Delete(key); err != nil {
+				return err
+			}
+		}
+		if err := batch.Write(); err != nil {
+			return err
+		}
+	}
+}
+
+// resetInMemoryStateLocked drops every in-memory cache/journal/execution
+// layer and installs a fresh empty Verkle tree, leaving only identity
+// fields (db handle, durable-writer control block, cache size and pruning
+// configuration) untouched. Caller must hold s.mu.
+func (s *StateDB) resetInMemoryStateLocked() {
+	s.dirtyAccounts = make(map[types.Address]*Account)
+	s.dirtyStorage = make(map[types.Address]map[types.Hash]types.Hash)
+	s.pendingCodeWrites = make(map[types.Hash][]byte)
+	s.pendingEpochRewardMarks = make(map[uint64]uint64)
+	s.accountCache = make(map[types.Address]*Account)
+	s.cacheAccessTime = make(map[types.Address]int64)
+	s.storageCache = make(map[storageCacheKey]types.Hash)
+	s.stateTrie = trie.NewVerkleTree(256, s.db)
+	s.stateSnapshots = make(map[uint64]types.Hash)
+	s.lastPrunedBlock = 0
+	s.lastSnapshotBlock = 0
+	s.prunedAccounts = 0
+	s.modificationLog = make(map[uint64][]types.Address)
+	s.addressRefs = make(map[types.Address]uint64)
+	s.addressLastModified = make(map[types.Address]uint64)
+	s.beforeImages = make(map[uint64]map[types.Address]*accountBeforeImage)
+	s.accessList = newAccessList()
+	s.logs = make([]*Log, 0)
+	s.selfDestructs = make(map[types.Address]struct{})
+	s.selfDestructBeneficiaries = make(map[types.Address]types.Address)
+	s.transientStorage = newTransientStorage()
+	s.snapshots = nil
+	s.nextSnapshotID = 0
+	s.lastCommittedHeight = 0
+	s.snapImportedKeys = nil
+	s.lastError = nil
+}
+
+// WipeAllState deletes every durable key owned by the state database and
+// resets the in-memory layers to a freshly-allocated state.
+//
+// This is the fail-closed recovery for "persisted state cannot be verified
+// against its recorded provenance" (the snap pivot marker reconciliation at
+// node startup): replaying canonical history OVER unverifiable leftover state
+// would fail nonce validation against stale accounts and wedge the node, so
+// the state must be removed, not trusted. The node's boot flow re-applies
+// genesis allocations afterwards (the wipe runs before the "state already
+// persisted" check), yielding a clean from-genesis full replay.
+//
+// Durable key families removed: accounts ("a"), contract storage ("s"),
+// contract code ("c"), Verkle tree nodes ("vnode:"), pruner snapshots
+// ("xsnap:"), epoch-reward idempotency markers, and the commit/height/root
+// anchor keys.
+func (s *StateDB) WipeAllState() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// This deletes durable keys across every state-owned prefix, so it holds
+	// the writer gate for the whole wipe (same reasoning as ClearSnapImport).
+	defer s.lockDurableGate()()
+
+	if s.db == nil {
+		return nil
+	}
+	for _, prefix := range stateWipePrefixes() {
+		if err := deleteAllWithPrefix(s.db, prefix); err != nil {
+			return fmt.Errorf("WipeAllState: failed to delete prefix %q: %w", prefix, err)
+		}
+	}
+	for _, key := range stateWipeMetadataKeys() {
+		if err := s.db.Delete(key); err != nil {
+			return fmt.Errorf("WipeAllState: failed to delete metadata key %q: %w", key, err)
+		}
+	}
+	s.resetInMemoryStateLocked()
 	return nil
 }
 

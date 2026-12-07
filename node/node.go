@@ -659,6 +659,13 @@ type Node struct {
 	blockInsertPanicCount atomic.Uint64
 	panicRestartThreshold int
 
+	// R62×R38-SNAP-PIVOT-MARKER: set by reconcileSnapPivotState (initState)
+	// when the durable state failed verification against the snap pivot
+	// marker and was wiped for a from-genesis full replay. Forces full sync
+	// mode at syncer construction so the re-applied genesis replays every
+	// block instead of re-entering snap.
+	forceFullSyncAfterStateReset bool
+
 	// R79-STAKING-RESYNC (2026-08-28): blockInsertLoop skips the per-block
 	// staking sync while the syncer is active (see the `!IsSyncing()` guard),
 	// but nothing ever replayed those skipped blocks, so a stake/unstake tx
@@ -2177,6 +2184,19 @@ func (n *Node) initState() error {
 		n.stateDB = state.NewStateDB(stateDB)
 	}
 
+	// R62×R38-SNAP-PIVOT-MARKER: reconcile the durable state against the
+	// snap pivot marker BEFORE the "state already persisted" check. A
+	// completed snap import stores raw account keys with no trie nodes and
+	// no committed-height anchor, so its only durable provenance is the
+	// pivot marker. If the state does not verify against that marker, it is
+	// wiped here: the hasState check below then sees an empty state, genesis
+	// is re-applied by the normal flow, and the node full-replays from a
+	// clean base (fail-closed self-healing) instead of replaying history
+	// over unverifiable leftover state.
+	if err := n.reconcileSnapPivotState(); err != nil {
+		return err
+	}
+
 	// Check if state already has data (i.e. persisted from previous run)
 	hasState := false
 	if n.genesis != nil {
@@ -2286,6 +2306,69 @@ func (n *Node) initState() error {
 		}
 	}
 
+	return nil
+}
+
+// reconcileSnapPivotState verifies the durable state against the persisted
+// snap pivot marker at boot. Called from initState right after the stateDB is
+// created and BEFORE the hasState/genesis-init decision, so a failed
+// verification flows into a clean from-genesis full replay:
+//
+//   - marker absent, or the state verifiably covers the pivot (its committed
+//     height reached the pivot, or a rebuild from the raw account keys
+//     reproduces the marker's state root, and the pivot block still anchors
+//     the store): nothing to do — the syncer's Start() lifts the head along
+//     the marker.
+//   - otherwise the marker is a lie about the local state (leftover
+//     pivot-era accounts whose provenance cannot be established, or store
+//     tampering): the marker is cleared, the state is wiped, full sync mode
+//     is forced at syncer construction, and the empty state makes the caller
+//     re-apply genesis. Replaying history OVER the leftover state would fail
+//     nonce validation against stale accounts and wedge the node — removal,
+//     not trust, is the fail-closed answer.
+func (n *Node) reconcileSnapPivotState() error {
+	if n.blockStore == nil || n.stateDB == nil {
+		return nil
+	}
+	markerH, markerRoot, ok := n.blockStore.SnapPivotMarker()
+	if !ok || markerH == 0 {
+		return nil
+	}
+
+	covered := false
+	rejectReason := ""
+	if n.stateDB.LastCommittedHeight() >= markerH {
+		covered = true
+	} else {
+		root, err := n.stateDB.RebuildTrieFromAccounts()
+		if err != nil {
+			rejectReason = fmt.Sprintf("account-state rebuild failed: %v", err)
+		} else if root == markerRoot {
+			covered = true
+		} else {
+			rejectReason = fmt.Sprintf("rebuilt state root %x does not match the marker root", root[:8])
+		}
+	}
+	if covered {
+		pivotBlk, pivotErr := n.blockStore.GetBlockByHeight(markerH)
+		if pivotErr != nil || pivotBlk == nil {
+			covered = false
+			rejectReason = "pivot block is missing from the block store"
+		}
+	}
+	if covered {
+		return nil
+	}
+
+	nodeLog.Error("reconcileSnapPivotState: snap pivot marker covers height %d (root %x) but the durable state does not verify against it (%s) — wiping state for a clean from-genesis full replay (fail-closed)",
+		markerH, markerRoot[:8], rejectReason)
+	if err := n.blockStore.ClearSnapPivotMarker(); err != nil {
+		return fmt.Errorf("reconcileSnapPivotState: failed to clear the unverifiable snap pivot marker: %w", err)
+	}
+	if err := n.stateDB.WipeAllState(); err != nil {
+		return fmt.Errorf("reconcileSnapPivotState: failed to wipe the unverifiable state — halting rather than replaying over it: %w", err)
+	}
+	n.forceFullSyncAfterStateReset = true
 	return nil
 }
 
@@ -4142,7 +4225,10 @@ func (n *Node) initSyncer() error {
 	)
 	// ETHEREUM-PARITY SYNC (2026-08-13): --sync.mode=full re-executes every
 	// block during sync instead of the store-then-rebuild fast path.
-	n.syncer.SetFullSyncMode(n.config.SyncMode == "full")
+	// R62×R38-SNAP-PIVOT-MARKER: a fail-closed state reset at boot (pivot
+	// marker verification failed) also forces full sync so the re-applied
+	// genesis replays every block instead of re-entering snap.
+	n.syncer.SetFullSyncMode(n.config.SyncMode == "full" || n.forceFullSyncAfterStateReset)
 	// AUDIT (2026) R4-ZK-03: Inject the shared persistent privacy store
 	// so nullifiers survive across executor instances during block sync.
 	// The store is created once in initPrivacyStore and shared with all
