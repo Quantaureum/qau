@@ -8567,6 +8567,39 @@ func (n *Node) blockProcessingLoop() {
 	}
 }
 
+// memoryThresholdDefaultMB is the historical high-memory threshold of the
+// memory monitor, kept as the default so deployments without
+// QAU_MEMORY_THRESHOLD_MB behave exactly as before the env override existed.
+const memoryThresholdDefaultMB = 2048
+
+// parseMemoryThresholdMB resolves the memory monitor's high-memory threshold
+// from QAU_MEMORY_THRESHOLD_MB. It returns defaultValue when:
+//   - the env var is unset or empty (repo-wide env convention);
+//   - the value is not a valid integer, or overflows int;
+//   - the parsed integer is <= 0 (a zero or negative threshold would make the
+//     monitor trigger GC + eviction on every 30s tick).
+//
+// Invalid values log a warning so operators notice a mistyped override
+// instead of silently running with the default.
+//
+// Background: mainnet-scale full replays drive
+// Go alloc to ~11-12GB, ~6x past the historical 2048MB default — every tick
+// then ran a full runtime.GC() plus syncBuf eviction and ClearPendingBlocks,
+// and sync stalled for hours. Large nodes raise the threshold via this env
+// var; the eviction logic itself (R33 semantics) is unchanged.
+func parseMemoryThresholdMB(defaultValue uint64) uint64 {
+	v := os.Getenv("QAU_MEMORY_THRESHOLD_MB")
+	if v == "" {
+		return defaultValue
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		nodeLog.Warn("invalid QAU_MEMORY_THRESHOLD_MB=%q, falling back to default %dMB", v, defaultValue)
+		return defaultValue
+	}
+	return uint64(n)
+}
+
 func (n *Node) memoryMonitorLoop() {
 	defer n.wg.Done()
 	// NODE-P2-01 FIX (R31, 2026-07-28): top-level panic recovery ensures a
@@ -8582,7 +8615,11 @@ func (n *Node) memoryMonitorLoop() {
 	defer ticker.Stop()
 
 	var lastGCCount uint32
-	const memoryThresholdMB = 2048
+	// The high-memory threshold is read once at monitor startup (this goroutine
+	// is spawned exactly once by Start) from QAU_MEMORY_THRESHOLD_MB, defaulting
+	// to the historical 2048MB. See parseMemoryThresholdMB.
+	memoryThresholdMB := parseMemoryThresholdMB(memoryThresholdDefaultMB)
+	nodeLog.Info("MEMORY: monitor threshold=%dMB (default %dMB; override with QAU_MEMORY_THRESHOLD_MB)", memoryThresholdMB, memoryThresholdDefaultMB)
 
 	for {
 		select {
