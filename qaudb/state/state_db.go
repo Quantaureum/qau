@@ -4921,11 +4921,35 @@ func (s *StateDB) ImportCode(codeHash types.Hash, code []byte) error {
 	return s.db.Put(codeKey, code)
 }
 
-// BeginSnapImport resets the snap-import key ledger for a fresh snap sync
-// session. Called by the syncer when a snap sync session starts so that
-// ClearSnapImport (on a later state-root mismatch) only removes the keys
-// written by THIS session, never pre-existing good state.
+// BeginSnapImport marks the start of a snap sync import session. Called by
+// the syncer when a snap sync session starts.
+//
+// SNAP-ORPHAN-FIX (F2): the ledger is deliberately NOT reset here. Resetting
+// it over a non-empty ledger orphaned every key the previous session had
+// durably imported but never promoted: ClearSnapImport only deletes
+// ledger-tracked keys, so once the ledger was reset the pivot-era accounts
+// stayed on disk forever — poisoning every replayed block after an abort and
+// surviving restarts (an aborted import writes no marker). The ledger is
+// instead cleared only at its two safe points: PromoteSnapImport (the snap
+// success path, once the pivot marker durably provenances the imported
+// state) and WipeAllState. A non-empty ledger at this point therefore means
+// the previous session ended without promoting or discarding its imports;
+// the keys stay tracked (and deletable) and this says so loudly.
 func (s *StateDB) BeginSnapImport() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.snapImportedKeys) > 0 {
+		log.Printf("[WARN] state_db: BeginSnapImport: import ledger is NON-EMPTY (%d keys) — a previous snap session ended without promoting or discarding its imports; keeping the ledger so ClearSnapImport can still remove every unpromoted key", len(s.snapImportedKeys))
+	}
+}
+
+// PromoteSnapImport forgets the snap-import key ledger WITHOUT deleting any
+// key. Called by the syncer once an import session's account set has been
+// root-verified AND durably provenanced (the snap pivot marker is on disk):
+// from that point the imported keys are canonical state, the surgical-delete
+// ledger has served its purpose, and imports arriving afterwards (the
+// storage/bytecode phase) start a fresh, separately discardable ledger.
+func (s *StateDB) PromoteSnapImport() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snapImportedKeys = nil
