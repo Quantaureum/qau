@@ -286,14 +286,26 @@ type Syncer struct {
 	onStateFatal func(detail string)
 	// M4-F6: invoked once when a single height exhausts its retry budget.
 	onStateRootRetryExhausted func(height uint64, attempts int)
-	onGenesisReplace          func(newGenesis *encoding.Block)
-	onStateDBVerified         func(height uint64)
+	// SNAP-ORPHAN-FIX (F6): invoked when the post-breaker state-rebuild
+	// escalation FAILED to reproduce the canonical root. The node answers
+	// with the in-process fail-closed heal (wipe state, re-apply genesis,
+	// full replay from the store); without the hook the syncer falls back
+	// to forcing full sync and loud logging only.
+	onStateRebuildFailedAfterBreaker func(height uint64, attempts int)
+	onGenesisReplace                 func(newGenesis *encoding.Block)
+	onStateDBVerified                func(height uint64)
 
 	// M4-F6: bounded same-height retry tracking (guarded by s.mu).
 	stateRootRetryHeight    uint64
 	stateRootRetryCount     int
 	stateRootRetryExhausted bool
 	stateRootRetrySkipWarns int
+	// SNAP-ORPHAN-FIX (F6): the height the post-breaker rebuild escalation
+	// last ran for (0 = none). One auto-escalation per height per process —
+	// a second trip at the same height means the heal did not hold, and
+	// re-running it in a loop would only churn CPU; the wedged height stays
+	// loudly rejected instead (guarded by s.mu).
+	stateRootEscalatedHeight uint64
 	// M4-F6: operator override for the per-height retry budget; 0 keeps the
 	// built-in default (maxStateRootRetriesPerHeight).
 	stateRootRetryLimit int
@@ -1142,6 +1154,15 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 	// which would otherwise advance currentHeight for a block whose state was
 	// never applied.
 	if s.IsStateRootRetryExhausted(blk.Header.Height) {
+		// SNAP-ORPHAN-FIX (F6): this rejection used to be observable only as
+		// the insert loop's height%20-throttled line, so a wedged height
+		// read as a parent gap ("no parent found in store") and misdirected
+		// diagnosis for hours. Say loudly, on EVERY refusal, that this height
+		// is blacklisted by the state-root breaker — the smoking-gun log in
+		// takeNextBlock carries the same flag so the two views agree.
+		syncLog.Error("ProcessBlock: REFUSING block %d — M4-F6 state-root retry budget exhausted for this height (state cannot reproduce the canonical root); "+
+			"the block stays blacklisted until a state rebuild verifies, dropping it does not lose chain data",
+			blk.Header.Height)
 		return fmt.Errorf("block %d: %w", blk.Header.Height, ErrStateRootRetryExhausted)
 	}
 
@@ -2021,7 +2042,100 @@ func (s *Syncer) noteStateRootRetry(height uint64) bool {
 	if fn != nil {
 		fn(height, attempts)
 	}
+	// SNAP-ORPHAN-FIX (F6): the breaker used to be a silent dead-end — the
+	// blacklisted height kept being delivered, silently refused, and the
+	// smoking-gun log read as a parent gap, so a wedged node burned hours
+	// before a human connected the two views. Auto-escalate instead of
+	// waiting for an operator: every block needed to rebuild the state is
+	// already in the store, so the rebuild is pure CPU with no network
+	// dependency (one attempt per height per process).
+	s.escalateStateRootRetryExhaustion(height, attempts)
 	return true
+}
+
+// escalateStateRootRetryExhaustion (F6) runs the post-breaker self-heal for a
+// height whose state-root retry budget just tripped. It rebuilds the local
+// state from the store (rebuildState self-baselines on the verified height
+// and the committed height), and:
+//
+//   - on a verified rebuild: releases the blacklisted height (fresh retry
+//     budget) so sync resumes from it;
+//   - on a failed rebuild: hands over to the node's fail-closed heal
+//     (onStateRebuildFailedAfterBreaker — wipe state, re-apply genesis, full
+//     replay from the store), or, without a hook installed, forces full sync
+//     and logs loudly. Either way the height stays blacklisted until
+//     something re-verifies the state.
+//
+// One attempt per height per process: if the heal did not hold, repeating it
+// would only churn CPU behind the same wedge. The caller must NOT hold s.mu.
+func (s *Syncer) escalateStateRootRetryExhaustion(height uint64, attempts int) {
+	s.mu.Lock()
+	if s.stateRootEscalatedHeight == height {
+		s.mu.Unlock()
+		syncLog.Error("F6-ESCALATE: rebuild escalation for height %d already ran this process — NOT re-running; the height stays blacklisted and refused with a loud log on every delivery", height)
+		return
+	}
+	s.stateRootEscalatedHeight = height
+	from := s.startHeight
+	to := s.currentHeight
+	cb := s.onStateRebuildFailedAfterBreaker
+	s.mu.Unlock()
+
+	syncLog.Error("F6-ESCALATE: auto-escalating the M4-F6 breaker at height %d — rebuilding local state from the store "+
+		"(range %d..%d; all blocks are already stored, pure CPU, no network dependency) instead of waiting for operator action",
+		height, from, to)
+	go func() {
+		ok := s.rebuildState(from, to)
+		if ok {
+			s.resetStateRootRetry()
+			syncLog.Warn("F6-ESCALATE: state rebuild verified — releasing the blacklisted height %d with a fresh retry budget; sync resumes from it", height)
+			return
+		}
+		syncLog.Error("F6-ESCALATE: state rebuild FAILED to reproduce the canonical root for height %d — escalating to the fail-closed heal (wipe state, re-apply genesis, full replay from the store)", height)
+		if cb != nil {
+			cb(height, attempts)
+			return
+		}
+		// No node-level heal installed (bare syncer): force full sync so any
+		// later processing re-executes instead of trusting stored state, and
+		// leave the height blacklisted — loudly.
+		s.SetFullSyncMode(true)
+	}()
+}
+
+// RestartStateFromGenesis (F6) is the fail-closed in-process heal invoked by
+// the node after a failed rebuild escalation: the caller has wiped the state
+// database and re-applied genesis allocations; from here every stored block
+// is re-executed from height 0 in full-sync mode. The M4-F6 blacklist is
+// intentionally KEPT until the replay verifies (releasing it early would let
+// the live insert loop apply tip blocks over a half-rebuilt state); the
+// replay's own completion releases it with a fresh retry budget.
+func (s *Syncer) RestartStateFromGenesis() {
+	s.SetFullSyncMode(true)
+	s.mu.Lock()
+	s.stateVerifiedHeight = 0
+	cur := s.currentHeight
+	s.mu.Unlock()
+	if cur == 0 {
+		return
+	}
+	go func() {
+		ok := s.rebuildState(0, cur)
+		if ok {
+			s.resetStateRootRetry()
+			syncLog.Warn("F6-HEAL: full replay from genesis verified through %d — releasing the M4-F6 blacklist; sync resumes", cur)
+			return
+		}
+		syncLog.Error("F6-HEAL: full replay from genesis FAILED to reproduce the canonical root through %d — the node stays in fail-closed posture (blacklist kept, blocks refused loudly); operator action required", cur)
+	}()
+}
+
+// SetOnStateRebuildFailedAfterBreaker installs the node-level fail-closed
+// heal for a failed post-breaker rebuild escalation (F6).
+func (s *Syncer) SetOnStateRebuildFailedAfterBreaker(fn func(height uint64, attempts int)) {
+	s.mu.Lock()
+	s.onStateRebuildFailedAfterBreaker = fn
+	s.mu.Unlock()
 }
 
 // resetStateRootRetry clears the per-height retry counter after a successful
@@ -4412,8 +4526,25 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 			// AUDIT H-12: enforce the hard cap; abort on breach.
 			if len(s.snapAccounts) >= maxSnapAccounts {
 				syncLog.Error("Snap sync: ABORTING — account count exceeded hard cap %d (malicious or corrupt peer)", maxSnapAccounts)
+				// SNAP-ORPHAN-FIX (F1): an aborted session must end exactly
+				// like the R111B/R58 fail-closed paths below — discard every
+				// key this import track still owns and force full sync.
+				// Previously the durable imports were left behind and the
+				// next BeginSnapImport reset the in-memory ledger, so no
+				// later ClearSnapImport could ever remove them: the
+				// pivot-era accounts then poisoned every replayed block
+				// (nonce walls at the first state-touched transaction) and
+				// survived restarts (no marker is written on an abort).
+				if s.stateDB != nil {
+					if err := s.stateDB.ClearSnapImport(); err != nil {
+						syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+					} else {
+						syncLog.Warn("Snap sync: discarded imported state — account hard cap breached, falling back to FULL sync (fail-closed)")
+					}
+				}
 				s.snapSyncing = false
 				s.snapAccounts = nil
+				s.SetFullSyncMode(true)
 				s.mu.Unlock()
 				return
 			}
@@ -4435,8 +4566,21 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 	totalAccounts := len(s.snapAccounts)
 	if truncated {
 		syncLog.Error("Snap sync: ABORTING — pinned server %s truncated state export at hard cap (account set incomplete)", from.String()[:8])
+		// SNAP-ORPHAN-FIX (F1): same fail-closed tail as the hard-cap abort
+		// above — a truncated account set can never pass root verification,
+		// so discard whatever this import track already holds and force full
+		// sync instead of orphaning durable imports with no ledger to
+		// remove them by.
+		if s.stateDB != nil {
+			if err := s.stateDB.ClearSnapImport(); err != nil {
+				syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+			} else {
+				syncLog.Warn("Snap sync: discarded imported state — state export truncated, falling back to FULL sync (fail-closed)")
+			}
+		}
 		s.snapSyncing = false
 		s.snapAccounts = nil
+		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
 	}
@@ -4697,6 +4841,17 @@ func (s *Syncer) completeSnapSync() {
 		} else {
 			syncLog.Info("R62-SNAP-ADVANCE: persisted snap pivot marker (height=%d root=%x)",
 				s.snapTargetBlock, s.snapTargetHeader.StateRoot[:8])
+			// SNAP-ORPHAN-FIX (F2): with the marker on disk the imported
+			// account state is durably provenanced — the surgical-delete
+			// ledger has served its purpose. Forget it WITHOUT deleting the
+			// keys (they are canonical state now), so a later session's
+			// ClearSnapImport can never remove verified state; the
+			// storage/bytecode phase that follows starts a fresh ledger.
+			// On a marker write failure the ledger is kept: the state stays
+			// discardable until it is provenanced.
+			if s.stateDB != nil {
+				s.stateDB.PromoteSnapImport()
+			}
 		}
 	}
 	// R35 P3 FIX (2026-07-29): Capture snapTargetBlock under the lock before
@@ -4849,8 +5004,22 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		syncLog.Error("Snap sync: ABORTING — pinned server %s truncated storage export at hard cap for account %x (storage set incomplete, no downstream state-root verification)",
 			from.String()[:8], addr[:8])
 		s.mu.Lock()
+		// SNAP-ORPHAN-FIX (F1): same fail-closed tail as the account-phase
+		// aborts. The account-phase imports were already promoted (their
+		// ledger entry was forgotten once the pivot marker was written), so
+		// this discard removes exactly the unverified storage/bytecode keys
+		// tracked since then; anything still on disk untracked cannot be
+		// surgically removed and would poison a later replay.
+		if s.stateDB != nil {
+			if err := s.stateDB.ClearSnapImport(); err != nil {
+				syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+			} else {
+				syncLog.Warn("Snap sync: discarded imported state — storage export truncated, falling back to FULL sync (fail-closed)")
+			}
+		}
 		s.snapSyncing = false
 		s.snapAccounts = nil
+		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
 	}
@@ -5582,9 +5751,16 @@ func computeRebuildBaseline(fromHeight, verifiedH, lch uint64, hasRollbackHistor
 	return baseline
 }
 
-func (s *Syncer) rebuildState(fromHeight, toHeight uint64) {
+// rebuildState re-applies stored blocks to reconstruct verified local state.
+// It returns true when the state can claim verified coverage of the rebuilt
+// range (range verified, canonical-trust acceptance, or nothing to rebuild
+// because the verified height already covers it) and false when the rebuild
+// failed (partial apply, verification mismatch on an untrusted base, or a
+// degenerate request) — callers that need the outcome (the F6 breaker
+// escalation) use it to decide whether the state may be trusted again.
+func (s *Syncer) rebuildState(fromHeight, toHeight uint64) bool {
 	if toHeight == 0 || toHeight <= fromHeight {
-		return
+		return false
 	}
 
 	// R57-ACC-OPT (2026-08-07): Only one rebuild may run at a time. Two
@@ -5595,7 +5771,7 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) {
 	if !atomic.CompareAndSwapInt32(&s.rebuildRunning, 0, 1) {
 		atomic.StoreInt32(&s.rebuildPending, 1)
 		syncLog.Info("rebuildState: rebuild already running, marking pending (to=%d)", toHeight)
-		return
+		return false
 	}
 	defer atomic.StoreInt32(&s.rebuildRunning, 0)
 	// R114-UNTRUSTED-BASE: reset per rebuildState invocation; only the lch
@@ -5706,7 +5882,7 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) {
 
 		if toHeight < from {
 			syncLog.Info("rebuildState: state already verified up to height %d, nothing to rebuild (to=%d)", baseline, toHeight)
-			return
+			return true
 		}
 		if toHeight == from && from == 0 {
 			// Applying just genesis (height 0) is a no-op — state was
@@ -5714,13 +5890,13 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) {
 			s.mu.Lock()
 			s.stateVerifiedHeight = 0
 			s.mu.Unlock()
-			return
+			return true
 		}
 
 		if !s.rebuildRange(from, toHeight) {
 			// Rebuild failed (state root mismatch) — rebuildRange already
 			// triggered a re-sync. Stop; the fresh sync will rebuild again.
-			return
+			return false
 		}
 
 		s.mu.RLock()
@@ -5730,7 +5906,7 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) {
 			// No new blocks arrived. If a rebuild was requested concurrently
 			// there is still nothing more to apply, so exit.
 			atomic.StoreInt32(&s.rebuildPending, 0)
-			return
+			return true
 		}
 		syncLog.Info("rebuildState: chain advanced during rebuild (cur=%d), continuing from %d to %d", cur, toHeight+1, cur)
 		fromHeight = toHeight + 1

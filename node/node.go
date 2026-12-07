@@ -2212,12 +2212,83 @@ func (n *Node) initState() error {
 		}
 	}
 
+	// SNAP-ORPHAN-FIX (F3+F8): fail-closed provenance reconciliation for a
+	// state that carries no durable proof of what it represents.
+	// reconcileSnapPivotState above only adjudicates states that carry a snap
+	// pivot marker; everything below handles the no-marker cases.
+	//
+	// F3 — no provenance at all: a state whose import session aborted before
+	// any marker was written — or whose block store was deleted while the
+	// state DB survived — reaches this point with hasState==true yet nothing
+	// that proves what the persisted accounts are. Fresh signature: the
+	// block store's continuous tip is still at genesis, no snap pivot marker
+	// exists, and the state carries no committed-height anchor (snap imports
+	// leave lastCommittedHeight untouched). Such accounts cannot be anything
+	// but unverifiable leftovers.
+	//
+	// F8 — provenance that does not verify: a state WITH a committed-height
+	// anchor must (a) have a store that continuously covers that height, and
+	// (b) reproduce the canonical root the anchor-height block header
+	// carries. This is the total gate against "alien state survives
+	// restarts": the state DB is self-consistent (RecoverConsistency already
+	// validated trie-vs-raw above), yet its committed root is a root the
+	// canonical chain never had — replaying history over it fails nonce
+	// validation and wedges the node (the M4-F1/M4-F6 silent-breaker loop).
+	// A healthy node always verifies: its committed root is the root its own
+	// apply/commit path verified against the same header.
+	//
+	// Either way: wipe the state and let the genesis initialization below
+	// restart a clean from-genesis full replay (the forced full-sync
+	// mechanism is the same one the marker reconciliation uses). Validators
+	// and normal restarts never match: they have a continuous tip above
+	// genesis with a verifying root, a pivot marker, or no committed anchor
+	// with a mid-sync store.
+	if hasState && n.blockStore != nil {
+		tip := n.blockStore.FindContinuousTip()
+		_, _, hasMarker := n.blockStore.SnapPivotMarker()
+		lch := n.stateDB.LastCommittedHeight()
+		wipeReason := ""
+		if tip == 0 && !hasMarker && lch == 0 {
+			wipeReason = "no provenance (block store continuous tip still at genesis, no snap pivot marker, no committed-height anchor)"
+		} else if !hasMarker && lch > 0 {
+			if tip < lch {
+				wipeReason = fmt.Sprintf("block store continuous tip %d cannot prove the state's committed height %d", tip, lch)
+			} else if anchorBlk, anchorErr := n.blockStore.GetBlockByHeight(lch); anchorErr != nil || anchorBlk == nil || anchorBlk.Header == nil {
+				wipeReason = fmt.Sprintf("anchor block at the state's committed height %d is missing from the store", lch)
+			} else if anchorBlk.Header.StateRoot != n.stateDB.Root() {
+				stateRoot := n.stateDB.Root()
+				wipeReason = fmt.Sprintf("state root %x does not reproduce the canonical root %x carried by the anchor block at committed height %d",
+					stateRoot[:8], anchorBlk.Header.StateRoot[:8], lch)
+			}
+		}
+		if wipeReason != "" {
+			nodeLog.Error("initState: persisted state fails provenance reconciliation (%s) — wiping it for a clean from-genesis full replay (fail-closed)", wipeReason)
+			if err := n.stateDB.WipeAllState(); err != nil {
+				return fmt.Errorf("initState: failed to wipe the unprovenanced state — halting rather than replaying over it: %w", err)
+			}
+			n.forceFullSyncAfterStateReset = true
+			// The state is now empty: fall through so genesis is re-applied
+			// by the normal flow below.
+			hasState = false
+		}
+	}
+
 	if hasState {
 		nodeLog.Info("State already persisted, skipping genesis initialization")
 		n.stateAlreadyPersisted = true
 		return nil
 	}
 
+	return n.applyGenesisAllocations()
+}
+
+// applyGenesisAllocations writes the genesis state into the state database
+// and commits it durably: allocations, genesis-validator stake deduction,
+// account nonces, contract codes and storage, plus the dev accounts in dev
+// mode. Extracted verbatim from initState so the F6 fail-closed heal can
+// rebuild the genesis base in-process — after a state wipe, the stored
+// blocks cannot be re-executed without the genesis accounts underneath them.
+func (n *Node) applyGenesisAllocations() error {
 	// Apply genesis allocations
 	if n.genesis != nil {
 		// Set balances
@@ -4295,6 +4366,31 @@ func (n *Node) initSyncer() error {
 	// unrecoverable in-process; stop producing and let an operator rebuild.
 	n.syncer.SetOnStateRootRetryExhausted(func(height uint64, attempts int) {
 		n.markStateTrustBroken(fmt.Sprintf("M4-F6: state-root mismatch retry limit reached at height %d after %d attempts", height, attempts))
+	})
+	// SNAP-ORPHAN-FIX (F6): the fail-closed heal for a rebuild escalation that
+	// could not reproduce the canonical root. The M4-F6 callback above already
+	// gated production (hard trust break); this heal repairs SYNC in-process:
+	// wipe the unverifiable state, re-apply genesis, and re-execute every
+	// stored block from height 0 (full replay, blocks are kept — the
+	// arithmetic equivalent of a full re-sync without the network download).
+	// Production stays gated per R87 (a hard break clears only on restart)
+	// even when the heal verifies.
+	n.syncer.SetOnStateRebuildFailedAfterBreaker(func(height uint64, attempts int) {
+		nodeLog.Error("F6-HEAL: the post-breaker rebuild at height %d failed — wiping the unverifiable state, re-applying genesis, and full-replaying the stored chain (blocks kept; production stays gated per R87 until restart)",
+			height)
+		if n.stateDB == nil {
+			nodeLog.Error("F6-HEAL: no state DB — cannot run the in-process heal")
+			return
+		}
+		if err := n.stateDB.WipeAllState(); err != nil {
+			nodeLog.Error("F6-HEAL: failed to wipe the unverifiable state — halting rather than replaying over it: %v", err)
+			return
+		}
+		if err := n.applyGenesisAllocations(); err != nil {
+			nodeLog.Error("F6-HEAL: failed to re-apply genesis after the wipe — the node cannot rebuild state in-process: %v", err)
+			return
+		}
+		n.syncer.RestartStateFromGenesis()
 	})
 	// M4-F6: apply the operator-configured retry budget (0 keeps the default).
 	n.syncer.SetStateRootRetryLimit(n.config.StateRootMismatchRetryLimit)
@@ -8932,8 +9028,12 @@ func (n *Node) takeNextBlock() *encoding.Block {
 	var bestIdx int = -1
 	parentCheckCount := 0
 	parentFoundCount := 0
+	lowestBuffered := uint64(0)
 	for i := 0; i < len(n.syncBuf); i++ {
 		h := n.syncBuf[i].Header.Height
+		if lowestBuffered == 0 || h < lowestBuffered {
+			lowestBuffered = h
+		}
 		if h <= 1 {
 			if bestIdx == -1 || h < n.syncBuf[bestIdx].Header.Height {
 				bestIdx = i
@@ -8952,13 +9052,20 @@ func (n *Node) takeNextBlock() *encoding.Block {
 
 	// Debug log: show why takeNextBlock made its choice
 	if parentCheckCount > 0 && parentFoundCount == 0 && len(n.syncBuf) > 0 {
-		// Log first few blocks' parent hash for debugging
+		// SNAP-ORPHAN-FIX (F7): the sample-parent-only form of this log
+		// misdirected two incident analyses — a buffer of 200k+ blocks over
+		// a wedged currentH reads identically to a store gap, and the real
+		// cause (the currentH+1 block being refused by the M4-F6 breaker)
+		// was invisible. Print the actual gap the insert loop needs plus the
+		// breaker state, so one log line separates "parents not delivered
+		// yet" from "the needed block is blacklisted".
+		neededH := currentH + 1
+		neededBlacklisted := n.syncer != nil && n.syncer.IsStateRootRetryExhausted(neededH)
 		sample := n.syncBuf[0]
-		if sample.Header.Height > 1 {
-			nodeLog.Info("takeNextBlock: no parent found in store! syncBuf=%d, currentH=%d, checked=%d, found=%d, sampleBlock=%d, sampleParent=%x",
-				len(n.syncBuf), currentH, parentCheckCount, parentFoundCount,
-				sample.Header.Height, sample.Header.ParentHash[:8])
-		}
+		nodeLog.Info("takeNextBlock: no parent found in store! syncBuf=%d, currentH=%d (need %d), checked=%d, found=%d, lowestBuffered=%d, gap=%d, m4f6Blacklisted(currentH+1)=%v, sampleBlock=%d, sampleParent=%x",
+			len(n.syncBuf), currentH, neededH, parentCheckCount, parentFoundCount,
+			lowestBuffered, int64(lowestBuffered)-int64(neededH), neededBlacklisted,
+			sample.Header.Height, sample.Header.ParentHash[:8])
 	}
 
 	// If no block has a parent in the store, try blocks at currentH+1
