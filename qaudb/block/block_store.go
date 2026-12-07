@@ -101,6 +101,24 @@ var (
 	// and finalized roots. A value-side version byte makes future schema
 	// changes fail closed instead of being misdecoded by an older binary.
 	finalityPrefix = []byte("qpos-finality-v1")
+
+	// R62×R38-SNAP-PIVOT-MARKER: durable record of a successful snap-sync
+	// pivot install (R62-SNAP-ADVANCE): 8-byte big-endian pivot height
+	// followed by the 32-byte state root that was verified against the
+	// imported state at that height.
+	//
+	// Reconciliation invariant: once the durable state has been verified to
+	// cover height H, the chain head must never fall back below H. The head
+	// pointer and the state are two independent progress markers and only
+	// the STATE defines the floor. In sync mode PutBlock deliberately does
+	// not advance latestBlockKey, so a freshly installed pivot leaves
+	// storeHeight far below the pivot height; without this marker the R38
+	// stale-head correction reads that gap as corruption and rewinds the
+	// head onto pivot-era state, which permanently wedges the node
+	// (historical block replays fail nonce validation against the newer
+	// state). The value length is fixed (8+32 bytes); the reader rejects any
+	// other length fail-closed.
+	snapPivotMarkerKey = []byte("snpivot-v1")
 )
 
 // maxScanHeightRange limits how many heights scanLatestHeightUnlocked will
@@ -441,6 +459,37 @@ func validateFinalityState(
 		return ErrInvalidFinalityState
 	}
 	return nil
+}
+
+// PutSnapPivotMarker persists the verified snap pivot (height + state root).
+// Written by the syncer at R62-SNAP-ADVANCE success so head/state
+// reconciliation can survive restarts; see the snapPivotMarkerKey comment for
+// the invariant this carries.
+func (bs *BlockStore) PutSnapPivotMarker(height uint64, root types.Hash) error {
+	data := make([]byte, 0, 8+types.HashLength)
+	data = binary.BigEndian.AppendUint64(data, height)
+	data = append(data, root[:]...)
+	return bs.db.Put(snapPivotMarkerKey, data)
+}
+
+// SnapPivotMarker returns the persisted snap pivot marker. ok is false when
+// no marker exists or the stored value does not decode (fail-closed: a
+// misdecoded marker never asserts state coverage).
+func (bs *BlockStore) SnapPivotMarker() (height uint64, root types.Hash, ok bool) {
+	data, err := bs.db.Get(snapPivotMarkerKey)
+	if err != nil || len(data) != 8+types.HashLength {
+		return 0, types.Hash{}, false
+	}
+	height = binary.BigEndian.Uint64(data[:8])
+	copy(root[:], data[8:])
+	return height, root, true
+}
+
+// ClearSnapPivotMarker removes the marker. Used by the fail-closed recovery:
+// once the durable state no longer verifies against the marker's root, the
+// marker must stop applying to future head reconciliation.
+func (bs *BlockStore) ClearSnapPivotMarker() error {
+	return bs.db.Delete(snapPivotMarkerKey)
 }
 
 func (bs *BlockStore) SetSyncMode(enabled bool) {

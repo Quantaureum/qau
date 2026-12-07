@@ -82,8 +82,12 @@ func TestR58_SnapFallback_ClearDeletesOnlyImportedKeys(t *testing.T) {
 		t.Fatalf("good key lost after ClearSnapImport: v=%q err=%v", v, err)
 	}
 
-	// A second ClearSnapImport with nothing recorded must be a no-op.
-	if err := sdb.ClearSnapImport(); err != nil {
-		t.Fatalf("second ClearSnapImport: %v", err)
+	// A second ClearSnapImport with nothing recorded must fail loudly, not
+	// report a successful discard: an empty ledger here is indistinguishable
+	// from a ledger lost to a restart, and a silent nil let callers claim
+	// "discarded imported state" while pivot-era keys stayed on disk
+	// (snap-pivot reconciliation contract, see ClearSnapImport).
+	if err := sdb.ClearSnapImport(); err == nil {
+		t.Fatal("second ClearSnapImport on an empty ledger must return an error, not a silent success")
 	}
 }

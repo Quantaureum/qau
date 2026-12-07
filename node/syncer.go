@@ -152,6 +152,12 @@ type Syncer struct {
 	highestKnown        uint64
 	startHeight         uint64
 
+	// R62×R38-SNAP-PIVOT-MARKER: memoized "the durable state verifies against
+	// the snap pivot marker at this height". The verification is a full
+	// rebuild of the in-memory trie from the durable account keys, so it is
+	// done once per marker height and cached. Guarded by s.mu.
+	snapMarkerVerifiedH uint64
+
 	// R57-ACC-OPT (2026-08-07): Rebuild concurrency control. rebuildRunning
 	// ensures only one rebuildState runs at a time (two concurrent rebuilds
 	// would double-apply the same blocks on the shared stateDB). If checkSync
@@ -693,6 +699,14 @@ func (s *Syncer) Start() error {
 		}
 	}
 
+	// R62×R38-SNAP-PIVOT-MARKER: a persisted snap pivot marker means a
+	// previous process imported snap state and verified it against the
+	// pivot's state root. The head must resume at (or above) that height —
+	// replaying historical blocks against the newer state fails nonce
+	// validation and wedges sync permanently. Runs before startHeight is
+	// frozen so the rebuild baseline follows the lift.
+	s.reconcileSnapPivotMarkerLocked()
+
 	s.startHeight = s.currentHeight
 	s.highestKnown = s.currentHeight
 
@@ -722,12 +736,109 @@ func (s *Syncer) Start() error {
 	return nil
 }
 
+// snapStateFloorLocked returns the lowest height to which a stale-head
+// correction may rewind the chain head: the highest height whose state this
+// process has verifiably covered.
+//
+// Evidence, in increasing durability:
+//   - stateVerifiedHeight: THIS process verified a state root against a
+//     canonical header at that height (snap import, rebuild verification,
+//     produced block). Lowered in lockstep by fork rollbacks
+//     (noteStateRolledBackTo), so it never outlives the state it describes.
+//   - the durable snap pivot marker: a previous process verified the state
+//     against the pivot's state root (R62-SNAP-ADVANCE). The durable state
+//     still covers the pivot when its committed height reached the pivot, or
+//     when the boot-time reconciliation reproduced the marker's root by
+//     rebuilding the trie from the raw account keys (memoized in
+//     snapMarkerVerifiedH).
+//
+// Deliberately NO rebuild here: this runs on every checkSync tick under
+// s.mu, and the trie rebuild takes the stateDB durable-writer gate — the
+// promote path takes that gate and then calls back into the syncer lock,
+// so a rebuild under s.mu could deadlock. The rebuild-based verification
+// happens once at Start()/boot instead.
+//
+// Caller must hold s.mu (write or read).
+func (s *Syncer) snapStateFloorLocked() uint64 {
+	floor := s.stateVerifiedHeight
+	if s.blockStore == nil || s.stateDB == nil {
+		return floor
+	}
+	markerH, _, ok := s.blockStore.SnapPivotMarker()
+	if !ok || markerH == 0 || markerH <= floor {
+		return floor
+	}
+	// Durable evidence that the state still covers the pivot.
+	if s.stateDB.LastCommittedHeight() >= markerH || s.snapMarkerVerifiedH >= markerH {
+		return markerH
+	}
+	return floor
+}
+
+// reconcileSnapPivotMarkerLocked applies the state-covers-head floor rule at
+// startup. Caller must hold s.mu (write).
+//
+// Covered (the durable state verifies against the marker and the pivot block
+// anchors the chain): lift the head to the pivot so sync resumes from
+// pivot+1, exactly the R62-SNAP-ADVANCE design. Not covered (state root
+// mismatch, pivot block missing): the marker is a lie about the local state —
+// clear it and force full sync; the node-level boot reconciliation
+// (initState) owns the accompanying state wipe and genesis re-apply.
+func (s *Syncer) reconcileSnapPivotMarkerLocked() {
+	if s.blockStore == nil {
+		return
+	}
+	markerH, markerRoot, ok := s.blockStore.SnapPivotMarker()
+	if !ok || markerH == 0 || s.currentHeight >= markerH {
+		return
+	}
+	covered := false
+	if s.stateDB != nil {
+		if s.stateDB.LastCommittedHeight() >= markerH {
+			covered = true
+		} else if root, err := s.stateDB.RebuildTrieFromAccounts(); err == nil && root == markerRoot {
+			covered = true
+		}
+	}
+	if !covered || s.currentHeight >= markerH {
+		syncLog.Error("Start: snap pivot marker covers height %d (root %x) but the durable state does not verify against it — clearing marker and forcing FULL sync (fail-closed; head resumes from the block-store tip)",
+			markerH, markerRoot[:8])
+		_ = s.blockStore.ClearSnapPivotMarker() //nolint:errcheck // best-effort; the next boot re-detects the mismatch
+		s.SetFullSyncMode(true)
+		return
+	}
+	pivotBlk, pivotErr := s.blockStore.GetBlockByHeight(markerH)
+	if pivotErr != nil || pivotBlk == nil {
+		syncLog.Error("Start: snap pivot marker covers height %d and the state verifies, but the pivot block is missing from the store — clearing marker and forcing FULL sync (fail-closed)",
+			markerH)
+		_ = s.blockStore.ClearSnapPivotMarker() //nolint:errcheck // best-effort; see above
+		s.SetFullSyncMode(true)
+		return
+	}
+	syncLog.Info("Start: snap pivot marker covers height %d with a verified state root — resuming the head from the pivot (storeHeight may lag; block bodies above the continuous tip arrive with sync)",
+		markerH)
+	s.currentHeight = markerH
+	if s.stateVerifiedHeight < markerH {
+		s.stateVerifiedHeight = markerH
+	}
+	if s.snapMarkerVerifiedH < markerH {
+		s.snapMarkerVerifiedH = markerH
+	}
+	s.blockStore.SetLatestBlock(pivotBlk)
+}
+
 // Stop stops the syncer
+//
+// R62×R38-SNAP-PIVOT-MARKER: the wait for the loops to exit must NOT hold
+// s.mu. The loops take s.mu inside their per-tick work (e.g. peerStatusLoop's
+// immediate first buildStatusMessage), so a Stop that held s.mu across
+// s.wg.Wait() could deadlock against a loop blocked on the same mutex —
+// observed as a hang when Start/Stop run back-to-back in tests. The batch
+// channel close keeps its critical section; the cancel+wait runs unlocked.
 func (s *Syncer) Stop() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if !s.running {
+		s.mu.Unlock()
 		return ErrSyncerNotRunning
 	}
 
@@ -749,11 +860,14 @@ func (s *Syncer) Stop() error {
 		s.unvalidatedBatchCh = nil
 		s.unvalidatedBatchDone = nil
 	}
+	s.mu.Unlock()
 
 	s.cancel()
 	s.wg.Wait()
 
+	s.mu.Lock()
 	s.running = false
+	s.mu.Unlock()
 	return nil
 }
 
@@ -2723,18 +2837,35 @@ func (s *Syncer) checkSync() {
 	// the node. Reset currentHeight to the authoritative persistent storeHeight.
 	// This covers both storeHeight=0 (all blocks deleted) and
 	// 0 < storeHeight < currentHeight (partial deletion with gaps).
+	//
+	// R62×R38-SNAP-PIVOT-MARKER: the reset must never rewind the head below
+	// a height whose state has been verifiably covered. In sync mode
+	// PutBlock does not advance latestBlockKey, so a freshly installed snap
+	// pivot leaves storeHeight far below the pivot while the imported state
+	// already reflects it — rewinding the head onto that newer state makes
+	// every historical replay fail nonce validation and wedges the node. The
+	// reset target is therefore clamped to the verified-state floor; the
+	// latestBlockKey fixup below re-anchors the store tip at the pivot.
 	if s.currentHeight > storeHeight {
-		syncLog.Warn("checkSync: currentHeight %d > storeHeight %d, resetting to storeHeight (stale in-memory state)",
-			s.currentHeight, storeHeight)
-		s.currentHeight = storeHeight
-		s.pendingBlocks = make(map[types.Hash]*pendingBlockEntry)
-		if storeHeight == 0 {
-			// All blocks deleted; force sync mode to request genesis + blocks from peers
-			s.syncing = true
-			atomic.StoreInt32(&s.syncActive, 1)
-			s.startHeight = 0
-			s.lastSyncProgress = time.Now()
-			s.stallRetryCount = 0
+		resetTo := storeHeight
+		if floor := s.snapStateFloorLocked(); floor > resetTo {
+			syncLog.Info("checkSync: currentHeight %d > storeHeight %d, but verified state covers height %d — clamping the R38 reset to that floor (head rewind below verified state would wedge replay)",
+				s.currentHeight, storeHeight, floor)
+			resetTo = floor
+		}
+		if resetTo < s.currentHeight {
+			syncLog.Warn("checkSync: currentHeight %d > storeHeight %d, resetting to %d (stale in-memory state)",
+				s.currentHeight, storeHeight, resetTo)
+			s.currentHeight = resetTo
+			s.pendingBlocks = make(map[types.Hash]*pendingBlockEntry)
+			if resetTo == 0 {
+				// All blocks deleted; force sync mode to request genesis + blocks from peers
+				s.syncing = true
+				atomic.StoreInt32(&s.syncActive, 1)
+				s.startHeight = 0
+				s.lastSyncProgress = time.Now()
+				s.stallRetryCount = 0
+			}
 		}
 	}
 
@@ -2798,6 +2929,14 @@ func (s *Syncer) checkSync() {
 			s.currentHeight = newHeight
 		} else if storeHeight > 0 && storeHeight < s.currentHeight {
 			continuousTip := s.findContinuousTip()
+			// R62×R38-SNAP-PIVOT-MARKER: same floor rule as the sync-active
+			// branch above — a stale-head correction must never rewind the
+			// head below state that has been verifiably covered.
+			if floor := s.snapStateFloorLocked(); floor > continuousTip {
+				syncLog.Info("checkSync: continuousTip %d below verified-state floor %d — clamping the head correction to the floor",
+					continuousTip, floor)
+				continuousTip = floor
+			}
 			if continuousTip < s.currentHeight {
 				syncLog.Warn("checkSync: currentHeight %d > continuousTip %d, resetting", s.currentHeight, continuousTip)
 				s.currentHeight = continuousTip
@@ -4102,6 +4241,17 @@ func (s *Syncer) ClearPendingBlocks() {
 
 const snapSyncThreshold = 1000
 
+// R62×R38-SNAP-PIVOT-MARKER: bounded retry budget for the R62 pivot install.
+// completeSnapSync is one-shot, so a failed install cannot be redeemed by a
+// later pass — the retries happen inline (the window is a transient DB error,
+// not a peer problem) and a persistent failure fails the whole session
+// closed (discard imports, force full sync) rather than leaving the
+// state-ahead/head-behind middle state.
+const (
+	snapPivotInstallRetries    = 3
+	snapPivotInstallRetryDelay = 100 * time.Millisecond
+)
+
 func (s *Syncer) IsSnapSyncing() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -4485,16 +4635,69 @@ func (s *Syncer) completeSnapSync() {
 			syncLog.Info("R62-SNAP-ADVANCE: advanced currentHeight to snap pivot %d (canonical pivot block already stored, no header-only rewrite)", s.snapTargetBlock)
 		} else {
 			pivotBlock := &encoding.Block{Header: s.snapTargetHeader, Transactions: nil}
-			if err := s.blockStore.PutBlockWithIndex(pivotBlock); err != nil {
-				syncLog.Warn("R62-SNAP-ADVANCE: failed to install pivot header block at %d: %v (will retry on next checkSync)", s.snapTargetBlock, err)
-			} else {
-				s.currentHeight = s.snapTargetBlock
-				syncLog.Info("R62-SNAP-ADVANCE: advanced currentHeight to snap pivot %d (fake pivot block installed, state already at pivot root)", s.snapTargetBlock)
+			// R62×R38-SNAP-PIVOT-MARKER: the install is retried a bounded
+			// number of times; a persistent failure must NOT leave the
+			// "state ahead, head behind" middle state (there is no retry
+			// pass — completeSnapSync is one-shot, so the old
+			// "will retry on next checkSync" promise never redeemed itself
+			// and the node kept the pivot-era state under an old head).
+			// Fail-closed instead: discard this session's imports and force
+			// full sync, exactly like a state-root mismatch.
+			installed := false
+			var lastInstallErr error
+			for attempt := 1; attempt <= snapPivotInstallRetries; attempt++ {
+				if err := s.blockStore.PutBlockWithIndex(pivotBlock); err != nil {
+					lastInstallErr = err
+					syncLog.Warn("R62-SNAP-ADVANCE: pivot install attempt %d/%d failed at %d: %v",
+						attempt, snapPivotInstallRetries, s.snapTargetBlock, err)
+					time.Sleep(snapPivotInstallRetryDelay)
+					continue
+				}
+				installed = true
+				break
 			}
+			if !installed {
+				syncLog.Error("R62-SNAP-ADVANCE: pivot install failed after %d attempts at %d: %v — discarding imported state and forcing full sync (fail-closed; no state-ahead/head-behind middle state)",
+					snapPivotInstallRetries, s.snapTargetBlock, lastInstallErr)
+				s.snapSyncing = false
+				s.snapSyncCompleted = false
+				s.snapAccounts = nil
+				s.snapStorageWanted = nil
+				s.snapServerChosen = false
+				if s.stateDB != nil {
+					if err := s.stateDB.ClearSnapImport(); err != nil {
+						syncLog.Error("Snap sync: failed to clear imported state after failed pivot install: %v", err)
+					} else {
+						syncLog.Warn("Snap sync: discarded imported state — pivot install failed, falling back to FULL sync (fail-closed)")
+					}
+				}
+				s.SetFullSyncMode(true)
+				s.mu.Unlock()
+				return
+			}
+			s.currentHeight = s.snapTargetBlock
+			syncLog.Info("R62-SNAP-ADVANCE: advanced currentHeight to snap pivot %d (fake pivot block installed, state already at pivot root)", s.snapTargetBlock)
 		}
 	} else {
 		syncLog.Info("R62-SNAP-ADVANCE: entry conditions NOT met (snapTargetHeader nil? %v, currentH=%d, snapTarget=%d)",
 			s.snapTargetHeader == nil, s.currentHeight, s.snapTargetBlock)
+	}
+	// R62×R38-SNAP-PIVOT-MARKER: persist the verified pivot so the
+	// state-covers-head floor survives a restart. This records STATE
+	// coverage (the import above was root-verified this session), not head
+	// position, so it is written on every verified completion — including
+	// the case where the head was already at/above the pivot. A write
+	// failure is non-fatal for this process (the in-memory
+	// stateVerifiedHeight floor still applies) but leaves the restart path
+	// on the store-tip fallback.
+	if s.snapTargetHeader != nil && s.snapTargetBlock > 0 && s.blockStore != nil {
+		if err := s.blockStore.PutSnapPivotMarker(s.snapTargetBlock, s.snapTargetHeader.StateRoot); err != nil {
+			syncLog.Error("R62-SNAP-ADVANCE: failed to persist snap pivot marker at %d: %v (in-process floor still applies; a restart falls back to the store tip)",
+				s.snapTargetBlock, err)
+		} else {
+			syncLog.Info("R62-SNAP-ADVANCE: persisted snap pivot marker (height=%d root=%x)",
+				s.snapTargetBlock, s.snapTargetHeader.StateRoot[:8])
+		}
 	}
 	// R35 P3 FIX (2026-07-29): Capture snapTargetBlock under the lock before
 	// unlocking. Reading it after Unlock races with concurrent startSnapSync

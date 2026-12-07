@@ -1234,6 +1234,11 @@ func (p *VerkleProof) Size() int {
 // R6-DB-1 FIX: node key prefix for persistent database storage
 const vnodePrefix = "vnode:"
 
+// VnodePrefix exposes the database key prefix under which VerkleTree persists
+// its nodes, so other packages that share this keyspace (e.g. a full state
+// wipe) can enumerate it without duplicating the magic string.
+const VnodePrefix = vnodePrefix
+
 // VerkleTree is a proper 256-ary Patricia Merkle Trie
 type VerkleTree struct {
 	mu       sync.RWMutex
@@ -2660,6 +2665,58 @@ func (t *VerkleTree) NodeCount() int {
 	t.dbMu.RLock()
 	defer t.dbMu.RUnlock()
 	return len(t.db)
+}
+
+// TrimNodeCache drops every in-memory node-cache entry except the encoded
+// bytes of the current root node version, returning the number of entries
+// removed.
+//
+// Why it exists: t.db retains every node version ever written — each commit
+// stores a new version for every internal node on each changed account's trie
+// path (internal nodes encode to 1 + 256*32 = 8193 bytes), and nothing evicts
+// old versions, so the cache grows linearly with committed height. A multi-
+// hundred-thousand-block single-process full replay retains tens of GB of
+// dead historical versions. PruneOrphans removes orphans too, but its
+// O(tree-size) BFS is too costly to run per commit; TrimNodeCache is O(1)
+// (map swap keeping one entry) and drops ALL non-root versions.
+//
+// Safety contract:
+//   - Call only between logical operations, when the tree holds no unflushed
+//     node writes. The production hook is StateDB.CommitWithBlock, which
+//     calls this right after a successful stateTrie.Flush() — every dropped
+//     version is already durable in persistentDB, so no data is lost.
+//   - Trees without a persistentDB are left untouched: t.db is their only
+//     storage and trimmed versions could never be reloaded.
+//   - Reads stay correct after the trim: t.rootNode (the decoded root
+//     object) is retained and walk descends via getNode, which falls back to
+//     persistentDB on a cache miss and re-populates the cache (AUDIT DATA-02
+//     partial-cache design — loadFromDB already produces a partially-cached
+//     tree at boot when the node count exceeds MaxNodesToLoad).
+//
+// Locking mirrors PruneOrphans: t.mu first, then t.dbMu.
+func (t *VerkleTree) TrimNodeCache() int {
+	if t.persistentDB == nil {
+		// Memory-only tree: t.db is the sole storage; nothing may be dropped.
+		return 0
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.dbMu.Lock()
+	defer t.dbMu.Unlock()
+
+	removed := len(t.db)
+	root := t.root
+	kept := make(map[string][]byte, 1)
+	if root != (types.Hash{}) {
+		if data, ok := t.db[string(root[:])]; ok {
+			kept[string(root[:])] = data
+			removed--
+		}
+	}
+	t.db = kept
+	return removed
 }
 
 // getNode retrieves a node from the in-memory cache, falling back to the
