@@ -732,6 +732,12 @@ type CacheOptConfig struct {
 	L1MaxMemory int64 `json:"l1MaxMemory"` // bytes
 	L2MaxSize   int   `json:"l2MaxSize"`
 	L2MaxMemory int64 `json:"l2MaxMemory"` // bytes
+	// L3 tier settings. Leaving these unset used to build the L3 tier with
+	// a zero capacity, which the cache constructor promotes to a degenerate
+	// 1-slot LRU with a boot-time warning — the tier was effectively dead
+	// while looking configured. Defaults below keep it a real tier.
+	L3MaxSize   int   `json:"l3MaxSize"`
+	L3MaxMemory int64 `json:"l3MaxMemory"` // bytes
 	TTLSeconds  int   `json:"ttlSeconds"`
 }
 
@@ -844,7 +850,9 @@ func DefaultConfig() *Config {
 			L1MaxMemory: 64 * 1024 * 1024, // 64 MB
 			L2MaxSize:   8192,
 			L2MaxMemory: 256 * 1024 * 1024, // 256 MB
-			TTLSeconds:  300,               // 5 minutes
+			L3MaxSize:   100000,            // matches cache.DefaultMultiLevelCacheConfig L3 capacity
+			L3MaxMemory: 1024 * 1024 * 1024,
+			TTLSeconds:  300, // 5 minutes
 		},
 		PruningConfig: PruningOptConfig{
 			Enabled:         true,

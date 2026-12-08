@@ -1231,9 +1231,31 @@ func (s *StateDB) RecoverConsistency() error {
 	return nil
 }
 
+// rebuildTrieFlushInterval bounds how many accounts the crash-recovery tree
+// rebuild stages into the fresh tree's in-memory node cache between a
+// Flush + TrimNodeCache round. Unbounded, the rebuild re-Put every durable
+// account with no eviction, so a node restarting on a multi-hundred-
+// thousand-account state regrew the whole tree's node versions in one boot
+// (multi-GB) — and under an OOM-kill loop each restart paid that cost again
+// before a single replay commit could trim. 50k accounts correspond to
+// roughly 1.2GB of staged node versions (~24KB per account across its trie
+// path), matching the post-commit trim scale of CommitWithBlock. Test hook:
+// lowered by tests to exercise the flush+trim rounds without a large state.
+var rebuildTrieFlushInterval = 50_000
+
 // rebuildTrieFromAccountsLocked builds a fresh Verkle tree from the durable
 // account keys and swaps it in as the live tree. Returns the number of
 // accounts rebuilt and the resulting root.
+//
+// MEMORY-BUDGET FIX: every rebuildTrieFlushInterval accounts the loop
+// Flushes the fresh tree (making all staged node versions durable) and then
+// trims its node cache to the current root only — trimmed versions reload
+// from the persistent DB on demand via the tree's AUDIT DATA-02 fallback.
+// This is the same between-operations Flush-then-trim contract
+// StateDB.CommitWithBlock relies on for its post-commit trim. A Flush
+// failure fails closed (the rebuild aborts with an error, mirroring the
+// Put-error contract): continuing would leave the marker-triggered rebuild
+// with nodes that are neither durable nor cached.
 //
 // Caller must hold s.mu (RecoverConsistency and the public
 // RebuildTrieFromAccounts wrapper are the only intended callers).
@@ -1271,10 +1293,28 @@ func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
 			return count, types.Hash{}, fmt.Errorf("failed to rebuild Verkle tree for account %x: %w", addr[:8], err)
 		}
 		count++
+		if count%rebuildTrieFlushInterval == 0 {
+			// Flush first so every staged node version is durable, then
+			// trim the node cache: the trim drops all versions except the
+			// current root, which is only safe once nothing staged is
+			// cache-only (TrimNodeCache contract).
+			if err := newTrie.Flush(); err != nil {
+				return count, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree at account %d: %w", count, err)
+			}
+			newTrie.TrimNodeCache()
+		}
 	}
 	if err := iter.Error(); err != nil {
 		return count, types.Hash{}, fmt.Errorf("iterator error: %w", err)
 	}
+
+	// Final flush makes the tail of the rebuild durable; the final trim
+	// drops the staged tail versions so the boot memory peak stays bounded
+	// regardless of where the interval boundary fell.
+	if err := newTrie.Flush(); err != nil {
+		return count, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree (final): %w", err)
+	}
+	newTrie.TrimNodeCache()
 
 	// Replace the stale Verkle tree with the rebuilt one.
 	s.stateTrie = newTrie
