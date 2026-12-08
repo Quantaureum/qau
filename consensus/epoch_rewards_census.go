@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"sync/atomic"
 )
 
 // ============================================================================
@@ -29,6 +30,60 @@ import (
 //
 // Any change to the reward formula MUST be made here so both paths stay in
 // lockstep and can never diverge again.
+
+// ============================================================================
+// CENSUS-PROP-STRICT activation gate
+// ============================================================================
+//
+// The strict handling of a missing proposer-table entry (skip the slot, void
+// its share of the proposer pool, record the anomaly) changes the
+// epoch-boundary reward ARITHMETIC whenever a boundary census is incomplete.
+// A consensus-arithmetic change must never apply retroactively to chain
+// history: a node replaying from genesis under the strict semantics derives
+// a different root at the first historical boundary whose census carries an
+// entry-less attested slot and deterministically diverges from the canonical
+// chain from that height onward.
+//
+// epochRewardsCensusPropStrictActivation therefore gates the strict
+// semantics by epoch, mirroring the M4-F4 canonical-order gate
+// (epoch_reward_order.go):
+//
+//   - epochs BELOW the activation keep the LEGACY lenient semantics
+//     byte-for-byte: a missing entry resolves to the zero value exactly as
+//     the pre-strict single-result map lookup did (the slot's proposer share
+//     goes to canonical index 0 if that validator is active and unslashed,
+//     and the pool denominator counts only credited slots);
+//   - epochs AT OR AFTER the activation fail closed (the slot is skipped,
+//     its share is voided, the anomaly is recorded).
+//
+// 0 (the default) keeps the legacy lenient semantics for EVERY epoch. This
+// is required until the network coordinates an activation: from-zero replay
+// of published chain history must reproduce the canonical state roots. The
+// value (node.Config.EpochRewardsCensusPropStrictActivationEpoch) must be
+// identical on every node of the network — a divergent value changes the
+// epoch-boundary reward arithmetic and forks the chain at the activation
+// epoch.
+var epochRewardsCensusPropStrictActivation atomic.Uint64
+
+// SetEpochRewardsCensusPropStrictActivation installs the activation epoch.
+// 0 keeps the legacy lenient census semantics. It must be set from node
+// startup config before any block is applied or produced.
+func SetEpochRewardsCensusPropStrictActivation(epoch uint64) {
+	epochRewardsCensusPropStrictActivation.Store(epoch)
+}
+
+// EpochRewardsCensusPropStrictActivation returns the activation epoch
+// (0 = strict disabled: legacy semantics for every epoch).
+func EpochRewardsCensusPropStrictActivation() uint64 {
+	return epochRewardsCensusPropStrictActivation.Load()
+}
+
+// EpochRewardsCensusPropStrictActive reports whether epoch is derived with
+// the strict fail-closed census-proposer semantics.
+func EpochRewardsCensusPropStrictActive(epoch uint64) bool {
+	activation := epochRewardsCensusPropStrictActivation.Load()
+	return activation != 0 && epoch >= activation
+}
 
 // computeEpochRewardsUnlocked computes epoch rewards and penalties from an
 // abstract attestation source. It is the single source of truth for the
@@ -55,7 +110,10 @@ import (
 // zero-valued map lookup is not a proposer. The slot is skipped (credited to
 // nobody), its share of the proposer pool is voided, and the census anomaly is
 // recorded, so an incomplete/censored census cannot silently redirect the
-// reward to canonical index 0.
+// reward to canonical index 0. This strict semantics is gated by
+// epochRewardsCensusPropStrictActivation: epochs below the activation keep
+// the legacy lenient semantics (missing entry resolves to the zero value)
+// byte-for-byte, so replay of chain history reproduces the canonical roots.
 func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uint64) []*Attestation, propSource func(slot uint64) (int, bool)) *EpochRewards {
 	rewards := &EpochRewards{
 		Epoch:              epoch,
@@ -249,10 +307,14 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// state, so every node computes the identical map.
 	//
 	// CENSUS-PROP-STRICT (audit R7): a table entry that is ABSENT for an
-	// attested slot is unverified evidence, not "index 0". Such slots are
-	// skipped (nobody is credited) and collected so the anomaly is recorded;
-	// they still occupy a share of the pool denominator, so the unverifiable
-	// share is voided rather than redistributed to the other proposers.
+	// attested slot is unverified evidence, not "index 0". At or after the
+	// activation epoch such slots are skipped (nobody is credited) and
+	// collected so the anomaly is recorded; they still occupy a share of the
+	// pool denominator, so the unverifiable share is voided rather than
+	// redistributed to the other proposers. Below the activation epoch the
+	// legacy lenient semantics run byte-for-byte: the missing entry resolves
+	// to its zero value, exactly as the pre-strict single-result map lookup
+	// did, so from-zero replay reproduces the canonical roots.
 	creditedSlots := make([]int, 0, SlotsPerEpoch)
 	missingProposerSlots := make([]uint64, 0, SlotsPerEpoch)
 	for slot := startSlot; slot <= endSlot; slot++ {
@@ -264,7 +326,7 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 		proposerIdx := -1
 		if propSource != nil {
 			idx, present := propSource(slot)
-			if !present {
+			if !present && EpochRewardsCensusPropStrictActive(epoch) {
 				// The authoritative on-chain table has no entry for this
 				// attested slot. Fail closed: the zero value of the map
 				// lookup would credit canonical index 0, a validator that
@@ -273,6 +335,9 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 				missingProposerSlots = append(missingProposerSlots, slot)
 				continue
 			}
+			// Legacy epochs (below the activation): present or not, the
+			// entry value (zero when absent) drives the same lenient path
+			// the pre-strict arithmetic used.
 			proposerIdx = idx
 		}
 		if proposerIdx < 0 {
@@ -309,7 +374,9 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// per-slot share is therefore voided instead of being handed to the
 	// remaining proposers — a census builder cannot enlarge anyone's payout by
 	// omitting entries. With a complete table this is byte-identical to the
-	// pre-strict arithmetic (len(creditedSlots) == numSlots).
+	// pre-strict arithmetic (len(creditedSlots) == numSlots), and epochs below
+	// the strict activation never collect missing slots at all, so their
+	// denominator always matches the legacy one.
 	if len(creditedSlots) > 0 && proposerPool.Sign() > 0 {
 		numSlots := big.NewInt(int64(len(creditedSlots) + len(missingProposerSlots)))
 		perSlot := new(big.Int).Div(proposerPool, numSlots)
@@ -395,10 +462,12 @@ func (q *QPOS) CensusProposerAnomalyCount() uint64 {
 // same rewards.
 //
 // A nil proposers map keeps the legacy local-derivation fallback (pre-R59
-// callers and ProcessEpochRewards). A NON-NIL map is authoritative: a slot
-// with no entry is skipped and recorded as a census anomaly (CENSUS-PROP-
-// STRICT, audit R7) instead of falling back to local derivation or crediting
-// the zero-valued index.
+// callers and ProcessEpochRewards). A NON-NIL map is authoritative: at or
+// after the CENSUS-PROP-STRICT activation epoch a slot with no entry is
+// skipped and recorded as a census anomaly instead of falling back to local
+// derivation or crediting the zero-valued index. Below the activation epoch
+// the legacy lenient semantics apply (a missing entry resolves to the
+// zero-valued index), keeping replay of chain history byte-identical.
 //
 // epoch must be > 0 (epoch 0 is genesis and has no rewards; callers should
 // guard against it). The result is cached into q.epochRewards[epoch] so that
