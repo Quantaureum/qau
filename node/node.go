@@ -736,6 +736,14 @@ func NewNode(cfg *Config) (*Node, error) {
 	// value of 0 keeps the legacy live-order translation.
 	SetEpochRewardsCanonicalOrderActivation(cfg.EpochRewardsCanonicalOrderActivationEpoch)
 
+	// CENSUS-PROP-STRICT: gate the strict census-proposer semantics behind a
+	// network-coordinated activation epoch. The switch is process-wide for
+	// the same reason: replay, sync verification, and production must derive
+	// epoch-boundary rewards identically. 0 keeps the legacy lenient
+	// semantics for every epoch, which is what from-zero replay of chain
+	// history requires until the network arms the strict semantics.
+	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
+
 	// Initialize shutdown handler
 	shutdownTimeout := time.Duration(cfg.ShutdownTimeout) * time.Second
 	if shutdownTimeout == 0 {

@@ -16,9 +16,18 @@ package consensus
 // Gate semantics: the canonical-order activation epoch governs INDEX-DOMAIN
 // translation (CanonicalizeCensusIndices), not census integrity. A missing
 // entry is malformed evidence under both regimes, so the fail-closed rule
-// applies with the gate on and off; the gate-off path stays byte-identical
-// for well-formed (entry-present) payloads. A nil proposer table keeps the
-// legacy local-derivation fallback unchanged.
+// applies with the canonical-order gate on and off; the gate-off path stays
+// byte-identical for well-formed (entry-present) payloads. A nil proposer
+// table keeps the legacy local-derivation fallback unchanged.
+//
+// CENSUS-PROP-STRICT activation gate (see epoch_rewards_census.go): the
+// fail-closed handling itself is gated by
+// EpochRewardsCensusPropStrictActivationEpoch — epochs below it keep the
+// legacy lenient semantics (missing entry resolves to the zero value) so
+// from-zero replay of chain history reproduces the canonical roots. Tests
+// that assert the fail-closed behavior arm the gate explicitly; the
+// default-disabled and boundary semantics are pinned in
+// epoch_reward_census_prop_strict_gate_test.go.
 
 import (
 	"math/big"
@@ -120,8 +129,12 @@ func TestCensusProposerPresentCreditsCommittedIndex(t *testing.T) {
 // nobody, issues no proposer share, and records exactly one anomaly.
 //
 // It runs with the canonical-order gate both off and on: a missing entry is
-// malformed evidence in either index domain.
+// malformed evidence in either index domain. The CENSUS-PROP-STRICT
+// activation gate is armed (activation 1, epoch 1) — the lenient
+// default-off semantics are pinned separately in the gate test file.
 func TestCensusProposerMissingEntryFailsClosed(t *testing.T) {
+	SetEpochRewardsCensusPropStrictActivation(1)
+	defer SetEpochRewardsCensusPropStrictActivation(0)
 	for _, activation := range []uint64{0, 1} {
 		t.Run(map[uint64]string{0: "gate-off", 1: "gate-on"}[activation], func(t *testing.T) {
 			SetEpochRewardsCanonicalOrderActivation(activation)
@@ -156,6 +169,8 @@ func TestCensusProposerMissingEntryFailsClosed(t *testing.T) {
 // and its share of the pool must not be redistributed to index 2 — the
 // unverifiable share is voided.
 func TestCensusProposerMissingEntryNotRedirectedToZero(t *testing.T) {
+	SetEpochRewardsCensusPropStrictActivation(1)
+	defer SetEpochRewardsCensusPropStrictActivation(0)
 	SetEpochRewardsCanonicalOrderActivation(1)
 	defer SetEpochRewardsCanonicalOrderActivation(0)
 

@@ -221,6 +221,20 @@ type Config struct {
 	// address receives rewards[idx], so a divergent value forks the chain at
 	// the activation epoch. See node/epoch_reward_order.go.
 	EpochRewardsCanonicalOrderActivationEpoch uint64 `json:"epochRewardsCanonicalOrderActivationEpoch,omitempty"`
+	// EpochRewardsCensusPropStrictActivationEpoch is the first epoch whose
+	// epoch-boundary census proposer table is interpreted with the strict
+	// fail-closed semantics (CENSUS-PROP-STRICT): an attested slot with no
+	// proposer-table entry is skipped, its share of the proposer pool is
+	// voided, and the anomaly is recorded. 0 / unset = the legacy lenient
+	// semantics run for EVERY epoch: a missing entry resolves to the
+	// zero-valued index exactly as the pre-strict arithmetic did — required
+	// so that from-zero replay of chain history reproduces the canonical
+	// state roots. Arm it only at a coordinated network upgrade: set it to a
+	// FUTURE epoch (above the current tip) and use the SAME value on every
+	// node — a divergent value changes epoch-boundary reward arithmetic and
+	// forks the chain at the activation epoch. See
+	// consensus/epoch_rewards_census.go.
+	EpochRewardsCensusPropStrictActivationEpoch uint64 `json:"epochRewardsCensusPropStrictActivationEpoch,omitempty"`
 	// StateRootEnforcementActivationHeight is the first block height at which
 	// a block whose header stateRoot does not match the node's own
 	// deterministic re-execution of its contents is REJECTED instead of

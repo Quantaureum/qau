@@ -1294,9 +1294,19 @@ type VerkleTree struct {
 	// storeNode may be reached from multiple goroutines in future uses
 	// (today the tree is single-writer, but defensive locking prevents
 	// future regressions).
-	pendingBatchMu  sync.Mutex
-	pendingBatch    db.Batch
-	pendingBatchErr error
+	//
+	// pendingBatchSkipped counts node writes that storeNode DROPPED because
+	// pendingBatchErr was already set ("already sticky; nothing to do").
+	// Those versions live only in the in-memory cache t.db — the pending
+	// batch never carried them and the persistent DB has never seen them.
+	// Flush must not report a clean commit while the count is non-zero, and
+	// TrimNodeCache must not run (a trim would drop the cache-only copies
+	// with no durable copy behind them). Reset wherever pendingBatchErr is
+	// cleared.
+	pendingBatchMu      sync.Mutex
+	pendingBatch        db.Batch
+	pendingBatchErr     error
+	pendingBatchSkipped int
 }
 
 // NewVerkleTree creates a new Verkle tree.
@@ -2317,7 +2327,13 @@ func (t *VerkleTree) recordPendingWrite(key, value []byte, hashShort []byte) {
 
 		// If a previous append already failed, keep the first error and
 		// skip further appends — the batch is in an indeterminate state.
+		// The caller has already stored the node in the in-memory cache,
+		// so this version is now CACHE-ONLY: track it so Flush() fails
+		// closed and TrimNodeCache refuses to run until the tree has
+		// recovered (a trim would drop these versions with no durable
+		// copy behind them).
 		if t.pendingBatchErr != nil {
+			t.pendingBatchSkipped++
 			return nil // already sticky; nothing to do
 		}
 
@@ -2363,6 +2379,7 @@ func (t *VerkleTree) recordPendingWrite(key, value []byte, hashShort []byte) {
 	defer t.pendingBatchMu.Unlock()
 
 	if t.pendingBatchErr != nil {
+		t.pendingBatchSkipped++
 		return
 	}
 	if flushErr := t.pendingBatch.Flush(); flushErr != nil {
@@ -2443,6 +2460,7 @@ func (t *VerkleTree) Flush() error {
 	if t.pendingBatch == nil {
 		err := t.pendingBatchErr
 		t.pendingBatchErr = nil
+		t.pendingBatchSkipped = 0
 		return err
 	}
 
@@ -2471,10 +2489,25 @@ func (t *VerkleTree) Flush() error {
 		if writeErr := t.pendingBatch.Write(); writeErr != nil {
 			return fmt.Errorf("verkle Flush: pending batch append error (write retry failed, batch retained): %w", t.pendingBatchErr)
 		}
+		// Fail closed on versions skipped while the append error was
+		// sticky: the retained batch never carried them, so this
+		// successful Write does NOT make them durable — they exist only
+		// in the in-memory cache. Reporting success here would let the
+		// commit proceed and a later TrimNodeCache drop those cache-only
+		// copies, permanently diverging the tree (cache miss + DB miss on
+		// every later read of the lost nodes). Keep the sticky error and
+		// the batch: the commit surfaces the failure and the caller's
+		// retry/restart re-executes the affected writes from the last
+		// durable state.
+		if t.pendingBatchSkipped > 0 {
+			return fmt.Errorf("verkle Flush: %d node writes were skipped while a prior append error was pending and are not durable; sticky error retained, batch kept: %w",
+				t.pendingBatchSkipped, t.pendingBatchErr)
+		}
 		// Write succeeded (or batch was empty no-op) — accumulated ops
 		// are now durable. Clear the sticky error and reset for future
 		// appends. The tree resumes normal persistence operation.
 		t.pendingBatchErr = nil
+		t.pendingBatchSkipped = 0
 		t.pendingBatch.Reset()
 		return nil
 	}
@@ -2685,6 +2718,10 @@ func (t *VerkleTree) NodeCount() int {
 //     node writes. The production hook is StateDB.CommitWithBlock, which
 //     calls this right after a successful stateTrie.Flush() — every dropped
 //     version is already durable in persistentDB, so no data is lost.
+//   - The trim REFUSES to run while a pending batch append error is
+//     unresolved (or writes were skipped under it): those versions exist
+//     only in t.db, so dropping them would lose them for good. It returns 0
+//     and logs; the next successful Flush re-enables trimming.
 //   - Trees without a persistentDB are left untouched: t.db is their only
 //     storage and trimmed versions could never be reloaded.
 //   - Reads stay correct after the trim: t.rootNode (the decoded root
@@ -2702,6 +2739,24 @@ func (t *VerkleTree) TrimNodeCache() int {
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+
+	// Sticky-window guard: while an append error is unresolved (or node
+	// writes were skipped under it), the newest node versions exist ONLY in
+	// t.db — the pending batch never carried them and the persistent DB has
+	// never seen them. Dropping cache entries now would destroy those
+	// versions permanently (cache miss + DB miss on every later read of the
+	// lost nodes). Refuse to trim; the next successful Flush clears the
+	// flag and re-enables trimming. Lock order mirrors SetPersistentDB:
+	// t.mu first, then pendingBatchMu.
+	t.pendingBatchMu.Lock()
+	stickyErr := t.pendingBatchErr
+	skipped := t.pendingBatchSkipped
+	t.pendingBatchMu.Unlock()
+	if stickyErr != nil || skipped > 0 {
+		verkleLog.Warnf("TrimNodeCache refused: unresolved pending batch append error with %d skipped node writes (%v); cache-only versions must not be dropped",
+			skipped, stickyErr)
+		return 0
+	}
 
 	t.dbMu.Lock()
 	defer t.dbMu.Unlock()
@@ -2938,6 +2993,7 @@ func (t *VerkleTree) SetPersistentDB(next db.Database) error {
 
 	t.persistentDB = next
 	t.pendingBatchErr = nil
+	t.pendingBatchSkipped = 0
 	if next == nil {
 		t.pendingBatch = nil
 		return nil
