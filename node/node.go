@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -519,9 +520,13 @@ type Node struct {
 	// Block production (dev mode)
 	blockProducer *BlockProducer
 
-	// Receipt cache: txHash → GasUsed (for accurate receipt queries)
-	receiptCache   map[types.Hash]uint64
-	receiptCacheMu sync.RWMutex
+	// Receipt cache: txHash → GasUsed (for accurate receipt queries).
+	// Bounded by maxReceiptCacheEntries (FIFO eviction via receiptCacheOrder):
+	// the authoritative receipts are durable in the block store (R35-P0-09),
+	// so evicting old entries loses nothing.
+	receiptCache      map[types.Hash]uint64
+	receiptCacheOrder []types.Hash
+	receiptCacheMu    sync.RWMutex
 
 	// Frontend HTTP server
 	frontendServer *http.Server
@@ -727,6 +732,11 @@ func NewNode(cfg *Config) (*Node, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
+
+	// MEMORY-BUDGET FIX: honor the operator's Go soft memory limit before
+	// any heavy allocation (state recovery and the sync replay allocate
+	// hundreds of MB early). Opt-in via QAU_GOMEMLIMIT_MB; no-op when unset.
+	applyGOMELimitFromEnv()
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -2881,17 +2891,48 @@ func (n *Node) initOptimizations() error {
 	}
 
 	// Initialize multi-level cache
-	cacheConfig := &cache.MultiLevelCacheConfig{
-		L1MaxSize:    n.config.CacheConfig.L1MaxSize,
-		L1MaxMemory:  n.config.CacheConfig.L1MaxMemory,
-		L2MaxSize:    n.config.CacheConfig.L2MaxSize,
-		L2MaxMemory:  n.config.CacheConfig.L2MaxMemory,
-		TTL:          time.Duration(n.config.CacheConfig.TTLSeconds) * time.Second,
-		PromoteOnHit: true,
-	}
-	n.multiCache = cache.NewMultiLevelCache(cacheConfig)
+	n.multiCache = cache.NewMultiLevelCache(newMultiLevelCacheConfig(n.config.CacheConfig))
 
 	return nil
+}
+
+// newMultiLevelCacheConfig translates the operator-facing CacheOptConfig into
+// the cache package's MultiLevelCacheConfig.
+//
+// MEMORY-BUDGET FIX: the previous inline literal set only the L1/L2 tiers and
+// the single TTL field, which produced two silent misconfigurations:
+//  1. the L3 tier was built with a zero capacity — NewLRUCache promotes that
+//     to a degenerate 1-slot LRU and logs a "[WARN] capacity=0; promoting to
+//     1" warning on every node start;
+//  2. cache.NewMultiLevelCache reads the per-tier L*TTL fields and ignores
+//     the single TTL field, so no tier had an expiry at all.
+//
+// This builder wires capacity, memory limit and TTL for all three tiers from
+// the config; the defaults in DefaultConfig keep every tier real.
+func newMultiLevelCacheConfig(cfg CacheOptConfig) *cache.MultiLevelCacheConfig {
+	return &cache.MultiLevelCacheConfig{
+		L1MaxSize:    cfg.L1MaxSize,
+		L1MaxMemory:  cfg.L1MaxMemory,
+		L2MaxSize:    cfg.L2MaxSize,
+		L2MaxMemory:  cfg.L2MaxMemory,
+		L3MaxSize:    cfg.L3MaxSize,
+		L3MaxMemory:  cfg.L3MaxMemory,
+		L1TTL:        secondsToTTL(cfg.TTLSeconds),
+		L2TTL:        secondsToTTL(cfg.TTLSeconds),
+		L3TTL:        secondsToTTL(cfg.TTLSeconds),
+		PromoteOnHit: true,
+	}
+}
+
+// secondsToTTL converts the config's TTL seconds into a time.Duration.
+// A non-positive value maps to the zero duration, which the cache package
+// treats as "no expiry" — matching the previous (accidental) behavior for
+// deployments that explicitly set ttlSeconds to 0.
+func secondsToTTL(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // initP2P initializes the P2P network host (without starting it).
@@ -6025,11 +6066,9 @@ func (n *Node) replayBlocksToRestoreState() error {
 			if receipt.Status == 1 {
 				successTxs++
 			}
-			// Cache actual gasUsed for receipt queries
-			txHash := tx.Hash()
-			n.receiptCacheMu.Lock()
-			n.receiptCache[txHash] = receipt.GasUsed
-			n.receiptCacheMu.Unlock()
+			// Cache actual gasUsed for receipt queries (bounded; see
+			// recordReceiptGasUsed)
+			n.recordReceiptGasUsed(tx.Hash(), receipt.GasUsed)
 
 			// R35-P0-09 FIX: collect receipts for persistent storage
 			sr := &encoding.StoredReceipt{
@@ -6391,6 +6430,35 @@ func (n *Node) startGovernanceHeightSync() {
 
 // maxAppliedStakingBlocks bounds the R81 dedupe memory (~32 bytes per entry).
 const maxAppliedStakingBlocks = 4096
+
+// maxReceiptCacheEntries bounds the in-memory receipt gas cache (~48 bytes
+// per entry including map overhead ≈ 200KB at the cap).
+const maxReceiptCacheEntries = 4096
+
+// recordReceiptGasUsed stores a receipt's gas used in the in-memory receipt
+// cache, FIFO-evicting the oldest entry once the cache exceeds
+// maxReceiptCacheEntries. The cache is a hot-path convenience only: the
+// authoritative receipts are durable in the block store (R35-P0-09), so
+// eviction loses nothing. Unbounded, the cache retained one entry per
+// executed transaction for the whole process lifetime — a full replay of a
+// multi-hundred-thousand-block chain accumulated hundreds of thousands of
+// entries of dead weight.
+func (n *Node) recordReceiptGasUsed(txHash types.Hash, gasUsed uint64) {
+	n.receiptCacheMu.Lock()
+	defer n.receiptCacheMu.Unlock()
+	if n.receiptCache == nil {
+		n.receiptCache = make(map[types.Hash]uint64)
+	}
+	if _, exists := n.receiptCache[txHash]; !exists {
+		n.receiptCacheOrder = append(n.receiptCacheOrder, txHash)
+	}
+	n.receiptCache[txHash] = gasUsed
+	for len(n.receiptCacheOrder) > maxReceiptCacheEntries {
+		evict := n.receiptCacheOrder[0]
+		n.receiptCacheOrder = n.receiptCacheOrder[1:]
+		delete(n.receiptCache, evict)
+	}
+}
 
 // markStakingBlockApplied records that this block's staking side effects were
 // applied and reports whether it is the FIRST time. Dedupe is by block hash,
@@ -8790,6 +8858,50 @@ func parseMemoryThresholdMB(defaultValue uint64) uint64 {
 	return uint64(n)
 }
 
+// parseGOMELimitMB resolves the Go runtime's soft memory limit
+// (runtime/debug.SetMemoryLimit) from QAU_GOMEMLIMIT_MB. It returns
+// (0, false) — meaning "do not set a limit" — when:
+//   - the env var is unset or empty (repo-wide env convention);
+//   - the value is not a valid integer, or overflows int;
+//   - the parsed integer is <= 0.
+//
+// Invalid values log a warning so operators notice a mistyped override
+// instead of silently running without the limit.
+//
+// Background: on a large replay host the operator pins the soft limit below
+// the machine's OOM line (e.g. 20480 on a 24GB machine, leaving headroom for
+// bbolt's memory-mapped file pages and the OS). With a limit in place the Go
+// GC paces allocations toward that goal and the scavenger actively returns
+// freed memory to the OS, so the process's resident set tracks the live heap
+// instead of ratcheting at the historical peak. The limit is opt-in: without
+// the env var no limit is set and behavior is exactly as before.
+func parseGOMELimitMB() (int64, bool) {
+	v := os.Getenv("QAU_GOMEMLIMIT_MB")
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		nodeLog.Warn("invalid QAU_GOMEMLIMIT_MB=%q, ignoring (no Go soft memory limit set)", v)
+		return 0, false
+	}
+	return int64(n), true
+}
+
+// applyGOMELimitFromEnv sets the Go runtime soft memory limit from
+// QAU_GOMEMLIMIT_MB (see parseGOMELimitMB). A no-op when the env var is
+// unset or invalid. Called from NewNode before heavy allocation so the
+// boot-time state recovery is also GC-paced.
+func applyGOMELimitFromEnv() {
+	limitMB, ok := parseGOMELimitMB()
+	if !ok {
+		return
+	}
+	limit := limitMB * 1024 * 1024
+	debug.SetMemoryLimit(limit)
+	nodeLog.Info("MEMORY: Go soft memory limit set to %dMB (QAU_GOMEMLIMIT_MB; the GC paces allocations and returns freed memory to the OS toward this goal)", limitMB)
+}
+
 func (n *Node) memoryMonitorLoop() {
 	defer n.wg.Done()
 	// NODE-P2-01 FIX (R31, 2026-07-28): top-level panic recovery ensures a
@@ -8849,7 +8961,15 @@ func (n *Node) memoryMonitorLoop() {
 
 			if allocMB > memoryThresholdMB {
 				nodeLog.Warn("MEMORY: high memory usage (%dMB > %dMB threshold), triggering GC and eviction", allocMB, memoryThresholdMB)
-				runtime.GC()
+				// MEMORY-BUDGET FIX: debug.FreeOSMemory runs a full GC and
+				// then returns the freed pages to the OS. The previous bare
+				// runtime.GC() freed heap pages only into the Go allocator's
+				// free lists — the scavenger handed them back lazily, so the
+				// process's resident set ratcheted at the historical peak
+				// (repeat GC/evict cycles never lowered RSS) and on a
+				// memory-constrained replay host the OOM killer eventually
+				// acted on memory the runtime had already released.
+				debug.FreeOSMemory()
 
 				n.syncBufMu.Lock()
 				// R33 NODE-06 FIX (2026-07-28): Memory monitor threshold reduced
