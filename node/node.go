@@ -9288,6 +9288,10 @@ func (n *Node) syncBufTakeByIndex(i int) *encoding.Block {
 
 func (n *Node) blockInsertLoop() {
 	defer n.wg.Done()
+	// R97d/D: first-3 log counter per height for M4-F6 refusals — the %20
+	// throttle below hid every refusal whose height was not a multiple of 20
+	// (e.g. 225122), turning a deterministic wedge into a silent one.
+	f6RefuseLogs := make(map[uint64]int)
 	// NODE-P0-01 FIX (R31, 2026-07-27): Top-level panic recovery. Go's
 	// runtime terminates the entire process on any unrecovered panic in
 	// any goroutine. blockInsertLoop is the core block-import path; a
@@ -9445,8 +9449,14 @@ func (n *Node) blockInsertLoop() {
 					} else if errors.Is(err, ErrStateRootRetryExhausted) {
 						// M4-F6: the same height exhausted its retry budget. The
 						// syncer refuses further attempts, so this entry is only
-						// reached by in-flight duplicates; warn sparingly.
-						if height%20 == 0 {
+						// reached by in-flight duplicates. R97d/D: log the first 3
+						// refusals per height unconditionally (the previous %20
+						// throttle hid the actual wedge height), then spare.
+						f6RefuseLogs[height]++
+						if f6RefuseLogs[height] <= 3 {
+							nodeLog.Warn("blockInsertLoop: M4-F6 retry budget exhausted at height %d (refusal #%d) — block dropped, retries stopped (pbDur=%v)",
+								height, f6RefuseLogs[height], time.Since(pbStart))
+						} else if height%20 == 0 {
 							nodeLog.Warn("blockInsertLoop: M4-F6 retry budget exhausted at height %d — block dropped, retries stopped (pbDur=%v)",
 								height, time.Since(pbStart))
 						}

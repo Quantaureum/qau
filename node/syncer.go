@@ -306,6 +306,12 @@ type Syncer struct {
 	// re-running it in a loop would only churn CPU; the wedged height stays
 	// loudly rejected instead (guarded by s.mu).
 	stateRootEscalatedHeight uint64
+	// R97d/B: the height whose no-op rebuild was last warned about (0 = none).
+	// checkSync's R115B branch spawns a rebuild that the R87-M4-RESTART
+	// skip-forward answers "nothing to rebuild" whenever lastCommitted already
+	// covers currentHeight — the churn repeats every tick; log once per height
+	// instead of re-spawning (guarded by s.mu).
+	noopRebuildWarnHeight uint64
 	// M4-F6: operator override for the per-height retry budget; 0 keeps the
 	// built-in default (maxStateRootRetriesPerHeight).
 	stateRootRetryLimit int
@@ -1744,6 +1750,14 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 		// already past this height can never converge, so that path above
 		// explicitly rolls the state back and removes only the block this call
 		// inserted.
+		if errors.Is(err, ErrStateRootMismatch) {
+			// R97d/D: mismatch was rolled back above (block deleted, state
+			// restored) — the "block KEPT" wording below would be false and has
+			// misdirected diagnostics; say what actually happened.
+			syncLog.Error("ProcessBlock: state-root mismatch on block %d (rolled back by M4-F1 — block removed from store, state restored to height %d): %v",
+				blk.Header.Height, blk.Header.Height-1, err)
+			return err
+		}
 		syncLog.Error("ProcessBlock: applyBlock failed for block %d (block KEPT in store, state may need resync): %v",
 			blk.Header.Height, err)
 		return err
@@ -2053,6 +2067,25 @@ func (s *Syncer) noteStateRootRetry(height uint64) bool {
 	return true
 }
 
+// f6ReleaseVerified reports whether a rebuild result may release the M4-F6
+// blacklist: the rebuild must both succeed AND have covered the tripped range
+// end with actual verification. A bare success from the R87-M4-RESTART
+// skip-forward ("nothing to rebuild") verifies nothing and must not release —
+// releasing on it arms the refuse/re-escalate wedge observed in production.
+func f6ReleaseVerified(ok bool, verified, to uint64) bool {
+	return ok && verified >= to
+}
+
+// shouldSkipNoopRebuild reports whether the R115B restart-rebuild would be a
+// no-op: the state is already committed through currentHeight, so rebuildState
+// can only skip-forward ("nothing to rebuild") and verify nothing — spawning it
+// every checkSync tick re-arms the identical log line and burns goroutines.
+// (Callers guarantee the unverified case: shouldRestartRebuild only fires when
+// stateVerifiedHeight < currentHeight.)
+func shouldSkipNoopRebuild(lastCommitted, currentHeight uint64) bool {
+	return lastCommitted >= currentHeight
+}
+
 // escalateStateRootRetryExhaustion (F6) runs the post-breaker self-heal for a
 // height whose state-root retry budget just tripped. It rebuilds the local
 // state from the store (rebuildState self-baselines on the verified height
@@ -2086,12 +2119,17 @@ func (s *Syncer) escalateStateRootRetryExhaustion(height uint64, attempts int) {
 		height, from, to)
 	go func() {
 		ok := s.rebuildState(from, to)
-		if ok {
+		// R97d/A (F6 release gate): a bare "ok" can come from the R87-M4-RESTART
+		// skip-forward ("nothing to rebuild") that verifies NOTHING — releasing the
+		// blacklist on it arms a refuse/re-escalate wedge. Release only when the
+		// rebuild actually covered the tripped height; a skip-forward "success"
+		// without verified coverage fails closed into the heal below.
+		if f6ReleaseVerified(ok, s.StateVerifiedHeight(), to) {
 			s.resetStateRootRetry()
 			syncLog.Warn("F6-ESCALATE: state rebuild verified — releasing the blacklisted height %d with a fresh retry budget; sync resumes from it", height)
 			return
 		}
-		syncLog.Error("F6-ESCALATE: state rebuild FAILED to reproduce the canonical root for height %d — escalating to the fail-closed heal (wipe state, re-apply genesis, full replay from the store)", height)
+		syncLog.Error("F6-ESCALATE: state rebuild did NOT verify through height %d (ok=%v, verified=%d, to=%d) — escalating to the fail-closed heal (wipe state, re-apply genesis, full replay from the store)", height, ok, s.StateVerifiedHeight(), to)
 		if cb != nil {
 			cb(height, attempts)
 			return
@@ -2121,12 +2159,14 @@ func (s *Syncer) RestartStateFromGenesis() {
 	}
 	go func() {
 		ok := s.rebuildState(0, cur)
-		if ok {
+		// R97d/A: same release gate as the escalate path — a skip-forward
+		// "success" that verified nothing must not release the blacklist.
+		if f6ReleaseVerified(ok, s.StateVerifiedHeight(), cur) {
 			s.resetStateRootRetry()
 			syncLog.Warn("F6-HEAL: full replay from genesis verified through %d — releasing the M4-F6 blacklist; sync resumes", cur)
 			return
 		}
-		syncLog.Error("F6-HEAL: full replay from genesis FAILED to reproduce the canonical root through %d — the node stays in fail-closed posture (blacklist kept, blocks refused loudly); operator action required", cur)
+		syncLog.Error("F6-HEAL: full replay from genesis did NOT verify through %d (ok=%v, verified=%d) — the node stays in fail-closed posture (blacklist kept, blocks refused loudly); operator action required", cur, ok, s.StateVerifiedHeight())
 	}()
 }
 
@@ -3255,21 +3295,35 @@ func (s *Syncer) checkSync() {
 					s.currentHeight, s.stateVerifiedHeight, pendingUnvalidated)
 			}
 		} else if shouldRestartRebuild(atomic.LoadInt32(&s.rebuildRunning) == 1, atomic.LoadInt32(&s.rebuildPending) == 1, s.currentHeight, s.stateVerifiedHeight, s.countUnvalidatedInRangeLocked(s.stateVerifiedHeight, s.currentHeight)) {
-			// R115B-RESTART-REBUILD (2026-10-19): a node that restarts mid
-			// full-sync boots with syncing=false (the sync-completed transition
-			// happened in the previous process) while stateVerifiedHeight can be
-			// far behind the restored chain head — observed as a reboot at a
-			// non-zero head with verified=0, which meant the wasSyncing-triggered
-			// rebuild never fired, the producer logged "state not verified yet"
-			// forever, and no further blocks were requested. The gating
-			// question is the same one shouldRebuildAfterSync asks on the
-			// completion edge: is there an actually-unvalidated range above
-			// the verified height? If yes, start the rebuild unconditionally —
-			// rebuildState's own lch reconciliation (R87-M4-RESTART) handles
-			// where to resume from.
-			syncLog.Info("checkSync: restart with unverified range (current=%d verified=%d unvalidated=%d) — starting rebuild without a sync transition (R115B)",
-				s.currentHeight, s.stateVerifiedHeight, s.countUnvalidatedInRangeLocked(s.stateVerifiedHeight, s.currentHeight))
-			go s.rebuildState(s.startHeight, s.currentHeight)
+			// R97d/B (loop silencer): if the state is already committed through
+			// currentHeight but merely UNVERIFIED, this rebuild can only
+			// skip-forward ("nothing to rebuild") — it would re-arm forever and
+			// spam the identical log line every tick without verifying anything.
+			// Do not spawn it; the F6 escalation at the next refusal drives the
+			// real heal (verified-gated release). Log once per height.
+			if s.stateDB != nil && shouldSkipNoopRebuild(s.stateDB.LastCommittedHeight(), s.currentHeight) {
+				if s.noopRebuildWarnHeight != s.currentHeight {
+					s.noopRebuildWarnHeight = s.currentHeight
+					syncLog.Warn("checkSync: state committed through currentHeight=%d but unverified — rebuild would no-op (skip-forward); not spawning (R97d/B); needs verified replay via F6 escalation",
+						s.currentHeight)
+				}
+			} else {
+				// R115B-RESTART-REBUILD (2026-10-19): a node that restarts mid
+				// full-sync boots with syncing=false (the sync-completed transition
+				// happened in the previous process) while stateVerifiedHeight can be
+				// far behind the restored chain head — observed as a reboot at a
+				// non-zero head with verified=0, which meant the wasSyncing-triggered
+				// rebuild never fired, the producer logged "state not verified yet"
+				// forever, and no further blocks were requested. The gating
+				// question is the same one shouldRebuildAfterSync asks on the
+				// completion edge: is there an actually-unvalidated range above
+				// the verified height? If yes, start the rebuild unconditionally —
+				// rebuildState's own lch reconciliation (R87-M4-RESTART) handles
+				// where to resume from.
+				syncLog.Info("checkSync: restart with unverified range (current=%d verified=%d unvalidated=%d) — starting rebuild without a sync transition (R115B)",
+					s.currentHeight, s.stateVerifiedHeight, s.countUnvalidatedInRangeLocked(s.stateVerifiedHeight, s.currentHeight))
+				go s.rebuildState(s.startHeight, s.currentHeight)
+			}
 		}
 	}
 
