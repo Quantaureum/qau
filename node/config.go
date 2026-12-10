@@ -244,6 +244,18 @@ type Config struct {
 	// node — a divergent value changes which blocks are accepted and forks the
 	// chain at the activation height. See Syncer.enforceStateRoot.
 	StateRootEnforcementActivationHeight uint64 `json:"stateRootEnforcementActivationHeight,omitempty"`
+	// StateRootLenient opts this node out of strict live state-root rejection
+	// (R97g, RPC/follower posture). In a network whose canonical headers
+	// include proposer-stamped roots that a clean replay cannot reproduce —
+	// the documented M4 derivation discrepancy, e.g. a validator whose state
+	// missed an epoch boundary's rewards — a strict follower can never pass
+	// the first such block and wedges in the F6 refuse/heal loop. With this
+	// flag the syncer LOGS state-root mismatches (loud, counted) and keeps
+	// following the canonical chain; the sync-completion backstop does not
+	// re-enable strict validation. State effects of empty blocks are nil, so
+	// the follower's state stays on the majority lineage. Validators must
+	// leave this false: a producer must never stamp a root it cannot derive.
+	StateRootLenient bool `json:"stateRootLenient,omitempty"`
 	// StateRootMismatchRetryLimit bounds how many consecutive state-root
 	// mismatches a single block height may accumulate before the syncer stops
 	// retrying that height (M4-F6). 0 / unset = the built-in default of 8.

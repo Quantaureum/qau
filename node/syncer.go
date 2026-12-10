@@ -439,6 +439,11 @@ type Syncer struct {
 	// of implying the rebuild itself verified. Stored as a string in an
 	// atomic.Value to keep rebuildState's exit paths lock-free.
 	lastRebuildOutcome atomic.Value
+	// stateRootLenientByConfig marks strictStateRoot=false as an operator
+	// CONFIG choice (stateRootLenient, R97g) rather than a debug toggle: the
+	// sync-completion backstop force-enables strict validation only for the
+	// debug case. Set once before Start via SetStateRootLenientByConfig.
+	stateRootLenientByConfig bool
 	// stateRootEnforcementHeight is the activation height above which a block
 	// whose header stateRoot disagrees with the locally derived root is
 	// REJECTED (0 = disabled, the historical lenient behavior). See
@@ -1961,6 +1966,17 @@ func (s *Syncer) SetStrictStateRoot(enabled bool) {
 	s.mu.Unlock()
 }
 
+// SetStateRootLenientByConfig marks strictStateRoot=false as an OPERATOR
+// CONFIG choice (stateRootLenient, R97g) rather than a debug toggle. The
+// sync-completion backstop force-enables strict validation only for the
+// debug case; a configured lenient posture persists after sync completes.
+// Must be called before Start, alongside SetStrictStateRoot(false).
+func (s *Syncer) SetStateRootLenientByConfig() {
+	s.mu.Lock()
+	s.stateRootLenientByConfig = true
+	s.mu.Unlock()
+}
+
 // SetOnStateRootResult installs the R87-STATE-TRUST hook invoked after every
 // state-root comparison during block application.
 func (s *Syncer) SetOnStateRootResult(fn func(height uint64, matched bool)) {
@@ -3310,9 +3326,18 @@ func (s *Syncer) checkSync() {
 			// previously disabled so operators know their debug setting was
 			// overridden for safety.
 			if !s.strictStateRoot {
-				syncLog.Warn("checkSync: strictStateRoot was disabled — force-enabling after sync completion for safety " +
-					"(use SetStrictStateRoot(false) only for debugging BEFORE starting sync)")
-				s.strictStateRoot = true
+				if s.stateRootLenientByConfig {
+					// R97g: the lenient posture is an operator CONFIG choice
+					// (stateRootLenient) for a follower in a network whose
+					// canonical headers include proposer-stamped roots a clean
+					// replay cannot reproduce. Respect it after sync completion;
+					// mismatches keep logging loudly with their counters.
+					syncLog.Warn("checkSync: stateRootLenient is configured — strict state-root validation stays OFF after sync completion (operator opt-in; mismatches keep logging)")
+				} else {
+					syncLog.Warn("checkSync: strictStateRoot was disabled — force-enabling after sync completion for safety " +
+						"(use SetStrictStateRoot(false) only for debugging BEFORE starting sync)")
+					s.strictStateRoot = true
+				}
 			}
 			// R96-SYNCFLAP (2026-08-30): only rebuild when there is an
 			// actually-unverified range. See shouldRebuildAfterSync.

@@ -4446,6 +4446,15 @@ func (n *Node) initSyncer() error {
 	// M4 hardening: above this height a block whose header stateRoot disagrees
 	// with the node's own re-execution is rejected (0 = disabled).
 	n.syncer.SetStateRootEnforcementHeight(n.config.StateRootEnforcementActivationHeight)
+	// R97g: operator-configured lenient posture for RPC/follower nodes whose
+	// network carries proposer-stamped roots a clean replay cannot reproduce
+	// (the documented M4 derivation discrepancy). Log mismatches, follow the
+	// canonical chain, and keep the posture after sync completes.
+	if n.config.StateRootLenient {
+		n.syncer.SetStrictStateRoot(false)
+		n.syncer.SetStateRootLenientByConfig()
+		nodeLog.Warn("stateRootLenient=true: live state-root mismatches will be LOGGED, not rejected (RPC/follower posture; sync-completion strict backstop suppressed by operator config)")
+	}
 	n.syncer.SetOnForkRollback(func(forkHeight uint64) {
 		n.syncBufMu.Lock()
 		// During cascade: only evict blocks at or above forkHeight.
