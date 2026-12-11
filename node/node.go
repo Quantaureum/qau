@@ -754,6 +754,12 @@ func NewNode(cfg *Config) (*Node, error) {
 	// history requires until the network arms the strict semantics.
 	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
 
+	// R136-PROPOSER-ROOT-SELF-CHECK: gate the producer's empty-block root
+	// self-check behind a network-coordinated activation epoch. 0 keeps the
+	// legacy stamp-and-sign behavior for every epoch. See
+	// node/proposer_root_selfcheck.go.
+	SetProposerRootSelfCheckActivation(cfg.ProposerRootSelfCheckActivationEpoch)
+
 	// Initialize shutdown handler
 	shutdownTimeout := time.Duration(cfg.ShutdownTimeout) * time.Second
 	if shutdownTimeout == 0 {

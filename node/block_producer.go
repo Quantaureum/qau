@@ -3312,6 +3312,33 @@ func (bp *BlockProducer) buildBlock(
 		if r87Diag() {
 			bpLog.Warn("R87DIAG produce h=%d rootStampedIntoHeader=%s", newHeight, r87Short(committed))
 		}
+		// R136-PROPOSER-ROOT-SELF-CHECK: an empty non-boundary block has an
+		// identity state transition — its root must equal the parent header's
+		// root. A mismatch here is local proof that this node's state has
+		// diverged from the chain lineage (the epoch-7110 proposer divergence
+		// class: lost boundary rewards, order-skewed reward crediting, or a
+		// state restored through a replay gap). Stamping it would put an
+		// unreproducible root into the chain, so discard the build, raise the
+		// derivation-divergence flag (production stops until a rebuild
+		// verifies the state), and skip the slot. Gated by
+		// ProposerRootSelfCheckActivationEpoch (0 = legacy stamp-and-sign).
+		// Residual (documented): empty BOUNDARY blocks (the proposer computed
+		// the rewards itself and cannot independently verify its census
+		// translation) and tx-carrying blocks (the root legitimately moves)
+		// are not covered here; a diverged producer is caught on the first
+		// empty non-boundary block it builds, at most SlotsPerEpoch-1 slots
+		// after the poisoning boundary.
+		if len(txs) == 0 && slot > 0 && slot%consensus.SlotsPerEpoch != 0 &&
+			ProposerRootSelfCheckActive(consensus.SlotToEpoch(slot)) &&
+			buildState != nil && buildState.parentBlock != nil && buildState.parentBlock.Header != nil {
+			if parentRoot := buildState.parentBlock.Header.StateRoot; stateRoot != parentRoot {
+				detail := fmt.Sprintf("empty non-boundary block %d (slot %d, epoch %d) root %x != parent root %x",
+					newHeight, slot, consensus.SlotToEpoch(slot), stateRoot, parentRoot)
+				bpLog.Error("PROPOSER-STATE-DIVERGED: %s — discarding the block instead of stamping an unreproducible root (fail-closed, R136; slot abandoned, production disabled until the state is rebuilt/verified)", detail)
+				bp.node.markStateDerivationDiverged(detail)
+				return nil
+			}
+		}
 	}
 
 	// --- QPOS consensus fields ---
