@@ -433,6 +433,17 @@ type Syncer struct {
 	// blocks. A mismatch now causes applyBlock to reject the block.
 	strictStateRoot     bool
 	stateRootMismatches uint64 // atomic-incremented counter; observable via metrics
+	// lastRebuildOutcome records what the most recent rebuildState actually
+	// did (skip-forward / canonical-trust / ran-and-verified) so the F6
+	// release message can state WHERE the verified coverage came from instead
+	// of implying the rebuild itself verified. Stored as a string in an
+	// atomic.Value to keep rebuildState's exit paths lock-free.
+	lastRebuildOutcome atomic.Value
+	// stateRootLenientByConfig marks strictStateRoot=false as an operator
+	// CONFIG choice (stateRootLenient, R97g) rather than a debug toggle: the
+	// sync-completion backstop force-enables strict validation only for the
+	// debug case. Set once before Start via SetStateRootLenientByConfig.
+	stateRootLenientByConfig bool
 	// stateRootEnforcementHeight is the activation height above which a block
 	// whose header stateRoot disagrees with the locally derived root is
 	// REJECTED (0 = disabled, the historical lenient behavior). See
@@ -1955,6 +1966,17 @@ func (s *Syncer) SetStrictStateRoot(enabled bool) {
 	s.mu.Unlock()
 }
 
+// SetStateRootLenientByConfig marks strictStateRoot=false as an OPERATOR
+// CONFIG choice (stateRootLenient, R97g) rather than a debug toggle. The
+// sync-completion backstop force-enables strict validation only for the
+// debug case; a configured lenient posture persists after sync completes.
+// Must be called before Start, alongside SetStrictStateRoot(false).
+func (s *Syncer) SetStateRootLenientByConfig() {
+	s.mu.Lock()
+	s.stateRootLenientByConfig = true
+	s.mu.Unlock()
+}
+
 // SetOnStateRootResult installs the R87-STATE-TRUST hook invoked after every
 // state-root comparison during block application.
 func (s *Syncer) SetOnStateRootResult(fn func(height uint64, matched bool)) {
@@ -2076,6 +2098,17 @@ func f6ReleaseVerified(ok bool, verified, to uint64) bool {
 	return ok && verified >= to
 }
 
+// setRebuildOutcome / rebuildOutcome carry rebuildState's actual behavior to
+// the F6 release log lines (see lastRebuildOutcome).
+func (s *Syncer) setRebuildOutcome(note string) { s.lastRebuildOutcome.Store(note) }
+
+func (s *Syncer) rebuildOutcome() string {
+	if v, ok := s.lastRebuildOutcome.Load().(string); ok {
+		return v
+	}
+	return "unknown"
+}
+
 // shouldSkipNoopRebuild reports whether the R115B restart-rebuild would be a
 // no-op: the state is already committed through currentHeight, so rebuildState
 // can only skip-forward ("nothing to rebuild") and verify nothing — spawning it
@@ -2126,7 +2159,12 @@ func (s *Syncer) escalateStateRootRetryExhaustion(height uint64, attempts int) {
 		// without verified coverage fails closed into the heal below.
 		if f6ReleaseVerified(ok, s.StateVerifiedHeight(), to) {
 			s.resetStateRootRetry()
-			syncLog.Warn("F6-ESCALATE: state rebuild verified — releasing the blacklisted height %d with a fresh retry budget; sync resumes from it", height)
+			// R97e: the release no longer claims "the rebuild verified" — when
+			// the rebuild was a skip-forward no-op, the coverage came from the
+			// earlier live per-block verification, and the R63-trust path
+			// marks verified on a MISMATCH. Say which one happened.
+			syncLog.Warn("F6-ESCALATE: releasing the blacklisted height %d with a fresh retry budget; sync resumes from it (rebuild outcome: %s; verified=%d, to=%d)",
+				height, s.rebuildOutcome(), s.StateVerifiedHeight(), to)
 			return
 		}
 		syncLog.Error("F6-ESCALATE: state rebuild did NOT verify through height %d (ok=%v, verified=%d, to=%d) — escalating to the fail-closed heal (wipe state, re-apply genesis, full replay from the store)", height, ok, s.StateVerifiedHeight(), to)
@@ -2163,7 +2201,8 @@ func (s *Syncer) RestartStateFromGenesis() {
 		// "success" that verified nothing must not release the blacklist.
 		if f6ReleaseVerified(ok, s.StateVerifiedHeight(), cur) {
 			s.resetStateRootRetry()
-			syncLog.Warn("F6-HEAL: full replay from genesis verified through %d — releasing the M4-F6 blacklist; sync resumes", cur)
+			syncLog.Warn("F6-HEAL: releasing the M4-F6 blacklist; sync resumes (rebuild outcome: %s; verified=%d, to=%d)",
+				s.rebuildOutcome(), s.StateVerifiedHeight(), cur)
 			return
 		}
 		syncLog.Error("F6-HEAL: full replay from genesis did NOT verify through %d (ok=%v, verified=%d) — the node stays in fail-closed posture (blacklist kept, blocks refused loudly); operator action required", cur, ok, s.StateVerifiedHeight())
@@ -2631,7 +2670,14 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		}
 	}
 	if err := s.blockValidator.ValidateGasUsed(blk, computedGasUsed); err != nil {
-		syncLog.Warn("Block %d gas used mismatch: computed=%d header=%d", blk.Header.Height, computedGasUsed, blk.Header.GasUsed)
+		// R97e: the gas path returns the same ErrStateRootMismatch sentinel and
+		// rides the same M4-F1 rollback + F6 breaker as a root mismatch, but its
+		// log carried only two integers and it returns before the R87DIAG
+		// verify-tx probes — a gas wedge produced zero roots in the journal
+		// (blind wedge shape). Carry the pre-commit root and lastCommitted so a
+		// gas wedge is self-diagnosing exactly like a root wedge.
+		syncLog.Warn("Block %d gas used mismatch: computed=%d header=%d rootBeforeCommit=%s lastCommitted=%d",
+			blk.Header.Height, computedGasUsed, blk.Header.GasUsed, r87Short(s.stateDB.Root()), s.stateDB.LastCommittedHeight())
 		return fmt.Errorf("block %d %w: %v", blk.Header.Height, ErrStateRootMismatch, err)
 	}
 
@@ -3280,9 +3326,18 @@ func (s *Syncer) checkSync() {
 			// previously disabled so operators know their debug setting was
 			// overridden for safety.
 			if !s.strictStateRoot {
-				syncLog.Warn("checkSync: strictStateRoot was disabled — force-enabling after sync completion for safety " +
-					"(use SetStrictStateRoot(false) only for debugging BEFORE starting sync)")
-				s.strictStateRoot = true
+				if s.stateRootLenientByConfig {
+					// R97g: the lenient posture is an operator CONFIG choice
+					// (stateRootLenient) for a follower in a network whose
+					// canonical headers include proposer-stamped roots a clean
+					// replay cannot reproduce. Respect it after sync completion;
+					// mismatches keep logging loudly with their counters.
+					syncLog.Warn("checkSync: stateRootLenient is configured — strict state-root validation stays OFF after sync completion (operator opt-in; mismatches keep logging)")
+				} else {
+					syncLog.Warn("checkSync: strictStateRoot was disabled — force-enabling after sync completion for safety " +
+						"(use SetStrictStateRoot(false) only for debugging BEFORE starting sync)")
+					s.strictStateRoot = true
+				}
 			}
 			// R96-SYNCFLAP (2026-08-30): only rebuild when there is an
 			// actually-unverified range. See shouldRebuildAfterSync.
@@ -5936,6 +5991,7 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) bool {
 
 		if toHeight < from {
 			syncLog.Info("rebuildState: state already verified up to height %d, nothing to rebuild (to=%d)", baseline, toHeight)
+			s.setRebuildOutcome(fmt.Sprintf("skip-forward (nothing to rebuild; baseline=%d to=%d)", baseline, toHeight))
 			return true
 		}
 		if toHeight == from && from == 0 {
@@ -5944,6 +6000,7 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) bool {
 			s.mu.Lock()
 			s.stateVerifiedHeight = 0
 			s.mu.Unlock()
+			s.setRebuildOutcome("genesis-only no-op")
 			return true
 		}
 
@@ -6191,6 +6248,7 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 			"trusting canonical header root to keep sync advancing (computed=%x header=%x block=%d trustCount=%d). "+
 			"Local state derivation bug still tracked under M4; sealer will NOT block sync on this.",
 			computedRoot[:8], finalBlk.Header.StateRoot[:8], toHeight, r63Count)
+		s.setRebuildOutcome(fmt.Sprintf("R63 canonical trust at %d (mismatch TRUSTED, not verified)", toHeight))
 		// R63-STATE-TRUST (2026-11-13): trusting the canonical root keeps SYNC
 		// alive, but this node's derivation is now KNOWN to disagree with the
 		// chain it follows. Letting it propose would stamp the divergent local
@@ -6250,6 +6308,7 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 	}
 	syncLog.Info("rebuildState: state root verified at block %d (computed=%x header=%x)",
 		toHeight, computedRoot[:8], finalBlk.Header.StateRoot[:8])
+	s.setRebuildOutcome(fmt.Sprintf("ran and verified at %d", toHeight))
 
 	// R63-STATE-TRUST (2026-11-13): a verified rebuild proves the local
 	// derivation reproduces the canonical root — any prior divergence flag

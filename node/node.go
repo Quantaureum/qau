@@ -754,6 +754,12 @@ func NewNode(cfg *Config) (*Node, error) {
 	// history requires until the network arms the strict semantics.
 	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
 
+	// R136-PROPOSER-ROOT-SELF-CHECK: gate the producer's empty-block root
+	// self-check behind a network-coordinated activation epoch. 0 keeps the
+	// legacy stamp-and-sign behavior for every epoch. See
+	// node/proposer_root_selfcheck.go.
+	SetProposerRootSelfCheckActivation(cfg.ProposerRootSelfCheckActivationEpoch)
+
 	// Initialize shutdown handler
 	shutdownTimeout := time.Duration(cfg.ShutdownTimeout) * time.Second
 	if shutdownTimeout == 0 {
@@ -4446,6 +4452,15 @@ func (n *Node) initSyncer() error {
 	// M4 hardening: above this height a block whose header stateRoot disagrees
 	// with the node's own re-execution is rejected (0 = disabled).
 	n.syncer.SetStateRootEnforcementHeight(n.config.StateRootEnforcementActivationHeight)
+	// R97g: operator-configured lenient posture for RPC/follower nodes whose
+	// network carries proposer-stamped roots a clean replay cannot reproduce
+	// (the documented M4 derivation discrepancy). Log mismatches, follow the
+	// canonical chain, and keep the posture after sync completes.
+	if n.config.StateRootLenient {
+		n.syncer.SetStrictStateRoot(false)
+		n.syncer.SetStateRootLenientByConfig()
+		nodeLog.Warn("stateRootLenient=true: live state-root mismatches will be LOGGED, not rejected (RPC/follower posture; sync-completion strict backstop suppressed by operator config)")
+	}
 	n.syncer.SetOnForkRollback(func(forkHeight uint64) {
 		n.syncBufMu.Lock()
 		// During cascade: only evict blocks at or above forkHeight.

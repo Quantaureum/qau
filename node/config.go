@@ -235,6 +235,21 @@ type Config struct {
 	// forks the chain at the activation epoch. See
 	// consensus/epoch_rewards_census.go.
 	EpochRewardsCensusPropStrictActivationEpoch uint64 `json:"epochRewardsCensusPropStrictActivationEpoch,omitempty"`
+	// ProposerRootSelfCheckActivationEpoch is the first epoch in which the
+	// block producer refuses to sign an empty non-boundary block whose
+	// computed state root differs from the parent header's root: an identity
+	// state transition must not move the root, so a mismatch proves the
+	// local state has diverged from the chain lineage, and stamping it would
+	// push the divergence onto peers (the epoch-7110 proposer divergence
+	// class). On detection the build is discarded, the derivation-divergence
+	// flag is raised (production stops until a rebuild verifies the state),
+	// and the slot is skipped. 0 / unset = disabled: the legacy stamp-and-
+	// sign behavior runs byte-for-byte as before. Arm it at a coordinated
+	// network upgrade with a FUTURE epoch and the SAME value on every
+	// validator; a divergent value only changes which node skips slots (the
+	// check refuses to produce, it never stamps a different root). See
+	// node/proposer_root_selfcheck.go.
+	ProposerRootSelfCheckActivationEpoch uint64 `json:"proposerRootSelfCheckActivationEpoch,omitempty"`
 	// StateRootEnforcementActivationHeight is the first block height at which
 	// a block whose header stateRoot does not match the node's own
 	// deterministic re-execution of its contents is REJECTED instead of
@@ -244,6 +259,18 @@ type Config struct {
 	// node — a divergent value changes which blocks are accepted and forks the
 	// chain at the activation height. See Syncer.enforceStateRoot.
 	StateRootEnforcementActivationHeight uint64 `json:"stateRootEnforcementActivationHeight,omitempty"`
+	// StateRootLenient opts this node out of strict live state-root rejection
+	// (R97g, RPC/follower posture). In a network whose canonical headers
+	// include proposer-stamped roots that a clean replay cannot reproduce —
+	// the documented M4 derivation discrepancy, e.g. a validator whose state
+	// missed an epoch boundary's rewards — a strict follower can never pass
+	// the first such block and wedges in the F6 refuse/heal loop. With this
+	// flag the syncer LOGS state-root mismatches (loud, counted) and keeps
+	// following the canonical chain; the sync-completion backstop does not
+	// re-enable strict validation. State effects of empty blocks are nil, so
+	// the follower's state stays on the majority lineage. Validators must
+	// leave this false: a producer must never stamp a root it cannot derive.
+	StateRootLenient bool `json:"stateRootLenient,omitempty"`
 	// StateRootMismatchRetryLimit bounds how many consecutive state-root
 	// mismatches a single block height may accumulate before the syncer stops
 	// retrying that height (M4-F6). 0 / unset = the built-in default of 8.
