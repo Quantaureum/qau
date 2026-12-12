@@ -262,8 +262,8 @@ Bridge arbitration follows the Quantaureum cryptographic contract (highest prior
 
 | Algorithm | Parameters | Size |
 |------|------|------|
-| Dilithium3 | NIST FIPS 204 | public key 1952B, private key 4000B, signature 3293B |
-| Kyber768 | NIST FIPS 203 | public key 1184B, private key 2400B |
+| Dilithium3 | round-3 CRYSTALS-Dilithium3 (circl mode3; not interoperable with FIPS 204 ML-DSA-65) | public key 1952B, private key 4000B, signature 3293B |
+| Kyber768 | round-3 CRYSTALS-Kyber768 (circl; not interoperable with FIPS 203 ML-KEM-768) | public key 1184B, private key 2400B |
 | SHA-256 | Merkle tree | 32B |
 | Keccak-256 | Event signature | 32B |
 

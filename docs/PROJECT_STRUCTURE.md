@@ -88,7 +88,7 @@ qau/
 ### 4. Post-Quantum Cryptography (`crypto/`)
 - Dilithium3 digital signatures
 - Kyber key encapsulation
-- Quantum-resistant hash functions
+- SHA-3 / Keccak-256 hash functions
 
 ### 5. Storage Layer (`qaudb/`)
 - `block/` - Block storage

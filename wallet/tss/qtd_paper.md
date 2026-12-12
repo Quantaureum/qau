@@ -5,6 +5,8 @@
 **Status**: Draft v2.0
 **Contact**: research@quantaureum.com
 
+> **SUPERSEDED (December 2026).** This Draft v2.0 is retained for reference only. Its security analysis covers the semi-honest model. The distributed signing path that implemented this protocol has been permanently disabled because of the s1 leakage identified during review: an observer of a single session, or the aggregator, can recover the group's s1, and s1 alone is sufficient to forge signatures (a holder of s1 can compute the exact verification value w' = A·z − c·t1·2^d for a chosen z and then select hint coefficients accordingly). Parameter values quoted in this paper contain typos — the parameter table below lists η=5 and τ=39, but the implementation uses the round-3 Dilithium3 values η=4, τ=49, and β = τ·η = 196.
+
 ---
 
 ## Abstract

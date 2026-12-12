@@ -1,7 +1,11 @@
 // Quantaureum Node source, version 1.0.0.
-// Package keyrotation provides quantum-safe TLS certificate rotation for Quantaureum.
-// This implementation uses Ed25519 for TLS transport (quantum-resistant for near-term)
-// with Dilithium signatures for additional authentication in the quantum era.
+// Package keyrotation provides TLS certificate rotation for Quantaureum.
+// The TLS layer itself is standard TLS 1.3 with an Ed25519 self-signed
+// certificate; Ed25519 is a classical elliptic-curve scheme and is NOT
+// post-quantum. A Dilithium signature over the certificate DER is recorded
+// as sidecar metadata (.qsig), is not part of the TLS handshake, and is not
+// verified by any non-test code path. This package is currently unwired
+// (no non-test importers).
 package keyrotation
 
 import (
@@ -68,7 +72,8 @@ func DefaultTLSConfig() *TLSConfig {
 	}
 }
 
-// TLSManager manages quantum-safe TLS certificate rotation
+// TLSManager manages TLS certificate rotation (standard TLS, not post-quantum;
+// see the package comment)
 type TLSManager struct {
 	mu     sync.RWMutex
 	config *TLSConfig
@@ -84,7 +89,7 @@ type TLSManager struct {
 	onRotation func(oldCert, newCert *TLSCertMetadata)
 }
 
-// NewTLSManager creates a new quantum-safe TLS manager
+// NewTLSManager creates a new TLS certificate rotation manager
 func NewTLSManager(config *TLSConfig) (*TLSManager, error) {
 	if config == nil {
 		config = DefaultTLSConfig()
@@ -118,13 +123,17 @@ func NewTLSManager(config *TLSConfig) (*TLSManager, error) {
 	}, nil
 }
 
-// GenerateSelfSignedCert generates a new self-signed certificate with quantum signature
-// Uses Ed25519 for TLS compatibility and adds Dilithium signature for quantum resistance
+// GenerateSelfSignedCert generates a new self-signed certificate with a sidecar
+// Dilithium signature over the certificate DER. Uses Ed25519 for standard TLS
+// compatibility; the TLS handshake itself remains classical (Ed25519 is not
+// post-quantum) and the Dilithium signature is metadata that the handshake
+// does not verify.
 func (tm *TLSManager) GenerateSelfSignedCert() (*tls.Certificate, *TLSCertMetadata, error) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
-	// Generate Ed25519 key pair (quantum-resistant for near-term, TLS compatible)
+	// Generate Ed25519 key pair (classical elliptic-curve scheme, NOT
+	// post-quantum; chosen for standard TLS 1.3 compatibility)
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to generate Ed25519 key: %w", err)

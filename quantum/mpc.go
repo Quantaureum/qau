@@ -67,10 +67,12 @@ type MPCConfig struct {
 }
 
 func DefaultMPCConfig() *MPCConfig {
-	// audit-fix CRITICAL-4: Use post-quantum safe prime (2^256 - 189) instead of
-	// secp256k1 field prime. secp256k1 is vulnerable to Shor's algorithm on
-	// quantum computers. This 256-bit prime provides post-quantum security
-	// and is large enough for any secret representation.
+	// audit-fix CRITICAL-4: Use a 256-bit safe prime (2^256 - 189) instead of
+	// the secp256k1 field prime, so MPC secret sharing runs over a generic
+	// prime field rather than a named curve group. This prime is NOT
+	// post-quantum: finite-field discrete logarithms fall to Shor's algorithm
+	// regardless of the prime chosen. The MPC subsystem is classical
+	// cryptography; it is separate from the lattice-based signing paths.
 	prime, _ := new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF43", 16)
 	return &MPCConfig{
 		MinParties:   3,
@@ -804,7 +806,8 @@ func NewSecretSharingScheme(threshold, totalShares int) (*SecretSharingScheme, e
 		return nil, fmt.Errorf("threshold (%d) cannot exceed totalShares (%d)", threshold, totalShares)
 	}
 
-	// audit-fix CRITICAL-4: Use post-quantum safe prime (2^256 - 189)
+	// audit-fix CRITICAL-4: Use a 256-bit safe prime (2^256 - 189) instead of
+	// the secp256k1 field prime (not post-quantum; see DefaultMPCConfig)
 	prime, _ := new(big.Int).SetString("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF43", 16)
 	return &SecretSharingScheme{
 		threshold:   threshold,

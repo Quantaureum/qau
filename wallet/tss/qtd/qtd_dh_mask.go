@@ -17,9 +17,13 @@ import (
 // participant and sums them to obtain c·(t0-s2), which is needed for hint
 // computation. The aggregated value c·(t0-s2) = c·(A·s1 - t1·2^d) allows
 // the H-aggregator to theoretically recover s1 via NTT inversion + linear
-// algebra (since A, t1, c are public). s1 leakage alone does NOT permit
-// signature forgery (s2 and t0 are still hidden), but it reduces the
-// security boundary.
+// algebra (since A, t1, c are public). s1 leakage alone DOES permit
+// signature forgery: a holder of s1 can compute the exact verification
+// value w' = A·z − c·t1·2^d for any z it chooses and then select hint
+// coefficients accordingly, at essentially the same success rate as an
+// honest signature — hiding s2 and t0 does not prevent this. The
+// distributed path that exposes these values is permanently disabled at
+// the node layer, so this documents a closed surface, not a live exposure.
 //
 // This file implements DH-BASED PAIRWISE MASKING of individual Z0Share
 // transmissions. Each pair of participants (i, j) establishes a shared

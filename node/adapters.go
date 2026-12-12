@@ -60,11 +60,13 @@ import (
 // keep distributed.
 //
 // The Round5 change (Z0Share = λ_i·c·(t0_i - s2_i)) removed the *separate*
-// c·s2 and c·t0 transmissions, so the aggregator can no longer recover s2 or
-// t0 and cannot forge on its own. That lowers the exposure from full-key
-// recovery to s1 recovery on path B; it does not close either path, and path
-// A is strictly worse than path B — it hands s1 to every listener instead of
-// one proposer.
+// c·s2 and c·t0 transmissions, so the aggregator no longer learns s2 or t0
+// directly. That is not a meaningful downgrade: with s1 alone a forger can
+// compute the exact verification value w' = A·z − c·t1·2^d for any z it
+// chooses and then select hint coefficients accordingly, so s1 recovery is
+// effectively full forgery capability. It does not close either path, and
+// path A is strictly worse than path B — it hands s1 to every listener
+// instead of one proposer.
 //
 // Closure needs a protocol redesign in which the aggregator only ever combines
 // partial signatures — distributed hint generation under MPC, or an equivalent

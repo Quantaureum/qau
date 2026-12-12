@@ -13,8 +13,8 @@ with them. If a number differs, the whitepaper wins — fix the other doc.
 | Testnet chain ID | 1669 | validator guide, configs |
 | Devnet chain ID | 1333 | INSTALL.md, DEVELOPER_GUIDE.md |
 | Genesis supply | 20,000,000 QAU | WHITEPAPER.md §8.2, TOKEN_ECONOMICS.md §3.1 |
-| Signature scheme | Dilithium3 (ML-DSA-65) | WHITEPAPER.md §2.1 |
-| KEM | Kyber-768 (ML-KEM-768) | WHITEPAPER.md §2.2 |
+| Signature scheme | CRYSTALS-Dilithium3 (round-3 format; not interoperable with FIPS 204 ML-DSA-65) | WHITEPAPER.md §2.1 |
+| KEM | CRYSTALS-Kyber768 (round-3 format; not interoperable with FIPS 203 ML-KEM-768) | WHITEPAPER.md §2.2 |
 | Consensus | QPOS (Casper FFG + LMD GHOST) | WHITEPAPER.md §3 |
 | Block interval | 12 s (mainnet slot) | WHITEPAPER.md §3.1 |
 | Min validator stake | 32 QAU | validator guide, TOKEN_ECONOMICS.md |

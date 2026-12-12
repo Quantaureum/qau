@@ -6,7 +6,7 @@
 
 Quantaureum is a quantum-safe Layer-1 blockchain infrastructure designed to withstand attacks from both classical and quantum adversaries. The name derives from Ancient Greek, meaning "quantum gold". That is a naming metaphor only: QAU is not pegged to gold or to any fiat currency or commodity, and there are no gold reserves, vaults, insurance arrangements, physical redemption rights or reserve audits. Scarcity is a property of the protocol's issuance rules, not of any asset backing.
 
-Built from the ground up with NIST-standardized post-quantum cryptography — Dilithium3 (ML-DSA-65) for signatures and Kyber-768 (ML-KEM-768) for key exchange — Quantaureum provides a secure foundation for decentralized applications in the post-quantum era.
+Built from the ground up with lattice-based cryptography — CRYSTALS-Dilithium3 for signatures and CRYSTALS-Kyber768 for key encapsulation, the two algorithm families NIST selected from its post-quantum standardization process, deployed in their round-3 wire formats — Quantaureum provides a secure foundation for decentralized applications in the post-quantum era. The round-3 formats are not the standardized FIPS 204 ML-DSA / FIPS 203 ML-KEM formats and do not interoperate with them (see §2).
 
 This is an independent developer's technical exploration project, currently in testnet phase (chain ID 1669). Mainnet parameters (chain ID 1668) are configured in code; launch status will be announced officially. The repository also contains a browser extension wallet, an Android mobile wallet, a website with explorer, and SDKs.
 
@@ -25,14 +25,14 @@ NIST finalized its post-quantum cryptography standards in 2024, selecting CRYSTA
 Quantaureum takes a "quantum-first" approach: rather than retrofitting quantum-resistant cryptography onto a classical foundation, every component is designed with post-quantum security as a first principle.
 
 Key design decisions:
-- **No classical fallback.** secp256k1/ECDSA is permanently disabled by default. There is no hybrid mode.
+- **No classical fallback on protocol-level authorization paths.** The protocol accepts no ECDSA, BLS or Ed25519 signature for transactions, blocks, votes or checkpoints. Classical cryptography is not absent from the codebase: the contract layer exposes secp256k1 ecrecover and bn256 precompiles, and RPC endpoints can be served over standard TLS.
 - **No signature aggregation for consensus.** Dilithium3 signatures do not support BLS-style aggregation. We use batch verification with SHA-3 binding commitments instead.
 - **Separation of concerns.** Kyber-768 is used exclusively for P2P transport encryption. Consensus uses Dilithium3 for block and attestation signatures.
 - **Full-stack self-implementation.** The node is written from scratch in Go (1.26+) — cryptography, consensus, virtual machine, networking, storage, and RPC — not a fork of an existing chain.
 
 ## 2. Post-Quantum Cryptography
 
-### 2.1 Dilithium3 (ML-DSA-65)
+### 2.1 CRYSTALS-Dilithium3 (round-3 format)
 
 Dilithium3 is a lattice-based signature scheme providing NIST Security Level 3 (equivalent to AES-192).
 
@@ -41,11 +41,13 @@ Dilithium3 is a lattice-based signature scheme providing NIST Security Level 3 (
 | Public key size | 1,952 bytes (~1.9 KB) |
 | Private key size | 4,000 bytes (~4 KB) |
 | Signature size | 3,293 bytes (~3.3 KB) |
-| Implementation | Cloudflare circl, FIPS 204 aligned |
+| Implementation | Cloudflare circl `sign/dilithium/mode3` (round-3 CRYSTALS-Dilithium3) |
+
+The deployed wire format is the round-3 CRYSTALS-Dilithium3 format. It shares Dilithium3's lattice parameters with FIPS 204 ML-DSA-65, but the two are different formats and are not interoperable: signatures are 3,293 bytes versus 3,309, the challenge hash output is 32 bytes versus 48, and the message prefix, seed expansion and signing randomness handling differ. A signature produced by one does not verify under the other.
 
 The signature size of 3,293 bytes represents approximately 50x the overhead of secp256k1 (64 bytes). This is a fundamental constraint that affects block size, network bandwidth, and state storage — and the reason several protocol-level optimizations below exist.
 
-### 2.2 Kyber-768 (ML-KEM-768)
+### 2.2 CRYSTALS-Kyber-768 (round-3 format)
 
 Kyber-768 provides post-quantum key encapsulation for secure communication between nodes.
 
@@ -55,6 +57,8 @@ Kyber-768 provides post-quantum key encapsulation for secure communication betwe
 | Ciphertext size | 1,088 bytes |
 | Shared secret size | 32 bytes |
 | Security level | NIST Level 3 (AES-192 equivalent) |
+
+The deployed format is round-3 CRYSTALS-Kyber768 (circl `kem/kyber/kyber768`). It has the same wire sizes as FIPS 203 ML-KEM-768, but the shared-secret derivation differs, so encapsulations from one format do not decapsulate under the other.
 
 ### 2.3 Batch Verification
 
@@ -70,7 +74,7 @@ Key properties:
 - Coefficient-wise Shamir secret sharing over R_q for DKG
 - Lagrange-based response computation leveraging Dilithium3's linear structure
 
-GM-QTD, the production variant, participates in block finality and supports institutional custody and multi-signature wallet scenarios.
+GM-QTD (the Gaussian-masked variant of Quantaureum Threshold Dilithium) is not a production finality mechanism. It belongs to an opt-in, experimental seal path: when that path is enabled, finality can carry a single Dilithium3 signature under a threshold group key, produced by an in-house multi-party protocol that has not been independently audited and whose distributed key-generation variant leaked the group secret and has been permanently disabled. Outside that opt-in path, blocks and votes are signed individually with Dilithium3 by each validator and finalized by a stake-weighted quorum.
 
 ## 3. QPOS Consensus
 
@@ -87,7 +91,7 @@ Quantum Proof of Stake (QPOS) is modeled after the Gasper consensus protocol (Ca
 | Committee size (large-scale) | 128 per epoch |
 | Attestation signature | Dilithium3 |
 
-Blocks reach the chain within a 12-second slot. The base checkpoint path is Casper FFG finality across two consecutive epochs; when the QTD / GM-QTD committee-signed finality path is active it supersedes the checkpoint path. Both paths are implemented in `consensus/` (`block.go`, `checkpoint.go`). Checkpoint subjectivity protection prevents shallow-history fabrication for newly syncing nodes.
+Blocks reach the chain within a 12-second slot. The base checkpoint path is Casper FFG finality across two consecutive epochs. An opt-in, experimental seal path using threshold signatures under a QTD group key can supersede the checkpoint path when enabled; it is disabled by default and not part of the production finality requirement. Both paths are implemented in `consensus/` (`block.go`, `checkpoint.go`). Checkpoint subjectivity protection prevents shallow-history fabrication for newly syncing nodes.
 
 ### 3.2 Validator Selection
 
@@ -225,23 +229,22 @@ Honest framing matters: the cost of quantum safety is larger signatures and slow
 
 ### 10.1 Cryptography
 
-- All signatures: Dilithium3 (NIST FIPS 204)
-- All key exchange: Kyber-768 (NIST FIPS 203)
+- All signatures: CRYSTALS-Dilithium3 (round-3 format, circl `sign/dilithium/mode3`; not the FIPS 204 ML-DSA-65 format)
+- All key exchange uses CRYSTALS-Kyber768 (round-3 format, circl `kem/kyber/kyber768`; same wire sizes as FIPS 203 ML-KEM-768, not interoperable with it)
 - Hashing: SHA-256 / SHA-3
 - Key derivation: HKDF-SHA3-256
 
 ### 10.2 Classical Security is Deprecated
 
-The following are permanently disabled by default:
-- secp256k1/ECDSA signatures
-- ECIES encryption
+The protocol-level authorization path unconditionally rejects the following (the legacy-acceptance switch has been reduced to a no-op, not merely defaulted off):
+- secp256k1/ECDSA transaction signatures
 - Legacy 65-byte signature formats
 
-These may only be temporarily enabled for emergency migration scenarios.
+Classical primitives remain present outside the authorization path: the contract layer exposes secp256k1 ecrecover and bn256 precompiles, and standard TLS can terminate RPC endpoints.
 
 ### 10.3 Audit
 
-No completed third-party audit, FIPS certification, security compliance certification or zero-vulnerability claim is made. Implementing the NIST FIPS 203 / FIPS 204 standard algorithms is not the same as holding a product certification. Source code alone does not establish production readiness (ROADMAP.md); known risks and experimental interfaces are listed in SECURITY.md.
+No completed third-party audit, FIPS certification, security compliance certification or zero-vulnerability claim is made. Deploying the round-3 formats of the algorithm families NIST standardized (the FIPS 203 / FIPS 204 standards cover the later ML-KEM / ML-DSA formats) is not the same as holding a product certification. Source code alone does not establish production readiness (ROADMAP.md); known risks and experimental interfaces are listed in SECURITY.md.
 
 See [SECURITY.md](../SECURITY.md) for the private vulnerability-reporting channel and the capped 25,000 QAU bounty pool.
 
@@ -256,7 +259,7 @@ This document does not establish a foundation, an elected council, a DAO, or tok
 ### Completed
 - Core blockchain implementation (Go 1.26+), built from scratch
 - Dilithium3 + Kyber-768 post-quantum cryptography
-- QPOS consensus (Casper FFG finality) + QTD/GM-QTD threshold signing
+- QPOS consensus (Casper FFG finality) + QTD/GM-QTD threshold signing (opt-in, experimental seal path)
 - QVM + QASM smart-contract engine, Block-STM parallel execution
 - Commit-Reveal anti-MEV transaction flow
 - Batch signature verification, key rotation and management
@@ -267,7 +270,7 @@ This document does not establish a foundation, an elected council, a DAO, or tok
 - SDKs and a website with explorer
 
 ### In Progress
-- Cross-platform performance benchmarking (Dilithium3/ML-DSA across hardware)
+- Cross-platform performance benchmarking (Dilithium3 across hardware)
 - Distributed consensus throughput testing under PQC load
 - Validator onboarding and network decentralization
 - Contributor documentation and onboarding

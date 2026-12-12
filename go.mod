@@ -60,7 +60,7 @@ replace (
 )
 
 // Core module dependencies:
-// - github.com/cloudflare/circl: Post-quantum cryptography (Dilithium3 / ML-DSA-65, Kyber768 / ML-KEM-768)
+// - github.com/cloudflare/circl: Post-quantum cryptography (round-3 CRYSTALS-Dilithium3 sign/dilithium/mode3, round-3 CRYSTALS-Kyber768 kem/kyber/kyber768; not the FIPS 204/203 ML-DSA/ML-KEM formats)
 // - golang.org/x/crypto: Standard cryptographic primitives (scrypt, blake2b)
 // - github.com/spf13/cobra: CLI framework for qauctl and qaud
 // - github.com/consensys/gnark: ZK proof circuits (quantum/, qzkp/, pedersen/)

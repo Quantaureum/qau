@@ -5,6 +5,8 @@
 **Version**: 1.0
 **Contact**: research@quantaureum.com
 
+> **Status note (added December 2026).** This v1.0 draft predates the deployed threshold profile. The "2-of-3" figures throughout describe the three-sealer seat quorum of the Seal Chamber, not the cryptographic threshold: threshold signing under the QTD group key uses a 4-of-6 threshold in the deployed profile (5-of-7 when the committee seats number seven). The end-to-end latency figures in this paper (finality "under 6 seconds") are unbenchmarked design targets; no end-to-end finality-latency measurement is published. The 3,293-byte signature size is the standard single-signer Dilithium3 format; the Gaussian-masked combined threshold signature (GM-QTD) is 4,064 bytes. The deployed algorithms are the round-3 CRYSTALS-Dilithium3 / CRYSTALS-Kyber768 wire formats, which are not the FIPS 204 ML-DSA / FIPS 203 ML-KEM formats.
+
 ---
 
 ## Abstract
@@ -55,7 +57,7 @@ We present Stardust Consensus, which makes the following contributions:
 
 ### 2.2 Post-Quantum Signatures
 
-**CRYSTALS-Dilithium** [5] is a lattice-based digital signature scheme based on the hardness of Module-LWE and Module-SIS problems. Dilithium3, the parameter set recommended for NIST Security Level 5, uses a 6x5 matrix structure over the ring $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$ with $q = 8380417$. A Dilithium3 signature $(z, h, c)$ is approximately 3,293 bytes.
+**CRYSTALS-Dilithium** [5] is a lattice-based digital signature scheme based on the hardness of Module-LWE and Module-SIS problems. Dilithium3, the parameter set recommended for NIST Security Level 3, uses a 6x5 matrix structure over the ring $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$ with $q = 8380417$. A Dilithium3 signature $(z, h, c)$ is approximately 3,293 bytes.
 
 **FIPS 204** [6] standardizes Dilithium as the Module-Lattice-Based Digital Signature Standard, making it the primary post-quantum signature algorithm for US government use.
 
@@ -410,7 +412,7 @@ The Ministry of Works (Gongbu) provides the infrastructure for shard management,
 
 We have presented Stardust Consensus, a post-quantum blockchain consensus protocol that achieves instant finality through the novel combination of a Three-Chamber separation-of-powers architecture and QTD threshold signing over Dilithium3. The key innovation is the decomposition of consensus authority into three mutually constraining chambers - Executive (proposal), Review (attestation with veto), and Seal (threshold finalization) - each with distinct roles and the power to block the process, preventing any single entity from unilaterally controlling consensus.
 
-The Seal Chamber's 2-of-3 QTD threshold signing produces a single 3,293-byte Dilithium3 signature that serves as a constant-size finality proof, verifiable by light clients with a single signature check. This reduces finality latency from approximately 13 minutes (Casper FFG) to under 6 seconds, while providing post-quantum security through Dilithium3 (FIPS 204).
+The Seal Chamber's two-of-three sealer-seat quorum triggers a QTD threshold signature: a single standard 3,293-byte Dilithium3 signature under the committee's group public key, serving as a constant-size finality proof verifiable by light clients with a single signature check. The deployed cryptographic threshold is 4-of-6 (5-of-7 when the committee seats number seven). No end-to-end finality-latency measurement is published; the two-epoch Casper FFG baseline is approximately 13 minutes by protocol arithmetic. Finality signing uses the round-3 CRYSTALS-Dilithium3 format, which is not the FIPS 204 ML-DSA format.
 
 The protocol is implemented in Go with comprehensive testing (43 QTD unit tests, 28 Stardust integration tests) and supports 200,000 validators through O(log n) proposer selection and O(1) validator lookup. Graceful degradation to Casper FFG ensures liveness when QTD is unavailable.
 

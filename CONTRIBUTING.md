@@ -1,6 +1,6 @@
 # Contributing to Quantaureum
 
-Thank you for your interest in contributing to Quantaureum! This document outlines the process for contributing to the world's first quantum-resistant Layer 1 blockchain.
+Thank you for your interest in contributing to Quantaureum! This document outlines the process for contributing to the Quantaureum Layer 1 blockchain.
 
 ## Table of Contents
 
@@ -249,7 +249,7 @@ Key design principles:
 - **Layer isolation**: lower layers never import from higher layers
 - **Interface boundaries**: modules communicate through well-defined Go interfaces
 - **Fail-safe defaults**: cryptographic verification fails closed
-- **Post-quantum first**: all signature and key exchange operations use NIST-standardized PQ algorithms
+- **Post-quantum first**: all signature and key exchange operations are lattice-based, using the round-3 formats of CRYSTALS-Dilithium3 and CRYSTALS-Kyber768 (the algorithm families NIST selected from its post-quantum process). The standardized FIPS 204 ML-DSA / FIPS 203 ML-KEM formats are successors of these round-3 wire formats and are not interoperable with them
 
 ## Questions?
 

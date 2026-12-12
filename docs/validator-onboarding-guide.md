@@ -14,7 +14,7 @@ Validators are core participants in the Quantaureum network, responsible for pro
 
 ### Stardust Consensus Three-Chamber Architecture
 
-Quantaureum adopts **Stardust Consensus**, an innovative consensus mechanism that combines QPOS (Quantum Proof of Stake) with QTD (Quantum Threshold Dilithium), inspired by the ancient Chinese Three Departments and Six Ministries system:
+Quantaureum adopts **Stardust Consensus**, an innovative consensus mechanism that combines QPOS (Quantum Proof of Stake) with QTD (Quantaureum Threshold Dilithium), inspired by the ancient Chinese Three Departments and Six Ministries system:
 
 | Chamber | Role | Members | Responsibilities |
 |------|------|------|------|
@@ -29,7 +29,7 @@ Quantaureum adopts **Stardust Consensus**, an innovative consensus mechanism tha
 - **Earn rewards**: block rewards + transaction fees per block production cycle
 - **Participate in governance**: validators hold voting rights over network governance
 - **Quantum security**: uses Dilithium3 post-quantum cryptography to withstand future quantum computing attacks
-- **Ecosystem building**: as an early validator, help build the world's first post-quantum blockchain
+- **Ecosystem building**: as an early validator, help grow the network and its validator community
 
 ---
 
@@ -799,9 +799,9 @@ It is recommended to validate all operations on the testnet first before executi
 | Term | English | Explanation |
 |------|------|------|
 | **QPOS** | Quantum Proof of Stake | Quantum Proof of Stake consensus mechanism that selects block proposers based on staking weight |
-| **QTD** | Quantum Threshold Dilithium | Quantum threshold signature scheme based on Dilithium3; any 2 of the 3 sealers can complete the final signature |
-| **Dilithium3** | - | NIST-standardized post-quantum digital signature algorithm, resistant to quantum computing attacks |
-| **Kyber** | - | NIST-standardized post-quantum key encapsulation mechanism used for encrypted communication |
+| **QTD** | Quantaureum Threshold Dilithium | Threshold signature scheme based on Dilithium3; the sealer-seat quorum triggers the seal and the deployed cryptographic threshold is 4-of-6 (5-of-7 when the committee seats number seven) |
+| **Dilithium3** | - | Round-3 CRYSTALS-Dilithium3 lattice-based digital signature algorithm, resistant to quantum computing attacks; the round-3 format is not the FIPS 204 ML-DSA format and does not interoperate with it |
+| **Kyber** | - | Round-3 CRYSTALS-Kyber768 lattice-based key encapsulation mechanism used for encrypted P2P communication; not the FIPS 203 ML-KEM format |
 | **Secretariat** | Proposer Chamber | The proposal layer in Stardust Consensus, responsible for bundling transactions and proposing new blocks |
 | **Chancellery** | Attestation Chamber | The attestation layer in Stardust Consensus, where 128 people vote to attest blocks |
 | **Department of State Affairs** | Sealer Chamber | The finalization layer in Stardust Consensus, where 3 people seal blocks using QTD threshold signatures |
