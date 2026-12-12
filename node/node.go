@@ -4096,12 +4096,24 @@ func (n *Node) initRPC() (retErr error) {
 		rateLimiter.Start()
 		n.rpcServer.SetRateLimiter(rateLimiter)
 	} else if n.config.DevMode || !n.config.RPCAuthEnabled {
-		authCfg := &rpc.AuthConfig{Enabled: false}
+		// VOXY-F3 FIX (2026-12-12): the disabled-auth admin gate now fails
+		// closed (rpc.ValidateAdminRequest returns ErrAuthRequired unless
+		// the explicit allow_unauthenticated_admin opt-in is set). The
+		// opt-in is refused on production networks (mainnet) at startup —
+		// fail-closed rather than warning-only, mirroring the
+		// rpcForceDisableWithRemoteAccess policy above.
+		if err := validateAdminBypassPolicy(n.config.AllowUnauthenticatedAdmin, n.chainID); err != nil {
+			return err
+		}
+		authCfg := &rpc.AuthConfig{
+			Enabled:                   false,
+			AllowUnauthenticatedAdmin: n.config.AllowUnauthenticatedAdmin,
+		}
 		n.authManager = rpc.NewAuthManager(authCfg)
 		if n.config.DevMode {
 			nodeLog.Info("Dev mode: authentication and rate limiting disabled (localhost RPC only)")
 		} else {
-			nodeLog.Warn("RPC auth disabled by config (rpcAuthEnabled=false) — only safe for localhost RPC")
+			nodeLog.Warn("RPC auth disabled by config (rpcAuthEnabled=false) — admin-gated methods fail closed unless allowUnauthenticatedAdmin is set (local development only)")
 		}
 	} else {
 		n.authManager = newAuthMgr()

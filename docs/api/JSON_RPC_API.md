@@ -42,6 +42,15 @@ rejected instead of being served unauthenticated. Rate limiting is on by default
 (1000 requests/s globally, 100 requests/s per IP, burst 50) with stricter per-method
 limits for expensive or key-handling methods; see `rpc/ratelimit.go`.
 
+**Admin methods fail closed when RPC authentication is disabled (VOXY-F3).** On a
+node running with `rpcAuthEnabled=false`, admin-gated methods return the same
+error as an authentication failure (`authentication required`) — responses do not
+reveal whether authentication is off or the credentials were wrong, and admin
+methods are never served unauthenticated by default. The explicit
+`allowUnauthenticatedAdmin` node config option (default `false`) restores
+unauthenticated admin access for local development on loopback listeners; the
+node refuses to start with it on production (mainnet) networks.
+
 ## Namespaces
 
 | Namespace | Methods | Admin-gated |

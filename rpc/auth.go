@@ -128,6 +128,17 @@ type AuthConfig struct {
 	// Enable authentication
 	Enabled bool
 
+	// VOXY-F3 (2026-12-12): explicit opt-in that restores the pre-fix
+	// behavior when Enabled=false — admin-gated methods are admitted
+	// without credentials. Default false: with authentication disabled,
+	// admin methods fail closed with the SAME error as an authentication
+	// failure (ErrAuthRequired) so responses cannot distinguish "auth
+	// disabled" from "bad credentials". This switch exists ONLY for local
+	// development on loopback listeners; production and mainnet
+	// configurations MUST NOT set it (the node startup policy check
+	// refuses it on production networks).
+	AllowUnauthenticatedAdmin bool
+
 	// API keys (key -> info)
 	APIKeys map[string]*APIKeyInfo
 
@@ -1755,9 +1766,25 @@ func (am *AuthManager) ValidateAdminRequest(r *http.Request, method string) erro
 	am.mu.RLock()
 	defer am.mu.RUnlock()
 
+	// VOXY-F3 FIX (2026-12-12): the disabled-auth gate now FAILS CLOSED.
+	// Previously this branch returned nil (WARN only), leaving every
+	// admin-gated method fully open on nodes running with authentication
+	// disabled. Now:
+	//   - Default: admin methods return ErrAuthRequired — the SAME error an
+	//     enabled gate returns for missing/invalid credentials — so callers
+	//     cannot distinguish "authentication disabled" from "bad key" and
+	//     unauthenticated admin access is impossible unless explicitly
+	//     opted in.
+	//   - Explicit opt-in (AllowUnauthenticatedAdmin=true, local
+	//     development only): the legacy open behavior is restored with the
+	//     WARN retained. The node startup policy check refuses this option
+	//     on production networks.
 	if !am.config.Enabled {
+		if !am.config.AllowUnauthenticatedAdmin {
+			return ErrAuthRequired
+		}
 		am.authDisabledWarnOnce.Do(func() {
-			log.Printf("[RPC][SECURITY WARNING] authentication is disabled: admin methods are NOT authenticated. " +
+			log.Printf("[RPC][SECURITY WARNING] authentication is disabled AND allow_unauthenticated_admin is set: admin methods are NOT authenticated. " +
 				"Expose this endpoint only on localhost or a trusted development network.")
 		})
 		return nil

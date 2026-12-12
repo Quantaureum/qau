@@ -346,6 +346,15 @@ type Config struct {
 	// enable on mainnet long-term.
 	AllowLegacyDefiSignatures bool `json:"allowLegacyDefiSignatures,omitempty"`
 
+	// AllowUnauthenticatedAdmin (VOXY-F3, 2026-12-12) explicitly admits
+	// unauthenticated calls to admin-gated RPC methods when
+	// rpcAuthEnabled=false. Default false: with authentication disabled,
+	// admin methods fail closed with the same error as an authentication
+	// failure. LOCAL DEVELOPMENT ONLY — the node refuses to start with
+	// this option on production networks (mainnet). Never set it on
+	// testnet or any network-exposed listener.
+	AllowUnauthenticatedAdmin bool `json:"allowUnauthenticatedAdmin,omitempty"`
+
 	// CORS
 	AllowedOrigins []string `json:"allowedOrigins"` // audit-fix L-1: restrict CORS origins (empty = no CORS)
 
