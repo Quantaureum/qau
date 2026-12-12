@@ -9,7 +9,7 @@
 | File | Key Exports | Responsibility |
 |------|---------|------|
 | [crypto/dilithium.go](../crypto/dilithium.go) | `PublicKeySize=1952`, `PrivateKeySize=4000`, `SignatureSize=3293`, `SeedSize=32`, `PrivateKey`, `PublicKey`, `GenerateKey()` / `GenerateKeyFromSeed(seed)` / `Sign/Verify` | Thin wrapper around the Dilithium3 algorithm (based on `cloudflare/circl`); the single entry point for all signing/verification |
-| [crypto/kyber.go](../crypto/kyber.go) | `KyberPrivateKey/ PublicKey` / KEM `Encapsulate/Decapsulate` | Kyber768 (NIST FIPS 203) key encapsulation |
+| [crypto/kyber.go](../crypto/kyber.go) | `KyberPrivateKey/ PublicKey` / KEM `Encapsulate/Decapsulate` | Kyber768 (round-3 CRYSTALS-Kyber768 via circl; not interoperable with FIPS 203 ML-KEM-768) key encapsulation |
 | [crypto/batch_verify.go](../crypto/batch_verify.go) | Batch verification utility | Heavily reused by the consensus driver |
 | [crypto/gmqtd_types.go](../crypto/) | `GMQTD_PrivateKey`, `GMQTD_PublicKey`, `GMQTD_GroupPubKey` | Native GM-QTD threshold-signing types |
 | [crypto/gmqtd_sign.go](../crypto/gmqtd_sign.go) | `GMQTD_Sign`, `GMQTD_Verify` etc. | GM-QTD signing API invoked by both wasm / native sides |

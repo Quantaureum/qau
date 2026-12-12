@@ -28,7 +28,9 @@ var zeroPolyFunc = zeroPolyImpl
 // where q = 8380417. This is the foundational mathematical structure used
 // by the CRYSTALS-Dilithium3 signature scheme.
 //
-// Constants are taken from the Dilithium3 specification (FIPS 204).
+// Constants are taken from the round-3 CRYSTALS-Dilithium3 specification as
+// implemented by circl's sign/dilithium/mode3; they are not the FIPS 204
+// ML-DSA values.
 
 const (
 	N       = 256     // Polynomial degree

@@ -62,7 +62,7 @@ This document provides developers with an architecture overview and contribution
 |  +-------------------------+-----------------------------+   |
 |  |                    P2P Network (libp2p)                 |   |
 |  |  +-----------+  +-----------+  +------------------------+|  |
-|  |  | Discovery |  |   Gossip  |  |   Post-Quantum TLS      ||  |
+|  |  | Discovery |  |   Gossip  |  |   PQ transport          ||  |
 |  |  |   (DHT)   |  | Protocol  |  |   (Dilithium + Kyber)   ||  |
 |  |  +-----------+  +-----------+  +------------------------+|  |
 |  +------------------------------------------------------+   |

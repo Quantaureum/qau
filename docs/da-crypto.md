@@ -15,7 +15,7 @@ Ethereum Danksharding (EIP-4844 + proto-danksharding) uses **KZG10 polynomial co
 
 ### 1.2 Fundamental Reasons for Not Adopting It
 
-1. **Not post-quantum secure**: BLS12-381 security relies on the "elliptic curve discrete logarithm problem (ECDLP)" and the "bilinear pairing Diffie-Hellman assumption". Both problem classes can be solved in polynomial time by **Shor's algorithm** under the quantum computational model. Quantaureum is an independent quantum blockchain L1 public chain; the cryptographic contract mandates the full-stack use of Dilithium3 (FIPS 204 / ML-DSA) + Kyber768 (FIPS 203 / ML-KEM), and does not allow mixing in algorithms that Shor can break.
+1. **Not post-quantum secure**: BLS12-381 security relies on the "elliptic curve discrete logarithm problem (ECDLP)" and the "bilinear pairing Diffie-Hellman assumption". Both problem classes can be solved in polynomial time by **Shor's algorithm** under the quantum computational model. Quantaureum is an independent quantum blockchain L1 public chain; the cryptographic contract mandates the full-stack use of CRYSTALS-Dilithium3 + CRYSTALS-Kyber768 (round-3 formats, implemented with circl — not the FIPS 204 ML-DSA / FIPS 203 ML-KEM formats), and does not allow mixing in algorithms that Shor can break.
 2. **Trusted setup conflicts with decentralization**: KZG SRS requires a multiparty ceremony and carries an "at least one party is honest" trust assumption. Quantaureum's node deployment model (starting with three bootstrap validators, scaling up to a 512-member committee) makes a large ceremony difficult to bear, and conflicts with the principle of "an independent public chain that does not depend on an external trust root".
 
 ### 1.3 Current Implementation Downgrade (P0-2, Documented)
@@ -199,7 +199,7 @@ y = SHAKE-256(π, 256 bits)
 
 ### 5.2 Security Properties (based on Module-LWE + Module-SIS + random oracle model)
 
-1. **Uniqueness**: Dilithium3 deterministic signing (FIPS 204: `r = H(tr || M)`), so the same `(sk, x)` always produces the same `π`, and `y = KDF(π)` is deterministic.
+1. **Uniqueness**: Dilithium3 deterministic signing (circl mode3, round-3 format: the masking seed is derived deterministically from the message), so the same `(sk, x)` always produces the same `π`, and `y = KDF(π)` is deterministic.
 2. **Provability**: anyone can use `pk` to verify that `π` is a legitimate signature over `x`, and thereby verify `y`.
 3. **Bias resistance**: no single party can manipulate the output (the output is derived deterministically from the signature).
 
@@ -275,6 +275,5 @@ The following items require the cryptographic advisor to explicitly sign off dur
   - `consensus/pqvrf.go` — PQVRF (Dilithium3 Sign-then-KDF)
   - `crypto/dilithium.go`, `crypto/kyber.go`, `crypto/gmqtd_sign.go` — quantum cryptography primitives
 - Standards:
-  - FIPS 204 (ML-DSA / Dilithium3)
-  - FIPS 203 (ML-KEM / Kyber768)
+  - FIPS 204 (ML-DSA) and FIPS 203 (ML-KEM) are the NIST standards that succeeded the round-3 CRYSTALS-Dilithium3 / CRYSTALS-Kyber768 formats deployed here; the round-3 and standardized formats share lattice parameters but are not interoperable
 - Related documents: `docs/WHITEPAPER.md`, `wallet/tss/qtd_paper.md`, `SECURITY.md`

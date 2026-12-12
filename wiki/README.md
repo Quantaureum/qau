@@ -7,7 +7,7 @@
 - Module path: `github.com/quantaureum/qau` (see [go.mod](../go.mod))
 - Go version: `1.26.x` (see [go.work](../go.work), root module uses 1.26.3, sub-modules minimum 1.26.0)
 - Consensus mechanism: **QPOS** (Quantum Proof of Stake)
-- Quantum cryptography: **Crystals-Dilithium3** (NIST FIPS 204, signing) + **Crystals-Kyber768** (NIST FIPS 203, KEM)
+- Quantum cryptography: **CRYSTALS-Dilithium3** (round-3 format, signing; not interoperable with FIPS 204 ML-DSA-65) + **CRYSTALS-Kyber768** (round-3 format, KEM; not interoperable with FIPS 203 ML-KEM-768)
 - Native token: **QAU**, 18 decimals, genesis pre-allocation 20,000,000 QAU
 - Chain IDs: mainnet `1668` / testnet `1669` / devnet `1333`
 

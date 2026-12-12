@@ -606,8 +606,8 @@ func GenerateDKGShares(threshold, total int) (*QTDPublicKey, []*QTDShare, error)
 //	[0:32]   Rho (32 bytes)
 //	[32:64]  K   (32 bytes)
 //	[64:96]  tr  (32 bytes)
-//	[96:736] s1  (640 bytes, 5 polynomials * 128 bytes, eta=5 packed)
-//	[736:1504] s2 (768 bytes, 6 polynomials * 128 bytes, eta=5 packed)
+//	[96:736] s1  (640 bytes, 5 polynomials * 128 bytes, eta=4 packed)
+//	[736:1504] s2 (768 bytes, 6 polynomials * 128 bytes, eta=4 packed)
 //	[1504:4000] t0 (2496 bytes, 6 polynomials * 416 bytes, 13-bit packed)
 func additiveSplitPrivateKey(privKeyBytes []byte, total int) ([]*QTDShare, error) {
 	const s1Offset = mode3.SeedSize * 3

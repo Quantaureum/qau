@@ -5,6 +5,8 @@
 **Authors**: Quantaureum Engineering Team
 **Status**: Implementation verified
 
+> **SUPERSEDED (December 2026).** Retained for reference only. The distributed signing path that implemented this protocol has been permanently disabled because of the s1 leakage paths identified during review (see the status note in [qtd_paper.md](qtd_paper.md)). Parameter values quoted in this specification contain typos — the preliminary list below shows η=5, τ=39, β=1920, but the implementation uses the round-3 Dilithium3 values η=4, τ=49, β = τ·η = 196.
+
 ---
 
 ## Abstract
@@ -15,7 +17,7 @@ QTD (Quantaureum Threshold Dilithium) is a two-round threshold signing protocol 
 
 ## 1. Introduction
 
-Dilithium3 is a lattice-based digital signature scheme selected by NIST for post-quantum standardization (FIPS 204). Its security relies on the hardness of Module-LWE and Module-SIS problems over the ring R_q = Z_q[X]/(X^256 + 1), where q = 8380417.
+Dilithium3 is a lattice-based digital signature scheme built on the Module-LWE and Module-SIS problems over the ring R_q = Z_q[X]/(X^256 + 1), where q = 8380417. NIST later standardized a modified format of Dilithium as ML-DSA (FIPS 204); that format is not interoperable with the round-3 Dilithium3 wire format specified here.
 
 The standard signing algorithm requires the full private key. Threshold signing lets a quorum of parties sign jointly, which is critical for institutional custody, DAO governance, and multi-party blockchain wallets.
 

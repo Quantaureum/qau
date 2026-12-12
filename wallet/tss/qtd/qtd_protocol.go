@@ -56,13 +56,14 @@ const (
 	Dilithium3K      = 6      // Matrix rows
 	Dilithium3L      = 5      // Matrix columns
 	Dilithium3Gamma1 = 524288 // Rejection sampling bound γ1 = 2^19 (Dilithium3)
-	// L18-018: Dilithium3Beta = 196 is the correct standard FIPS 204 value
-	// for mode3. Beta = Tau * Eta = 49 * 4 = 196. The erroneous value 1920
-	// referenced in a previous audit was incorrect; 196 matches both the
-	// FIPS 204 specification and the circl mode3 implementation.
+	// L18-018: Dilithium3Beta = 196 is the correct standard value for the
+	// round-3 Dilithium3 profile implemented by circl mode3. Beta =
+	// Tau * Eta = 49 * 4 = 196. The erroneous value 1920 referenced in a
+	// previous audit was incorrect; 196 matches the circl mode3
+	// implementation.
 	Dilithium3Beta    = 196
 	Dilithium3Eta2    = 72           // Masking bound (η2 for Dilithium3)
-	Dilithium3Gamma2  = (Q - 1) / 32 // circl mode3: Gamma2=261888 (NOT FIPS204's /88)
+	Dilithium3Gamma2  = (Q - 1) / 32 // circl mode3: Gamma2=261888; FIPS 204 ML-DSA-65 uses the same (q-1)/32 (the (q-1)/88 value belongs to ML-DSA-44/87)
 	Dilithium3Tau     = 49           // Challenge weight (circl standard: tau=49)
 	Dilithium3EtaPoly = 4            // Eta for secret key polynomials (circl mode3: eta=4)
 	Dilithium3Omega   = 55           // Max hint count (circl mode3: Omega=55)
@@ -1082,8 +1083,12 @@ func (s *QTDSession) Round2Aggregate(reveals []*Round2Reveal) (*QTDSignature, er
 	//
 	// RESIDUAL RISK (TSS- PARTIAL CLOSURE, 2026-07-17):
 	// The H-aggregator can theoretically recover s1 from c·(t0-s2) =
-	// c·(A·s1 - t1·2^d) via NTT inversion + linear algebra. It CANNOT
-	// recover s2 or t0 individually, so it CANNOT forge signatures.
+	// c·(A·s1 - t1·2^d) via NTT inversion + linear algebra. Hiding s2 and
+	// t0 individually does NOT prevent forgery: with s1 alone a forger
+	// computes the exact verification value w' = A·z − c·t1·2^d for any z
+	// it chooses and then selects hint coefficients to match, so s1
+	// recovery is effectively full forgery capability. The distributed
+	// path exposing these values is permanently disabled at the node layer.
 	//
 	// TSS-FIX (DH-BASED PAIRWISE MASKING): When SetDHKeys() has been
 	// called, individual Z0Share transmissions are masked with pairwise

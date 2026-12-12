@@ -12,9 +12,10 @@ We take security vulnerabilities seriously. Please **do not** open a public GitH
 
 ### How to Report
 
-1. Email security@quantaureum.com with a description of the vulnerability
-2. Include steps to reproduce if possible
-3. We will acknowledge receipt within the severity-based targets in the Response Timeline below.
+1. **GitHub Private vulnerability reporting (primary channel).** Open the repository's Security tab and select "Report a vulnerability".
+2. The security@quantaureum.com email address is temporarily unavailable: mail to this address was not being delivered between roughly 2026-09 and 2026-12-12. If you sent a report in that window and never received a confirmation, please resubmit via GitHub private reporting.
+3. Include steps to reproduce if possible
+4. We will acknowledge receipt within the severity-based targets in the Response Timeline below.
 
 ### Response Timeline
 
@@ -52,11 +53,11 @@ Eligibility: issues must be previously undisclosed, reproducible, and not alread
 
 ### Post-Quantum Cryptography
 
-Quantaureum uses NIST-standardized post-quantum cryptography:
+The deployed cryptography is lattice-based, using the round-3 formats of the two algorithm families NIST selected from its post-quantum standardization process (CRYSTALS-Dilithium3 and CRYSTALS-Kyber768). The standardized FIPS 204 ML-DSA / FIPS 203 ML-KEM formats are successors of these round-3 formats; they are not what the network runs today, and they are not interoperable with it:
 
-- **Dilithium3** (FIPS 204) — Digital signatures replacing ECDSA
-- **Kyber768** (FIPS 203) — Key encapsulation for encrypted P2P channels
-- **GM-QTD** — Gaussian-masked threshold distance signing for distributed key shares
+- **CRYSTALS-Dilithium3** (round-3 parameter set, implemented with cloudflare/circl) — digital signatures; the round-3 wire format differs from FIPS 204 ML-DSA-65 (3,293-byte vs 3,309-byte signatures) and the two do not interoperate. The protocol accepts no ECDSA, BLS or Ed25519 signature for transactions, blocks, votes or checkpoints
+- **CRYSTALS-Kyber768** (round-3 CRYSTALS-Kyber, implemented with circl) — key encapsulation for encrypted P2P channels; same wire sizes as FIPS 203 ML-KEM-768 but a different shared-secret derivation, and not interoperable with it
+- **GM-QTD** (Gaussian-masked Quantaureum Threshold Dilithium) — an opt-in, experimental seal path that can add a single Dilithium3 signature under a threshold group key, produced by an in-house multi-party protocol that has not been independently audited
 
 ### Threshold Signatures (TSS)
 

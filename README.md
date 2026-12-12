@@ -6,17 +6,17 @@ Quantaureum is a post-quantum Layer 1 blockchain written in Go. It is an indepen
 
 | Network | Chain ID | Status |
 |---|---|---|
-| Mainnet | 1668 | Running, maintainer-operated validators only. No public staking, no exchange listing, no independent validators. Not a public launch. |
-| Testnet | 1669 | Not currently running: the RPC, explorer and faucet endpoints are all offline (HTTP 502 / connection timeout as of 2026-11-28). Do not rely on it for integration until this row says Open. |
+| Mainnet | 1668 | Running. Six validator nodes, held by early supporters and operated by the team; independent validator onboarding is not open yet. No public staking, no exchange listing. |
+| Testnet | 1669 | Running again since 2026-12-12 with three operator-run validators; the public RPC at https://testnet-rpc.quantaureum.com is serving. |
 
-Mainnet parameters exist in code and the maintainer runs nodes against them to validate sync and state-root behaviour. That is not a launch. A public mainnet launch will be announced in this README, in Releases, and on the website at the same time, with a block explorer and a validator list.
+Mainnet is live and running publicly: the block explorer at https://quantaureum.com/explorer/ shows live blocks, and the genesis block is dated 2026-09-07 21:20 UTC. Major network announcements will be made in this README, in Releases, and on the website at the same time.
 
 ## What is implemented
 
-- Consensus: QPOS (proof of stake with locked validator stake and auto-compounding rewards) with QTD / GM-QTD committee-signed finality
-- Signatures: Dilithium3 / ML-DSA-65 (NIST FIPS 204) via cloudflare/circl
-- Key encapsulation: Kyber768 / ML-KEM-768 (NIST FIPS 203)
-- No ECDSA, no classical fallback
+- Consensus: QPOS (proof of stake with locked validator stake and auto-compounding rewards). Blocks and votes are signed individually with Dilithium3 by each validator and finalized by a stake-weighted quorum; an opt-in, experimental seal path can add a single Dilithium3 signature under a threshold group key, produced by an in-house multi-party protocol that has not been independently audited
+- Signatures: CRYSTALS-Dilithium3 (round-3 parameter set, implemented with cloudflare/circl), a lattice-based signature scheme built on the Module-LWE and Module-SIS problems. The round-3 wire format is not the FIPS 204 ML-DSA-65 format and is not interoperable with it (3,293-byte vs 3,309-byte signatures)
+- Node-to-node channels use CRYSTALS-Kyber768 (round-3 CRYSTALS-Kyber, implemented with circl) — same wire sizes as FIPS 203 ML-KEM-768, but a different shared-secret derivation, and the two are not interoperable
+- Protocol-level authorization accepts no ECDSA, BLS or Ed25519 signature for transactions, blocks, votes or checkpoints. Classical cryptography is not absent from the codebase: the contract layer exposes secp256k1 ecrecover and bn256 precompiles, and RPC endpoints can be served over standard TLS
 - Contract path: QASM / QVM is the only supported contract path
 
 ## What is not usable yet
@@ -59,7 +59,7 @@ QAU is the native token. It is not pegged to any fiat currency or commodity. The
 
 ## Security
 
-Report vulnerabilities to security@quantaureum.com. See SECURITY.md for scope, response targets and the bounty policy.
+Report vulnerabilities via GitHub private vulnerability reporting (Security tab → "Report a vulnerability"); the security@quantaureum.com email address is temporarily unavailable. See SECURITY.md for scope, response targets and the bounty policy.
 
 ## License
 

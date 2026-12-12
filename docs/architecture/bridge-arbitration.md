@@ -8,7 +8,7 @@ The Quantaureum Bridge Arbitration subsystem is the core security layer of the c
 
 **Core parameters:**
 - Supported chain types: Quantaureum (ChainID 1668/1669/1333) + Ethereum-compatible chains
-- Signature algorithm: Dilithium3 (post-quantum, NIST FIPS 204)
+- Signature algorithm: Dilithium3 (post-quantum, round-3 CRYSTALS-Dilithium3 via circl; not interoperable with FIPS 204 ML-DSA-65)
 - Consensus threshold: ceil(2/3 × N) validator signatures
 - Message states: PENDING → VERIFIED → EXECUTED (or FAILED / EXPIRED)
 - Persistence: bbolt (messages.db)
