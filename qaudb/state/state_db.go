@@ -5074,14 +5074,29 @@ func stateWipeMetadataKeys() [][]byte {
 }
 
 // deleteAllWithPrefix deletes every key under prefix in bounded batches.
+//
+// A single bounded pass cannot cover large prefixes: the database iterators
+// cap materialization (the bbolt backend stops after 100K entries and
+// surfaces db.ErrIteratorTruncated via Error()), so a prefix holding
+// millions of keys aborted the wipe mid-way and left the node refusing to
+// boot. Instead each round opens a FRESH bounded iterator
+// (limit = deleteChunkSize, safely below both the backend's internal
+// truncation cap and MaxBatchOps), deletes exactly the keys it collected,
+// and repeats until a round collects zero keys. ErrIteratorTruncated is the
+// expected "more keys remain under the prefix" signal for this loop, not an
+// error; any other iterator error is fatal, and a truncation reported with
+// zero collected keys is treated as a backend contract violation (fail
+// closed rather than spin forever).
+//
 // Keys are materialized before each batch write (a live bbolt iterator must
-// not observe mutations from the same writer), and each round deletes at
-// least the keys it collected, so the loop always makes progress.
+// not observe mutations from the same writer), and each round deletes the
+// lexicographically first keys still present under the prefix, so the loop
+// always makes progress.
 func deleteAllWithPrefix(d db.Database, prefix []byte) error {
-	const chunk = 2000
+	const chunk = 40000
 	for {
 		keys := make([][]byte, 0, chunk)
-		iter := d.NewIterator(prefix, nil)
+		iter := d.NewIteratorWithLimit(prefix, nil, chunk)
 		for len(keys) < chunk && iter.Next() {
 			key := make([]byte, len(iter.Key()))
 			copy(key, iter.Key())
@@ -5089,10 +5104,13 @@ func deleteAllWithPrefix(d db.Database, prefix []byte) error {
 		}
 		iterErr := iter.Error()
 		iter.Release()
-		if iterErr != nil {
+		if iterErr != nil && !errors.Is(iterErr, db.ErrIteratorTruncated) {
 			return fmt.Errorf("deleteAllWithPrefix(%q): iterator error: %w", prefix, iterErr)
 		}
 		if len(keys) == 0 {
+			if iterErr != nil {
+				return fmt.Errorf("deleteAllWithPrefix(%q): truncated iterator returned no keys", prefix)
+			}
 			return nil
 		}
 		batch := d.NewBatch()
