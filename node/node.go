@@ -7205,6 +7205,15 @@ func (n *Node) initBridgeHeaderVerifier(qb *bridge.QuantumBridge) error {
 //
 // This method is called from processEpochBoundary in block_producer.go.
 // It is safe to call when the bridge is disabled (no-op).
+//
+// VOXY-F4 FIX (2026-12-12): the early-return paths below are FAIL-SAFE but
+// no longer silent. When the QPOS validator-set query fails or yields no
+// active validators, the bridge trust set is RETAINED from the last
+// successful sync (never reset on a query error — that could drop
+// legitimate validators from arbitration mid-epoch), but the failure is
+// recorded: ERROR-level audit log + the consecutive-failure counter
+// (qau_bridge_validator_refresh_failures gauge). A successful refresh
+// resets the counter.
 func (n *Node) RefreshBridgeValidators() {
 	if n.bridge == nil {
 		return
@@ -7213,12 +7222,19 @@ func (n *Node) RefreshBridgeValidators() {
 	if !ok {
 		return
 	}
+	refreshGuard := newBridgeRefreshGuard(qb.Metrics())
 	if n.validatorManager == nil {
+		refreshGuard.recordFailure("validator manager is nil")
 		return
 	}
 
 	vmVS, err := n.validatorManager.GetValidatorSet()
-	if err != nil || vmVS == nil || vmVS.ValidatorCount() == 0 {
+	if err != nil {
+		refreshGuard.recordFailure(fmt.Sprintf("validator set query failed: %v", err))
+		return
+	}
+	if vmVS == nil || vmVS.ValidatorCount() == 0 {
+		refreshGuard.recordFailure("validator set is nil or empty")
 		return
 	}
 
@@ -7236,6 +7252,7 @@ func (n *Node) RefreshBridgeValidators() {
 		})
 	}
 	if len(entries) == 0 {
+		refreshGuard.recordFailure("no active validators with public keys")
 		return
 	}
 
@@ -7250,6 +7267,10 @@ func (n *Node) RefreshBridgeValidators() {
 		nodeLog.Info("Bridge validator set refreshed: added=%d updated=%d deactivated=%d threshold=%d",
 			result.Added, result.Updated, result.Deactivated, result.Threshold)
 	}
+	// VOXY-F4: a completed refresh resets the consecutive-failure counter
+	// (SyncFromQPOS result is best-effort; reaching this point means the
+	// QPOS set was queried and translated successfully).
+	refreshGuard.recordSuccess()
 }
 
 // injectBridgeTrustedKeys decodes hex-encoded trusted public keys from config

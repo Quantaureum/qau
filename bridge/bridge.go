@@ -2385,9 +2385,13 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 	// Atomically transition PENDING → VERIFIED
 	// AUDIT R4-BRDG-04 (2026-07-15): Now that the quorum check is above, only
 	// messages that have passed quorum reach VERIFIED status. The retry loop
-	// for VERIFIED messages still re-checks quorum (defense in depth — in case
-	// quorum was lost between initial processing and retry, e.g., a signer was
-	// slashed).
+	// for VERIFIED messages re-checks the quorum COUNT only (stored
+	// signatures vs threshold, via HasQuorumForHash). It does NOT re-validate
+	// the individual signers' current liveness: a signer that is slashed or
+	// deactivated AFTER signing still contributes its stored signature to the
+	// count on retry. Signer-set changes take effect only through the
+	// epoch-driven RefreshValidatorSet path (R31-MED-4), and MaxRetries
+	// eventually fails a message whose quorum count can no longer be met.
 	q.mu.Lock()
 	if msg.Status != MessageStatusPending {
 		q.mu.Unlock()
@@ -3490,13 +3494,17 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			// AUDIT R4-BRDG-04 (2026-07-15): Defense-in-depth — re-check
 			// quorum BEFORE executing a VERIFIED message on retry. The
 			// primary fix is in ProcessMessage (quorum checked before the
-			// PENDING→VERIFIED transition), but a message's quorum can be
-			// invalidated after VERIFIED (e.g., a signer was slashed, or
-			// signatures expired). Without this re-check, the retry path
-			// would execute the message without quorum — defeating the
-			// validator-network control entirely. Skip (don't execute) if
-			// quorum is configured but no longer holds; the retry loop will
-			// keep retrying until quorum is restored or MaxRetries is hit.
+			// PENDING→VERIFIED transition). SCOPE NOTE (VOXY-F4,
+			// 2026-12-12): this re-check verifies the quorum COUNT only —
+			// stored signatures vs threshold via HasQuorumForHash. It does
+			// NOT re-validate signer liveness: a signer slashed or
+			// deactivated after signing still contributes its stored
+			// signature to the count on retry; signer-set changes reach the
+			// bridge only via the epoch-driven RefreshValidatorSet path.
+			// The count check still blocks executing a message whose stored
+			// signatures were cleared or never met threshold. Skip (don't
+			// execute) if the count no longer holds; the retry loop will
+			// keep retrying until the count is met or MaxRetries is hit.
 			q.mu.RLock()
 			vnRetry := q.validatorNetwork
 			q.mu.RUnlock()
