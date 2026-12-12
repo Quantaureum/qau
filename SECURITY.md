@@ -13,7 +13,7 @@ We take security vulnerabilities seriously. Please **do not** open a public GitH
 ### How to Report
 
 1. **GitHub Private vulnerability reporting (primary channel).** Open the repository's Security tab and select "Report a vulnerability".
-2. The security@quantaureum.com email address is temporarily unavailable: mail to this address was not being delivered between roughly 2026-09 and 2026-12-12. If you sent a report in that window and never received a confirmation, please resubmit via GitHub private reporting.
+2. Email: security@quantaureum.com is available again as of 2026-12-12 (mail to this address was not being delivered between roughly 2026-09 and 2026-12-11; reports sent in that window never reached us). Either channel works — GitHub private reporting is preferred, and resubmitting there is strongly recommended if you sent a report in the failure window and never received a confirmation.
 3. Include steps to reproduce if possible
 4. We will acknowledge receipt within the severity-based targets in the Response Timeline below.
 
