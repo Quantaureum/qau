@@ -372,6 +372,21 @@ enforced in code and pinned by tests.
   from the signed payload in a future release. A proposal whose denominator
   cannot be computed server-side fails closed instead of accepting a
   client-supplied value.
+- **DeFi signatures bind pipe-delimited authorization strings (VOXY-F2).**
+  All state-mutating DeFi methods (`qau_addLiquidity`, `qau_removeLiquidity`,
+  `qau_swap`, `qau_supply`, `qau_withdraw`, `qau_borrow`, `qau_repay`,
+  `qau_liquidate`, `qau_stakeFarm`, `qau_unstakeFarm`, `qau_harvestFarm`)
+  verify the Dilithium3 signature over the canonical format
+  `QAU-<method>|<chainID>|<user>|<nonce>|<field>|<field>|...` where the
+  trailing fields are the method's operation parameters joined with `|`
+  (optional slippage bounds contribute an empty field when absent).
+  Signatures over the old bare-concatenation strings (no separators) are
+  rejected by default; operators may temporarily set
+  `allowLegacyDefiSignatures=true` in the node config while old clients
+  migrate — that switch and the legacy path are scheduled for removal once
+  the extension and mobile wallets emit the canonical format. Client
+  wallets MUST be updated to build the same pipe-delimited string before
+  signing.
 
 ## Admin whitelist without a handler
 

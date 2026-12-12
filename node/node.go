@@ -3542,6 +3542,13 @@ func (n *Node) initRPC() (retErr error) {
 		// ("QAU-<method>|<chainID>|..."). NewDeFiAPI leaves chainID=0, so
 		// without this the cross-chain replay domain separator is inert.
 		defiAPI.SetChainID(n.chainID)
+		// VOXY-F2 (2026-12-12): legacy bare-concatenation DeFi signatures are
+		// rejected by default. Operators may open the compatibility window
+		// explicitly while old clients migrate (allowLegacyDefiSignatures).
+		if n.config.AllowLegacyDefiSignatures {
+			defiAPI.SetAllowLegacyDeFiSignatures(true)
+			nodeLog.Warn("allowLegacyDefiSignatures is ENABLED: legacy bare-concatenation DeFi signatures are accepted (compatibility window; scheduled for removal)")
+		}
 		// R74-STAKE-ALLOWLIST: apply the same policy as the staking API. This
 		// used to be SetEnforceAdminAuth(true) in production with no allowlist
 		// ever configured — an empty list under enforcement is fail-closed, so
