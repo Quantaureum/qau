@@ -113,6 +113,17 @@ func (n *Node) StateRootMismatchStreak() int {
 	return n.stateTrust.streak()
 }
 
+// StateProvenanceDriftTotal returns how many boots tolerated a provenance
+// reconciliation drift (persisted state root != anchor header root) under
+// StateRootLenient instead of wiping the state (VOXY-R2-LENIENT-BOOT).
+// Exposed for RPC/health reporting; healthy strict-mode nodes stay at 0.
+func (n *Node) StateProvenanceDriftTotal() uint64 {
+	if n == nil {
+		return 0
+	}
+	return n.stateProvenanceDriftTotal.Load()
+}
+
 // shouldSkipForStateTrust reports whether the block producer must skip this
 // slot because local state is no longer trusted (R87-STATE-TRUST). It also
 // emits the operator-facing log line, rate-limited to one per 20 slots so a

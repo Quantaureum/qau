@@ -671,6 +671,14 @@ type Node struct {
 	// block instead of re-entering snap.
 	forceFullSyncAfterStateReset bool
 
+	// VOXY-R2-LENIENT-BOOT: counts boot-time provenance reconciliation
+	// drifts (persisted root != anchor header root at the committed height)
+	// that were tolerated because StateRootLenient is on. The runtime
+	// analog is the syncer's stateRootMismatches counter (R97g lenient
+	// posture). A nonzero value means this node booted on a state root the
+	// canonical chain never carried — observable via StateProvenanceDriftTotal.
+	stateProvenanceDriftTotal atomic.Uint64
+
 	// R79-STAKING-RESYNC (2026-08-28): blockInsertLoop skips the per-block
 	// staking sync while the syncer is active (see the `!IsSyncing()` guard),
 	// but nothing ever replayed those skipped blocks, so a stake/unstake tx
@@ -2280,9 +2288,26 @@ func (n *Node) initState() error {
 			} else if anchorBlk, anchorErr := n.blockStore.GetBlockByHeight(lch); anchorErr != nil || anchorBlk == nil || anchorBlk.Header == nil {
 				wipeReason = fmt.Sprintf("anchor block at the state's committed height %d is missing from the store", lch)
 			} else if anchorBlk.Header.StateRoot != n.stateDB.Root() {
-				stateRoot := n.stateDB.Root()
-				wipeReason = fmt.Sprintf("state root %x does not reproduce the canonical root %x carried by the anchor block at committed height %d",
-					stateRoot[:8], anchorBlk.Header.StateRoot[:8], lch)
+				persistedRoot := n.stateDB.Root()
+				driftDetail := fmt.Sprintf("state root %x does not reproduce the canonical root %x carried by the anchor block at committed height %d",
+					persistedRoot[:8], anchorBlk.Header.StateRoot[:8], lch)
+				if n.config.StateRootLenient {
+					// VOXY-R2-LENIENT-BOOT: the M4-class derivation drift is the
+					// same mismatch R97g already tolerates at runtime (the syncer
+					// logs and counts it instead of rejecting). Wiping here would
+					// contradict that posture: a lenient follower would destroy
+					// state it is otherwise allowed to keep following with. Under
+					// lenient mode this specific arm therefore keeps the state,
+					// records the drift loudly, and boots into the normal lenient
+					// runtime posture. The other arms above (no provenance,
+					// structurally unprovable height, missing anchor block) are
+					// alien-state shapes, not derivation drift, and still wipe;
+					// strict nodes (StateRootLenient=false) keep the wipe here.
+					nodeLog.Error("initState: [VOXY-R2-LENIENT-BOOT] persisted state fails provenance reconciliation (%s) — StateRootLenient is on: keeping the drifted state and booting into the lenient runtime posture (drift counted, not wiped; strict mode still wipes)", driftDetail)
+					n.stateProvenanceDriftTotal.Add(1)
+				} else {
+					wipeReason = driftDetail
+				}
 			}
 		}
 		if wipeReason != "" {
