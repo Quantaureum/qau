@@ -363,6 +363,15 @@ enforced in code and pinned by tests.
   without storage keys are served normally.
 - **Serialization of Verkle proofs is versioned.** Proof blobs carry an explicit wire
   version so a decoder cannot silently mis-read a future format.
+- **Governance quorum denominators are server-computed (VOXY-F1).** The
+  `totalVotePower` field of `qau_createProposal` and `qau_finalizeProposal` is
+  deprecated and ignored for quorum accounting: it stays part of the signed
+  payload so existing clients keep verifying, but the node computes the
+  denominator from its on-chain total-stake aggregate and stores that as the
+  proposal snapshot. Callers may stop sending the field; it will be removed
+  from the signed payload in a future release. A proposal whose denominator
+  cannot be computed server-side fails closed instead of accepting a
+  client-supplied value.
 
 ## Admin whitelist without a handler
 

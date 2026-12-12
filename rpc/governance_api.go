@@ -259,9 +259,17 @@ func (api *GovernanceAPI) CreateProposal(ctx context.Context, params json.RawMes
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + verr.Error()}
 	}
 
-	// L12-004 FIX: snapshot totalVotePower at creation time. If the client
-	// does not provide it, totalVotePower is nil (no snapshot; FinalizeProposal
-	// falls back to its caller-supplied parameter for backward compatibility).
+	// L12-004 FIX: snapshot totalVotePower at creation time.
+	//
+	// VOXY-F1 FIX (2026-12-12): the client-supplied totalVotePower field is
+	// NO LONGER used as the quorum denominator. It is still parsed (and
+	// remains part of the signed authParams so existing clients keep
+	// verifying), but the core layer replaces the snapshot with the
+	// server-computed on-chain total-stake aggregate whenever a
+	// TotalStakeQuerier is wired (production nodes always wire one), and
+	// ignores this field entirely. API change: callers MAY stop sending
+	// totalVotePower; the field is deprecated and will be removed from the
+	// signed payload in a future release (see docs/api/governance.md).
 	totalVotePower, tvpOK := new(big.Int).SetString(req.TotalVotePower, 10)
 	if !tvpOK {
 		totalVotePower = nil
@@ -415,6 +423,13 @@ func (api *GovernanceAPI) CastVote(ctx context.Context, params json.RawMessage) 
 // FinalizeProposal finalizes a proposal after voting ends.
 // CRITICAL C-2 FIX: requires Dilithium3 signature verification.
 // Params: {proposalId, totalVotePower, caller, nonce, deadline, signature, publicKey}
+//
+// VOXY-F1 FIX (2026-12-12): the totalVotePower request field is DEPRECATED
+// and ignored for quorum accounting. The core layer uses the stored
+// server-computed snapshot denominator (or, for legacy proposals without a
+// snapshot, the on-chain total-stake aggregate). The field is still part of
+// the signed authParams so existing clients keep verifying; it will be
+// removed from the signed payload in a future release.
 func (api *GovernanceAPI) FinalizeProposal(ctx context.Context, params json.RawMessage) (any, *Error) {
 	if api.gm == nil {
 		return nil, &Error{Code: -32601, Message: "governance not available"}

@@ -2636,6 +2636,10 @@ func (n *Node) initConsensus() error {
 	// Initialize governance manager
 	n.governanceManager = economics.NewGovernanceManager(nil)
 	n.governanceManager.SetStakeQuerier(&stakeQuerierAdapter{sm: n.stakingManager})
+	// VOXY-F1 FIX (2026-12-12): quorum denominators are computed from the
+	// on-chain total-stake aggregate; client-supplied totalVotePower values
+	// are ignored (see economics.SetTotalStakeQuerier).
+	n.governanceManager.SetTotalStakeQuerier(&totalStakeQuerierAdapter{sm: n.stakingManager})
 	n.governanceManager.InitializeParameters(economics.DefaultGovernanceParameters())
 	// Set data directory for persistence (proposals survive restart)
 	govDataDir := filepath.Join(n.config.DataDir, "governance")
@@ -11626,6 +11630,29 @@ func (a *stakeQuerierAdapter) GetStakeAmountAtHeight(addr types.Address, height 
 		return big.NewInt(0), nil
 	}
 	return new(big.Int).Set(info.Amount), nil
+}
+
+// totalStakeQuerierAdapter adapts StakingManager to the economics
+// TotalStakeQuerier interface.
+//
+// VOXY-F1 FIX (2026-12-12): governance quorum denominators are computed
+// from this on-chain aggregate instead of the client-supplied
+// totalVotePower request field. The aggregate is the same value the
+// staking module maintains from chain transactions, so every node
+// replaying the same chain derives the same denominator.
+type totalStakeQuerierAdapter struct {
+	sm *economics.StakingManager
+}
+
+// GetTotalStaked implements economics.TotalStakeQuerier. A nil aggregate
+// from the staking manager is treated as a query failure so governance
+// fails closed instead of snapshotting an unusable denominator.
+func (a *totalStakeQuerierAdapter) GetTotalStaked() (*big.Int, error) {
+	total := a.sm.GetTotalStaked()
+	if total == nil || total.Sign() < 0 {
+		return nil, errors.New("staking manager returned no usable total staked aggregate")
+	}
+	return new(big.Int).Set(total), nil
 }
 
 // multisigWalletLookupAdapter wraps *multisig.MultisigStateStore and implements
