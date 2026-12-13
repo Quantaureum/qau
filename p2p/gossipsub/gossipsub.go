@@ -550,6 +550,14 @@ type GossipSub struct {
 	iwantPromises   map[MessageID]*iwantPromise
 	iwantPromisesMu sync.Mutex
 
+	// GHSA-jc8f-99c9-mhvr FIX: per-message duplicate-origin tracking so
+	// duplicate penalties only land on peers that RE-deliver a message they
+	// already delivered (spam), never on distinct peers participating in
+	// normal mesh fanout. Bounded by maxDuplicateOriginEntries /
+	// maxDuplicateOriginPeers (see duplicate_origins.go).
+	duplicateOrigins   map[duplicateOriginKey]*duplicateOriginEntry
+	duplicateOriginsMu sync.Mutex
+
 	// Background context
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -893,10 +901,15 @@ func (gs *GossipSub) deliverMessage(msg *Message) {
 
 			// AUDIT (2026) R4-P2P-03: Record the duplicate so the
 			// scorer has a negative signal for peers that spam already-
-			// seen messages. The per-duplicate penalty is deliberately
-			// small (1.0) so honest peers that legitimately forward
-			// duplicates during propagation are not harmed.
-			gs.scorer.RecordDuplicate(msg.From, msg.Topic)
+			// seen messages.
+			// GHSA-jc8f-99c9-mhvr FIX: only penalize REPEAT duplicate
+			// origins. A duplicate arriving once from each distinct mesh
+			// peer is normal fanout and must not accrue penalty for the
+			// honest forwarders; only a peer re-delivering the same
+			// message it already delivered is a spam signal.
+			if gs.isRepeatDuplicateOrigin(msg.Topic, msg.ID, msg.From, gs.cfg.MessageDedupTTL) {
+				gs.scorer.RecordDuplicate(msg.From, msg.Topic)
+			}
 			return // Already processed, skip
 		}
 	}

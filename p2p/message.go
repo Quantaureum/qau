@@ -263,6 +263,17 @@ type Message struct {
 	// FIX: RequestID for end-to-end request tracing across P2P and RPC layers.
 	// Enables correlation of request/response pairs and debugging of message flows.
 	RequestID uint64
+
+	// GHSA-jc8f-99c9-mhvr FIX: marks a message that was unwrapped from a
+	// MsgTypeBatch by the peer that forwarded the batch. The sub-message's
+	// true origin is not verifiable by the receiving node (only the relay's
+	// transport-level identity is), so per-message rate-limit overflow
+	// penalties for batch-relayed messages are suppressed: the relay is
+	// charged at most once per batch instead of once per sub-message (see
+	// Host.handleBaseProtocol). This flag is internal routing metadata and
+	// is never serialized: EncodeMessage/DecodeMessage carry only
+	// Type/Payload/Timestamp/From.
+	fromBatchRelay bool
 }
 
 // PeerInfo contains information about a peer
