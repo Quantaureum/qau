@@ -1322,6 +1322,12 @@ func (q *QuantumBridge) Metrics() *BridgeMetrics {
 // This method atomically updates both the ValidatorNetwork's ValidatorSet and
 // the trustedValidatorKeys under the bridge mutex.
 //
+// GHSA-fxqx-j8qg-vjfp FIX (2026-12-14): the SignatureAggregator derives its
+// quorum threshold from the ValidatorSet on every quorum decision, so this
+// sync (via ValidatorSet.SyncFromQPOS) moves the bridge quorum threshold in
+// the same critical section as the membership change — no "new set + old
+// threshold" window exists. Threshold changes are audit-logged below.
+//
 // Returns the ValidatorSyncResult from the ValidatorSet sync, or a zero result
 // if no ValidatorNetwork is configured.
 func (q *QuantumBridge) RefreshValidatorSet(validators []*BridgeValidator, threshold int) ValidatorSyncResult {
@@ -1353,7 +1359,20 @@ func (q *QuantumBridge) RefreshValidatorSet(validators []*BridgeValidator, thres
 	if vn == nil || vn.GetValidatorSet() == nil {
 		return ValidatorSyncResult{}
 	}
-	return vn.GetValidatorSet().SyncFromQPOS(validators, threshold)
+	vs := vn.GetValidatorSet()
+	oldThreshold := vs.GetThreshold()
+	result := vs.SyncFromQPOS(validators, threshold)
+	// GHSA-fxqx-j8qg-vjfp FIX (2026-12-14): audit-log quorum threshold
+	// changes. The SignatureAggregator tracks the ValidatorSet threshold,
+	// so this transition is what moves the bridge quorum — make it
+	// observable for operators.
+	if result.Threshold != oldThreshold {
+		pkgLogger.Info("bridge quorum threshold changed on validator-set sync",
+			Field{"oldThreshold", oldThreshold},
+			Field{"newThreshold", result.Threshold},
+			Field{"syncedValidators", len(validators)})
+	}
+	return result
 }
 
 // governanceAdapter is the internal interface for adapter governance methods.

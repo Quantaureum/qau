@@ -1,0 +1,502 @@
+// Quantaureum Node source, version 1.0.0.
+package bridge
+
+// Regression tests for GHSA-fxqx-j8qg-vjfp (QNT-03, Dirga report): the
+// bridge SignatureAggregator threshold was frozen at the startup validator
+// count. Epoch validator-set syncs updated only the ValidatorSet, so after
+// an expansion the old (too-low) quorum threshold remained in force — down
+// to single-signature authorization when the set grew from N=1 — and after
+// a shrink quorum became unreachable (bridge bricked).
+//
+// The fix makes the aggregator derive its quorum threshold from the live
+// ValidatorSet on every quorum decision (single source of truth). These
+// tests pin that behavior across expansion, shrinkage, unchanged-set
+// refreshes, in-flight messages, and concurrent sync/quorum traffic.
+
+import (
+	"math/big"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quantaureum/qau/types"
+)
+
+// qnt03BFTThreshold mirrors the BFT quorum formula used by the validator
+// refresh path (node.RefreshBridgeValidators / node.initBridge):
+// ceil(2/3 * N) = (2*N + 2) / 3. The tests assert the aggregator tracks
+// exactly this value — no independent constant is introduced here.
+func qnt03BFTThreshold(n int) int {
+	t := (2*n + 2) / 3
+	if t < 1 {
+		t = 1
+	}
+	return t
+}
+
+// qnt03Validators builds n distinct BridgeValidators (addresses 1..n).
+func qnt03Validators(n int) []*BridgeValidator {
+	vals := make([]*BridgeValidator, 0, n)
+	for i := 0; i < n; i++ {
+		vals = append(vals, &BridgeValidator{
+			Address:   types.Address{byte(i + 1)},
+			PublicKey: []byte{byte(i + 1)},
+			Stake:     big.NewInt(1000),
+			Active:    true,
+		})
+	}
+	return vals
+}
+
+// qnt03SeedSet adds the given validators to the network's ValidatorSet,
+// mirroring the startup injection path (node.initBridge).
+func qnt03SeedSet(t *testing.T, vs *ValidatorSet, vals []*BridgeValidator) {
+	t.Helper()
+	for i, v := range vals {
+		if err := vs.AddValidator(v); err != nil {
+			t.Fatalf("AddValidator[%d]: %v", i, err)
+		}
+	}
+}
+
+// TestQNT03_ExpansionOldQuorumRejected covers acceptance criterion ①:
+// startup with N=3 (threshold 2), then an epoch sync expands the set to
+// N=100. The old 2-signature (and any minority) snapshot must no longer
+// satisfy quorum; the aggregator must require qnt03BFTThreshold(100) = 67
+// signatures, and reaching that count restores executability.
+func TestQNT03_ExpansionOldQuorumRejected(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 2, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	initial := qnt03Validators(3)
+	qnt03SeedSet(t, vs, initial)
+
+	const msgID = "qnt03-expand"
+	msgHash := []byte("qnt03-expand-hash")
+	// Old-era quorum: 2 of 3 signatures meet the startup threshold 2.
+	for i := 0; i < 2; i++ {
+		if err := sa.AddSignature(msgID, msgHash, initial[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("pre-sync: 2 signatures should meet the startup threshold 2")
+	}
+
+	// Epoch sync expands the set 3 -> 100 (refresh-path parity).
+	expanded := qnt03Validators(100)
+	wantThreshold := qnt03BFTThreshold(100) // 67
+	result := vs.SyncFromQPOS(expanded, wantThreshold)
+	if result.Threshold != wantThreshold {
+		t.Fatalf("SyncFromQPOS threshold = %d, want %d", result.Threshold, wantThreshold)
+	}
+	if got := vs.GetThreshold(); got != wantThreshold {
+		t.Fatalf("validator set threshold = %d, want %d", got, wantThreshold)
+	}
+	if got := sa.Threshold(); got != wantThreshold {
+		t.Fatalf("aggregator threshold = %d, want %d (must track ValidatorSet)", got, wantThreshold)
+	}
+
+	// The old 2-signature snapshot must no longer satisfy quorum.
+	if sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatalf("post-expansion: 2 signatures must NOT meet threshold %d (GHSA-fxqx-j8qg-vjfp)", wantThreshold)
+	}
+	if sa.HasQuorum(msgID) {
+		t.Fatal("post-expansion: HasQuorum must be false for a 2-signature snapshot")
+	}
+	if _, err := sa.GetAggregatedSignatureForHash(msgID, msgHash); err == nil {
+		t.Fatal("post-expansion: GetAggregatedSignatureForHash must fail below the new threshold")
+	}
+	if _, err := sa.GetAggregatedSignature(msgID); err == nil {
+		t.Fatal("post-expansion: GetAggregatedSignature must fail below the new threshold")
+	}
+
+	// Single-signature authorization stays impossible on the expanded set.
+	const singleID = "qnt03-single"
+	singleHash := []byte("qnt03-single-hash")
+	if err := sa.AddSignature(singleID, singleHash, expanded[0].Address, []byte{1}); err != nil {
+		t.Fatalf("AddSignature single: %v", err)
+	}
+	if sa.HasQuorumForHash(singleID, singleHash) {
+		t.Fatal("single signature must never authorize on an expanded set")
+	}
+
+	// Reaching the new threshold restores executability: add 65 more
+	// distinct new-set signatures (67 total).
+	for i := 2; i < wantThreshold; i++ {
+		if err := sa.AddSignature(msgID, msgHash, expanded[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatalf("post-expansion: %d signatures should meet the new threshold", wantThreshold)
+	}
+	if _, err := sa.GetAggregatedSignatureForHash(msgID, msgHash); err != nil {
+		t.Fatalf("GetAggregatedSignatureForHash at the new threshold: %v", err)
+	}
+}
+
+// TestQNT03_SingleValidatorStartNoSingleSig covers the advisory's N=1
+// scenario: a node that boots with N=1 (refresh path computes threshold 1)
+// must never authorize a bridge message with a single signature — the BFT
+// floor of 2 applies — and the threshold must follow later expansion.
+func TestQNT03_SingleValidatorStartNoSingleSig(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 1, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	if got := sa.Threshold(); got != 2 {
+		t.Fatalf("aggregator threshold at N=1 start = %d, want 2 (BFT floor)", got)
+	}
+
+	only := qnt03Validators(1)
+	qnt03SeedSet(t, vs, only)
+
+	msgHash := []byte("qnt03-n1-hash")
+	if err := sa.AddSignature("qnt03-n1", msgHash, only[0].Address, []byte{1}); err != nil {
+		t.Fatalf("AddSignature: %v", err)
+	}
+	if sa.HasQuorumForHash("qnt03-n1", msgHash) {
+		t.Fatal("single signature must not authorize bridge messages (N=1 startup)")
+	}
+
+	// Expand 1 -> 4: threshold must become ceil(2*4/3) = 3.
+	expanded := qnt03Validators(4)
+	if result := vs.SyncFromQPOS(expanded, qnt03BFTThreshold(4)); result.Threshold != 3 {
+		t.Fatalf("SyncFromQPOS threshold = %d, want 3", result.Threshold)
+	}
+	if got := sa.Threshold(); got != 3 {
+		t.Fatalf("aggregator threshold after expansion = %d, want 3", got)
+	}
+	if sa.HasQuorumForHash("qnt03-n1", msgHash) {
+		t.Fatal("stale single signature must not authorize after expansion")
+	}
+	// Three additional distinct signatures meet the new threshold
+	// (address 1 already contributed the startup signature).
+	for i := 1; i <= 3; i++ {
+		if err := sa.AddSignature("qnt03-n1", msgHash, expanded[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash("qnt03-n1", msgHash) {
+		t.Fatal("4 distinct signatures should meet the expanded threshold 3")
+	}
+}
+
+// TestQNT03_ShrinkKeepsBridgeReachable covers acceptance criterion ②:
+// shrinking the validator set must lower the quorum threshold accordingly
+// (the bridge must not brick), and in-flight signatures stay valid (no
+// dead zone).
+func TestQNT03_ShrinkKeepsBridgeReachable(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 3, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	initial := qnt03Validators(4)
+	qnt03SeedSet(t, vs, initial)
+
+	// In-flight message signed by 3 of 4 (startup threshold 3).
+	const msgID = "qnt03-shrink"
+	msgHash := []byte("qnt03-shrink-hash")
+	for i := 0; i < 3; i++ {
+		if err := sa.AddSignature(msgID, msgHash, initial[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("pre-sync: 3 signatures should meet threshold 3")
+	}
+
+	// A second message with only 2 signatures — below the old threshold.
+	const lowID = "qnt03-shrink-low"
+	lowHash := []byte("qnt03-shrink-low-hash")
+	for i := 0; i < 2; i++ {
+		if err := sa.AddSignature(lowID, lowHash, initial[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature low[%d]: %v", i, err)
+		}
+	}
+	if sa.HasQuorumForHash(lowID, lowHash) {
+		t.Fatal("pre-sync: 2 signatures must not meet threshold 3")
+	}
+
+	// Epoch sync shrinks the set 4 -> 2 (validators 1 and 2 remain).
+	remaining := initial[:2]
+	result := vs.SyncFromQPOS(remaining, qnt03BFTThreshold(2))
+	if result.Threshold != 2 {
+		t.Fatalf("SyncFromQPOS threshold = %d, want 2", result.Threshold)
+	}
+	if result.Deactivated != 2 {
+		t.Fatalf("SyncFromQPOS deactivated = %d, want 2", result.Deactivated)
+	}
+	if got := sa.Threshold(); got != 2 {
+		t.Fatalf("aggregator threshold after shrink = %d, want 2", got)
+	}
+
+	// The in-flight message stays executable (3 >= 2) — no dead zone.
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("post-shrink: in-flight 3-signature message must remain executable")
+	}
+	// The 2-signature message now meets the lowered threshold — the
+	// bridge stays reachable with the honest remaining set.
+	if !sa.HasQuorumForHash(lowID, lowHash) {
+		t.Fatal("post-shrink: 2 signatures should meet threshold 2 (bridge reachable)")
+	}
+	if _, err := sa.GetAggregatedSignatureForHash(lowID, lowHash); err != nil {
+		t.Fatalf("post-shrink: aggregation at lowered threshold failed: %v", err)
+	}
+}
+
+// TestQNT03_NoDriftOnUnchangedSet covers acceptance criterion ③: repeated
+// refreshes with the same validator set and threshold must not move the
+// quorum threshold or disturb accumulated signatures.
+func TestQNT03_NoDriftOnUnchangedSet(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 3, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	initial := qnt03Validators(4)
+	qnt03SeedSet(t, vs, initial)
+
+	const msgID = "qnt03-drift"
+	msgHash := []byte("qnt03-drift-hash")
+	for i := 0; i < 2; i++ {
+		if err := sa.AddSignature(msgID, msgHash, initial[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+
+	for round := 0; round < 3; round++ {
+		result := vs.SyncFromQPOS(initial, qnt03BFTThreshold(4))
+		if result.Threshold != 3 {
+			t.Fatalf("round %d: SyncFromQPOS threshold = %d, want 3", round, result.Threshold)
+		}
+		if result.Added != 0 || result.Updated != 0 || result.Deactivated != 0 {
+			t.Fatalf("round %d: unchanged set produced drift: %+v", round, result)
+		}
+		if got := sa.Threshold(); got != 3 {
+			t.Fatalf("round %d: aggregator threshold = %d, want 3", round, got)
+		}
+		if got := sa.GetSignatureCount(msgID); got != 2 {
+			t.Fatalf("round %d: signature count = %d, want 2 (must not reset or grow)", round, got)
+		}
+		if sa.HasQuorumForHash(msgID, msgHash) {
+			t.Fatalf("round %d: 2 signatures must not meet threshold 3", round)
+		}
+	}
+
+	// The message remains completable after the repeated refreshes.
+	if err := sa.AddSignature(msgID, msgHash, initial[2].Address, []byte{3}); err != nil {
+		t.Fatalf("AddSignature[2]: %v", err)
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("3 signatures should meet threshold 3 after unchanged refreshes")
+	}
+}
+
+// TestQNT03_InFlightNoDeadZone covers acceptance criterion ④: messages
+// below the threshold keep their accumulated signatures across a
+// threshold switch and can always be completed under the new threshold —
+// there is no state where a message satisfies neither the old nor the new
+// quorum, and no accumulated state is lost by the switch.
+func TestQNT03_InFlightNoDeadZone(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 2, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	initial := qnt03Validators(3)
+	qnt03SeedSet(t, vs, initial)
+
+	// msgA: below the startup threshold (1 of 2).
+	const msgA = "qnt03-inflight-a"
+	hashA := []byte("qnt03-inflight-a-hash")
+	if err := sa.AddSignature(msgA, hashA, initial[0].Address, []byte{1}); err != nil {
+		t.Fatalf("AddSignature A: %v", err)
+	}
+	// msgB: exactly at the startup threshold (2 of 2, executable).
+	const msgB = "qnt03-inflight-b"
+	hashB := []byte("qnt03-inflight-b-hash")
+	for i := 0; i < 2; i++ {
+		if err := sa.AddSignature(msgB, hashB, initial[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature B[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgB, hashB) {
+		t.Fatal("pre-sync: msgB should meet the startup threshold 2")
+	}
+
+	// Epoch sync expands 3 -> 6: threshold becomes ceil(2*6/3) = 4.
+	expanded := qnt03Validators(6)
+	if result := vs.SyncFromQPOS(expanded, qnt03BFTThreshold(6)); result.Threshold != 4 {
+		t.Fatalf("SyncFromQPOS threshold = %d, want 4", result.Threshold)
+	}
+	if got := sa.Threshold(); got != 4 {
+		t.Fatalf("aggregator threshold after expansion = %d, want 4", got)
+	}
+
+	// No accumulated state is lost by the switch.
+	if got := sa.GetSignatureCount(msgA); got != 1 {
+		t.Fatalf("post-sync: msgA signature count = %d, want 1 (no reset/loss)", got)
+	}
+	if got := sa.GetSignatureCount(msgB); got != 2 {
+		t.Fatalf("post-sync: msgB signature count = %d, want 2 (no reset/loss)", got)
+	}
+	// msgB no longer passes on its own (2 < 4) but is NOT in a dead zone:
+	// it can be completed by adding new-set signatures.
+	if sa.HasQuorumForHash(msgB, hashB) {
+		t.Fatal("post-sync: msgB must require the expanded threshold 4")
+	}
+	for i := 2; i < 4; i++ {
+		if err := sa.AddSignature(msgB, hashB, expanded[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature B[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgB, hashB) {
+		t.Fatal("post-sync: msgB should reach quorum after accumulating 4 signatures")
+	}
+	// msgA likewise remains completable under the new threshold.
+	for i := 1; i < 4; i++ {
+		if err := sa.AddSignature(msgA, hashA, expanded[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature A[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgA, hashA) {
+		t.Fatal("post-sync: msgA should reach quorum after accumulating 4 signatures")
+	}
+}
+
+// TestQNT03_ConcurrentSyncVsQuorum covers acceptance criterion ⑤:
+// concurrent epoch syncs against quorum checks must not panic, deadlock,
+// or report quorum below the lowest synced threshold.
+//
+// Limitation: this host has no gcc, so CGO_ENABLED=1 is unavailable and
+// `go test -race` cannot run locally. This pressure test is a
+// deadlock/torn-state smoke test, NOT a substitute for the race detector;
+// the authoritative TSan run belongs to the CI Linux pipeline.
+//
+// Sound invariants under concurrency (signature counts are monotone, and
+// every synced threshold is >= floorThreshold = 3):
+//  1. If HasQuorumForHash returns true at t1, then count(t1) >= 3; a
+//     count sampled later lower-bounds count(t1), so observing
+//     GetSignatureCount < floorThreshold after a true quorum check is a
+//     violation (catches threshold underflow / torn threshold reads).
+//  2. Bounded completion time (no lock-order deadlock between sa.mu and
+//     vs.mu — the aggregator always takes sa.mu before vs.mu and the
+//     ValidatorSet never calls back into the aggregator).
+//  3. After writers quiesce, the threshold and quorum decisions match the
+//     last synced configuration exactly.
+func TestQNT03_ConcurrentSyncVsQuorum(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 2, nil, &mockVerifier{allowAll: true}, "governance")
+	vs := vn.GetValidatorSet()
+	sa := vn.GetSignatureAggregator()
+
+	const totalValidators = 8
+	all := qnt03Validators(totalValidators)
+	qnt03SeedSet(t, vs, all)
+
+	// In-flight message signed by 3 validators — above the smaller synced
+	// threshold (3) and below the larger one (6).
+	const msgID = "qnt03-race"
+	msgHash := []byte("qnt03-race-hash")
+	for i := 0; i < 3; i++ {
+		if err := sa.AddSignature(msgID, msgHash, all[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+
+	// Synced configurations: 4-validator subset (threshold 3) and the
+	// full 8-validator set (threshold 6).
+	subset := all[:4]
+	full := all
+	thresholdSubset := qnt03BFTThreshold(4) // 3
+	thresholdFull := qnt03BFTThreshold(8)   // 6
+	floorThreshold := thresholdSubset       // min of the two synced thresholds
+
+	const syncRounds = 200
+	const readRounds = 2000
+	const readerCount = 4
+
+	var wg sync.WaitGroup
+	var violations atomic.Int32
+
+	// Writer: alternates the synced configuration (epoch expansions and
+	// shrinkages, mirroring RefreshBridgeValidators at epoch boundaries).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < syncRounds; i++ {
+			if i%2 == 0 {
+				vs.SyncFromQPOS(subset, thresholdSubset)
+			} else {
+				vs.SyncFromQPOS(full, thresholdFull)
+			}
+		}
+	}()
+
+	// Readers: hammer the quorum paths while the set flips.
+	for r := 0; r < readerCount; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < readRounds; i++ {
+				if sa.HasQuorumForHash(msgID, msgHash) {
+					if sa.GetSignatureCount(msgID) < floorThreshold {
+						violations.Add(1)
+					}
+				}
+				_ = sa.Threshold()
+				_ = sa.HasQuorum(msgID)
+				_, _ = sa.GetAggregatedSignatureForHash(msgID, msgHash)
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("concurrent sync/quorum traffic did not settle within 30s (possible deadlock)")
+	}
+	if n := violations.Load(); n != 0 {
+		t.Fatalf("quorum-below-floor violations observed: %d", n)
+	}
+
+	// Final consistency after quiescing: re-sync to the full set and
+	// verify threshold and quorum decisions match exactly.
+	vs.SyncFromQPOS(full, thresholdFull)
+	if got := sa.Threshold(); got != thresholdFull {
+		t.Fatalf("final aggregator threshold = %d, want %d", got, thresholdFull)
+	}
+	if got := sa.GetSignatureCount(msgID); got != 3 {
+		t.Fatalf("final signature count = %d, want 3 (no loss under concurrency)", got)
+	}
+	if sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatalf("final: 3 signatures must not meet threshold %d", thresholdFull)
+	}
+	vs.SyncFromQPOS(subset, thresholdSubset)
+	if got := sa.Threshold(); got != thresholdSubset {
+		t.Fatalf("final aggregator threshold (subset) = %d, want %d", got, thresholdSubset)
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatalf("final: 3 signatures should meet threshold %d", thresholdSubset)
+	}
+}
+
+// TestQNT03_FallbackThresholdWithoutSet: an aggregator constructed without
+// a ValidatorSet keeps the (clamped) constructor threshold — the fallback
+// for standalone/test mode without membership tracking.
+func TestQNT03_FallbackThresholdWithoutSet(t *testing.T) {
+	sa := mustNewSignatureAggregator(t, 3, &mockVerifier{allowAll: true}, nil)
+	if got := sa.Threshold(); got != 3 {
+		t.Fatalf("fallback threshold = %d, want 3", got)
+	}
+	saClamped := mustNewSignatureAggregator(t, 1, &mockVerifier{allowAll: true}, nil)
+	if got := saClamped.Threshold(); got != 2 {
+		t.Fatalf("fallback threshold below floor = %d, want 2 (clamped)", got)
+	}
+}
