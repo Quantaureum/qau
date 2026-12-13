@@ -1795,10 +1795,14 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 // message silently dropped it from memory while the user's locked assets
 // remained permanently stuck on the source chain — no refund path was
 // triggered. This hook bridges the gap: the bridge registers it via
-// SetPendingEvictionHook, and evictOldMessages invokes it before
-// deleting the PENDING message. The hook is a no-op for non-existent
-// locks (e.g., manual bridge messages without an associated lock) and
-// for locks in non-Pending statuses (the timeout watcher handles those).
+// SetPendingEvictionHook, and evictOldMessages invokes it AFTER deleting
+// the PENDING message (P2-2 deferred-invocation semantics, GHSA-gmm8-xh55-8xj8
+// R1: the hook fires post-unlock so it never runs while q.mu is held; it
+// only needs the ID against this manager's own lock state, so firing after
+// the bridge-side deletion is behaviorally equivalent). The hook is a no-op
+// for non-existent locks (e.g., manual bridge messages without an associated
+// lock) and for locks in non-Pending statuses (the timeout watcher handles
+// those).
 func (alm *AssetLockManager) HandlePendingMessageEviction(lockID string) {
 	if alm.IsStopped() {
 		return

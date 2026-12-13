@@ -570,6 +570,104 @@ func TestGHSA_GMM8_ProductionAdapterLaneGates(t *testing.T) {
 	}
 }
 
+// gmm8LaneScan is the violation collector shared by the call-graph guard
+// and its self-test (R2 follow-up: the collector is a named function so the
+// guard's own detection logic can be unit-tested against hand-built AST
+// samples without placing forged patterns in production files).
+type gmm8LaneScan struct {
+	// SubmitCallers / ArmCallers map "caller function" -> file for calls to
+	// the two lane entry points.
+	SubmitCallers map[string]string
+	ArmCallers    map[string]string
+	// FlagAssignSites records every function that ASSIGNS the unexported
+	// internalLifecycle lane flag via a selector expression
+	// (msg.internalLifecycle = ...). Only submitMessageWithLane may do this.
+	FlagAssignSites map[string]string
+	// FlagLitSites records CompositeLit field keys named internalLifecycle —
+	// the two forgery shapes the R2 review proved MISSED by the earlier
+	// collector: a field initializer `&BridgeMessage{internalLifecycle:
+	// true}` and a whole-struct overwrite `*msg = BridgeMessage{
+	// internalLifecycle: true}`. No production site may construct the flag
+	// through a composite literal.
+	FlagLitSites map[string]string
+}
+
+func newGmm8LaneScan() *gmm8LaneScan {
+	return &gmm8LaneScan{
+		SubmitCallers:   map[string]string{},
+		ArmCallers:      map[string]string{},
+		FlagAssignSites: map[string]string{},
+		FlagLitSites:    map[string]string{},
+	}
+}
+
+// scanNode collects lane calls, lane-flag selector assignments and
+// lane-flag composite-literal keys under the given caller attribution.
+func (s *gmm8LaneScan) scanNode(caller, file string, n ast.Node) {
+	ast.Inspect(n, func(inner ast.Node) bool {
+		switch v := inner.(type) {
+		case *ast.CallExpr:
+			switch sel := v.Fun.(type) {
+			case *ast.SelectorExpr:
+				s.recordCall(sel.Sel.Name, caller, file)
+			case *ast.Ident:
+				s.recordCall(sel.Name, caller, file)
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range v.Lhs {
+				if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "internalLifecycle" {
+					s.FlagAssignSites[caller] = file
+				}
+			}
+		case *ast.CompositeLit:
+			// Covers BOTH forgery shapes: the composite literal may be a
+			// standalone initializer or the RHS of a whole-struct
+			// assignment — either way the flag is set through a field key.
+			for _, elt := range v.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "internalLifecycle" {
+						s.FlagLitSites[caller] = file
+					}
+				}
+			}
+		}
+		return true
+	})
+}
+
+func (s *gmm8LaneScan) recordCall(callee, caller, file string) {
+	switch callee {
+	case "submitInternalLifecycleMessage":
+		s.SubmitCallers[caller] = file
+	case "armInternalLifecycleLane":
+		s.ArmCallers[caller] = file
+	}
+}
+
+// scanFile walks one parsed production file: FuncDecls attribute to their
+// own names (FuncLits nested inside inherit the enclosing function), while
+// package-level GenDecl value specs — FuncLit initializers such as
+// `var x = func() { ... }()` — attribute to "<pkg-level>".
+func (s *gmm8LaneScan) scanFile(file *ast.File, path string) {
+	for _, decl := range file.Decls {
+		if gd, ok := decl.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, val := range vs.Values {
+					s.scanNode("<pkg-level>", path, val)
+				}
+			}
+			continue
+		}
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+			s.scanNode(fn.Name.Name, path, fn.Body)
+		}
+	}
+}
+
 // TestGHSA_GMM8_InternalLaneCallGraphGuard is the executable call-graph
 // assertion required by the fix design: the internal lifecycle lane must be
 // reachable ONLY from the AssetLock state machine. It parses every
@@ -583,7 +681,14 @@ func TestGHSA_GMM8_ProductionAdapterLaneGates(t *testing.T) {
 //     submitMessageWithLane (R1 follow-up P3-1: this closes the blind
 //     spots of the original FuncDecl-only walk — package-level FuncLit
 //     initializers are scanned separately and any lane call or lane-flag
-//     assignment inside them is a violation).
+//     assignment inside them is a violation);
+//   - the internalLifecycle flag appears as a CompositeLit field key
+//     anywhere in production code (R2 follow-up: covers the two forgery
+//     shapes proven MISSED by the earlier collector — a field init
+//     `&BridgeMessage{internalLifecycle: true}` and the whole-struct
+//     overwrite `*msg = BridgeMessage{internalLifecycle: true}`; the
+//     collector itself is unit-tested against hand-built AST samples in
+//     TestGHSA_GMM8_GuardCollectorCatchesLiteralForgeries).
 //
 // A future in-package caller outside the allowlist trips this test, keeping
 // the "external data cannot reach the internal lane" red line enforced by
@@ -605,13 +710,7 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 		t.Fatalf("read bridge package dir: %v", err)
 	}
 
-	submitCallers := map[string]string{} // caller func -> file
-	armCallers := map[string]string{}    // caller func -> file
-	// flagAssignSites records every function that ASSIGNS the unexported
-	// internalLifecycle lane flag. Only submitMessageWithLane may set it
-	// (at submission, from the call-path-selected lane); any other site is
-	// a forge-the-lane vector.
-	flagAssignSites := map[string]string{}
+	scan := newGmm8LaneScan()
 	apiReferences := []string{} // file:line of lane refs in bridge_api.go
 
 	for _, e := range entries {
@@ -642,63 +741,12 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse %s: %v", path, err)
 		}
-
-		// Guarded call / flag-assignment collector. A call or an assignment
-		// inside a FuncLit nested in a package-level GenDecl (var x = func()
-		// { ... }()) escapes the FuncDecl walk below — R1 follow-up P3-1 —
-		// so package-level value specs get their own pass and are always a
-		// violation when they touch the lane.
-		recordCall := func(callee, caller string) {
-			switch callee {
-			case "submitInternalLifecycleMessage":
-				submitCallers[caller] = path
-			case "armInternalLifecycleLane":
-				armCallers[caller] = path
-			}
-		}
-		collectFromNode := func(caller string, n ast.Node) {
-			ast.Inspect(n, func(inner ast.Node) bool {
-				switch v := inner.(type) {
-				case *ast.CallExpr:
-					switch sel := v.Fun.(type) {
-					case *ast.SelectorExpr:
-						recordCall(sel.Sel.Name, caller)
-					case *ast.Ident:
-						recordCall(sel.Name, caller)
-					}
-				case *ast.AssignStmt:
-					for _, lhs := range v.Lhs {
-						if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "internalLifecycle" {
-							flagAssignSites[caller] = path
-						}
-					}
-				}
-				return true
-			})
-		}
-
-		for _, decl := range file.Decls {
-			if gd, ok := decl.(*ast.GenDecl); ok {
-				// Package-level FuncLits (var x = func() { ... }()): any
-				// lane call or lane-flag assignment there is a violation.
-				for _, spec := range gd.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					for _, val := range vs.Values {
-						collectFromNode("<pkg-level-funclit>", val)
-					}
-				}
-				continue
-			}
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			collectFromNode(fn.Name.Name, fn.Body)
-		}
+		scan.scanFile(file, path)
 	}
+
+	submitCallers := scan.SubmitCallers
+	armCallers := scan.ArmCallers
+	flagAssignSites := scan.FlagAssignSites
 
 	for caller, file := range submitCallers {
 		if !allowedSubmit[caller] {
@@ -726,6 +774,14 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 	if len(flagAssignSites) != 1 {
 		t.Errorf("expected exactly 1 internalLifecycle assignment site (submitMessageWithLane), found %d: %v",
 			len(flagAssignSites), flagAssignSites)
+	}
+	// R2 follow-up (P3): NO production site may construct the lane flag
+	// through a composite-literal field key — that covers both forgery
+	// shapes proven MISSED by the earlier collector:
+	//   &BridgeMessage{internalLifecycle: true}          (field init)
+	//   *msg = BridgeMessage{internalLifecycle: true}    (whole-struct overwrite)
+	if len(scan.FlagLitSites) != 0 {
+		t.Errorf("internalLifecycle composite-literal keys found (forge-the-lane vector):\n%v", scan.FlagLitSites)
 	}
 	if len(apiReferences) != 0 {
 		t.Errorf("bridge_api.go must not reference the internal lifecycle lane; found:\n%s",
@@ -1006,5 +1062,90 @@ func TestGHSA_GMM8_RestartReloadsFlaglessAndFailsClosed(t *testing.T) {
 		t.Fatal("flagless reloaded lifecycle message must be rejected by ProcessMessage (fail-closed on restart)")
 	} else if !strings.Contains(err.Error(), "no source block number") {
 		t.Fatalf("expected confirmation-depth rejection, got: %v", err)
+	}
+}
+
+// TestGHSA_GMM8_GuardCollectorCatchesLiteralForgeries is the self-test for
+// the R2-follow-up collector: the two flag-forgery shapes the review proved
+// MISSED by the earlier FuncDecl/LHS-only walk must now be CAUGHT when fed
+// as hand-built AST samples, and benign look-alikes must stay NOT-CAUGHT.
+// The samples live here (not in production files) because the guard
+// excludes _test.go from its package scan — exercising the collector
+// function directly is the only sound way to assert detection.
+func TestGHSA_GMM8_GuardCollectorCatchesLiteralForgeries(t *testing.T) {
+	samples := []struct {
+		name       string
+		code       string
+		wantCaught bool
+	}{
+		{
+			// Shape 1 (review P3): composite-literal field init.
+			name: "field init &BridgeMessage{internalLifecycle: true}",
+			code: `package p
+var _ = &BridgeMessage{ID: "x", internalLifecycle: true}
+`,
+			wantCaught: true,
+		},
+		{
+			// Shape 2 (review P3): whole-struct overwrite via composite
+			// literal on the RHS of an assignment.
+			name: "whole-struct *msg = BridgeMessage{internalLifecycle: true}",
+			code: `package p
+func f(msg *BridgeMessage) {
+	*msg = BridgeMessage{ID: "x", internalLifecycle: true}
+}
+`,
+			wantCaught: true,
+		},
+		{
+			// Negative control: benign composite literal without the key.
+			name: "benign composite literal",
+			code: `package p
+func f() {
+	_ = BridgeMessage{ID: "x"}
+}
+`,
+			wantCaught: false,
+		},
+		{
+			// Negative control: selector assignment to a DIFFERENT field.
+			name: "benign selector assignment to another field",
+			code: `package p
+func f(msg *BridgeMessage) {
+	msg.ID = "x"
+}
+`,
+			wantCaught: false,
+		},
+		{
+			// Negative control: assignment to internalLifecycle on a
+			// different receiver type is still a flag-shaped write — the
+			// collector keys on the selector name only; it must be caught
+			// (defense over precision).
+			name: "selector assignment to internalLifecycle on any receiver",
+			code: `package p
+func f(m *other) {
+	m.internalLifecycle = true
+}
+`,
+			wantCaught: true,
+		},
+	}
+
+	for _, tc := range samples {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "sample.go", tc.code, 0)
+			if err != nil {
+				t.Fatalf("parse sample: %v", err)
+			}
+			scan := newGmm8LaneScan()
+			scan.scanFile(file, "sample.go")
+			caught := len(scan.FlagLitSites) > 0 || len(scan.FlagAssignSites) > 0
+			if caught != tc.wantCaught {
+				t.Fatalf("collector caught=%v, want %v (litSites=%v, assignSites=%v)",
+					caught, tc.wantCaught, scan.FlagLitSites, scan.FlagAssignSites)
+			}
+		})
 	}
 }

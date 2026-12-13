@@ -3913,9 +3913,32 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 						"messageID": msg.ID,
 						"reason":    reason.Error(),
 					})
+					// R2 follow-up (low-1): align the terminal behavior with
+					// the sibling quorum-lost branch below — repeated
+					// re-bind rejections must eventually TERMINATE the
+					// message (FAILED + status-index move + sweep) instead
+					// of parking it in VERIFIED forever (sweepMessages never
+					// reclaims in-progress messages). Persist behavior
+					// intentionally mirrors that branch exactly (in-memory
+					// terminal transition; the durable store is reconciled
+					// by the restart path), so the two branches stay
+					// behaviorally identical.
 					q.mu.Lock()
 					q.retryAttempts[msg.ID]++
 					q.lastRetryTime[msg.ID] = time.Now()
+					if q.retryAttempts[msg.ID] >= q.config.MaxRetries {
+						oldStatus := msg.Status
+						msg.Status = MessageStatusFailed
+						if internalMsg, ok := q.messages[msg.ID]; ok {
+							internalMsg.Status = MessageStatusFailed
+						}
+						delete(q.messagesByStatus[oldStatus], msg.ID)
+						q.ensureStatusMap(MessageStatusFailed)[msg.ID] = true
+						// Same R43-BRIDGE-MSG-01 rationale as the quorum-lost
+						// branch: a terminal transition just occurred; sweep
+						// terminal messages if over the cap. We hold q.mu.
+						q.sweepMessages()
+					}
 					q.mu.Unlock()
 					continue
 				}
