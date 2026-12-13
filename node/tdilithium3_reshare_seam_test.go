@@ -2,9 +2,15 @@
 package node
 
 // R77 remove-rotation seam: seven real DKG shares rotate to six and a fresh
-// four-of-six quorum signs under the UNCHANGED group public key. This is the
-// acceptance-grade protocol proof of the rotation: the key the committee
-// presents to consensus never changes when membership does.
+// four-of-six quorum signs under the fold's UNCHANGED group public key.
+// Component-level proof of the R77 fold arithmetic ONLY: the same-key property
+// is the fold's mathematical contract, not a property a production path may
+// rely on for member revocation. Since GHSA-g4gm-xw89-x8gf the epoch DKG
+// ceremony no longer wires this rotation in — a revoked member forces a fresh
+// group secret through the full fresh-key ceremony
+// (node/tdilithium3_dkg_ceremony.go), so the key the committee presents to
+// consensus DOES change when a member is revoked. This seam stays as the
+// unwired component proof of the fold.
 
 import (
 	"bytes"
@@ -104,7 +110,8 @@ func tdilithium3ReshareFixtureFor(t *testing.T) *tdilithium3ReshareFixture {
 // TestTDilithium3ReshareRemoveSeamSignsUnderSameKey removes one member of
 // the seven-member committee, assembles every survivor's rotated share via
 // the remove runner, and makes a four-of-six quorum of the SURVIVORS sign
-// under the never-changed group public key.
+// under the fold's unchanged group public key. Component-level only — the
+// epoch path retires this rotation (see the file header).
 
 // joinIDs formats ids for the seam diagnostics line.
 func joinIDs(ids []uint32) string {
