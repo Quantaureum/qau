@@ -583,12 +583,15 @@ type gmm8LaneScan struct {
 	// internalLifecycle lane flag via a selector expression
 	// (msg.internalLifecycle = ...). Only submitMessageWithLane may do this.
 	FlagAssignSites map[string]string
-	// FlagLitSites records CompositeLit field keys named internalLifecycle —
-	// the two forgery shapes the R2 review proved MISSED by the earlier
-	// collector: a field initializer `&BridgeMessage{internalLifecycle:
-	// true}` and a whole-struct overwrite `*msg = BridgeMessage{
-	// internalLifecycle: true}`. No production site may construct the flag
-	// through a composite literal.
+	// FlagLitSites records composite-literal lane-flag constructions —
+	// the forgery shapes the R2 and R3 reviews proved MISSED by earlier
+	// collectors: a keyed field initializer `&BridgeMessage{internalLifecycle:
+	// true}`, a whole-struct overwrite `*msg = BridgeMessage{internalLifecycle:
+	// true}`, and a POSITIONAL BridgeMessage literal (`internalLifecycle`
+	// is the struct's last field). No production site may construct the
+	// flag through a composite literal — keyed or positional. Elided-type
+	// literals are a declared boundary (see scanNode's CompositeLit case):
+	// they are backstopped at runtime by the P2-1 content re-binding.
 	FlagLitSites map[string]string
 }
 
@@ -620,14 +623,41 @@ func (s *gmm8LaneScan) scanNode(caller, file string, n ast.Node) {
 				}
 			}
 		case *ast.CompositeLit:
-			// Covers BOTH forgery shapes: the composite literal may be a
-			// standalone initializer or the RHS of a whole-struct
-			// assignment — either way the flag is set through a field key.
+			// Guard scope (R2+R3): BOTH literal shapes —
+			//   (a) a keyed field `internalLifecycle: ...` on ANY composite
+			//       literal (defense over precision: the field name is
+			//       unique to BridgeMessage in this package), standing
+			//       alone or as the RHS of a whole-struct assignment;
+			//   (b) a POSITIONAL BridgeMessage literal — internalLifecycle
+			//       is the struct's last field, so
+			//       `BridgeMessage{v1, ..., vN, true}` sets it without any
+			//       key. Go forbids mixing keyed and positional elements,
+			//       so "no KeyValueExpr present" == all positional.
+			// KNOWN BOUNDARY: elided-type literals (Type == nil, e.g. a
+			// BridgeMessage element inside a typed slice
+			// `[]*BridgeMessage{{...}}`) cannot be attributed to
+			// BridgeMessage at the syntax level and are NOT flagged here;
+			// the residual risk is bounded at runtime — any such value
+			// still flows through submitMessageWithLane's lane gate and
+			// the P2-1 content re-binding (ProcessMessage / VERIFIED
+			// retry), which reject divergent payloads fail-closed.
 			for _, elt := range v.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "internalLifecycle" {
 						s.FlagLitSites[caller] = file
 					}
+				}
+			}
+			if id, ok := v.Type.(*ast.Ident); ok && id.Name == "BridgeMessage" && len(v.Elts) > 0 {
+				allPositional := true
+				for _, elt := range v.Elts {
+					if _, isKV := elt.(*ast.KeyValueExpr); isKV {
+						allPositional = false
+						break
+					}
+				}
+				if allPositional {
+					s.FlagLitSites[caller] = file
 				}
 			}
 		}
@@ -682,11 +712,14 @@ func (s *gmm8LaneScan) scanFile(file *ast.File, path string) {
 //     spots of the original FuncDecl-only walk — package-level FuncLit
 //     initializers are scanned separately and any lane call or lane-flag
 //     assignment inside them is a violation);
-//   - the internalLifecycle flag appears as a CompositeLit field key
-//     anywhere in production code (R2 follow-up: covers the two forgery
-//     shapes proven MISSED by the earlier collector — a field init
-//     `&BridgeMessage{internalLifecycle: true}` and the whole-struct
-//     overwrite `*msg = BridgeMessage{internalLifecycle: true}`; the
+//   - the internalLifecycle flag is constructed through a composite
+//     literal anywhere in production code — keyed field key OR positional
+//     value (R2+R3 follow-up: covers the forgery shapes proven MISSED by
+//     earlier collectors — a field init `&BridgeMessage{internalLifecycle:
+//     true}`, the whole-struct overwrite `*msg = BridgeMessage{
+//     internalLifecycle: true}`, and a positional BridgeMessage literal
+//     setting the trailing flag field; elided-type literals are a declared
+//     boundary backstopped at runtime by the P2-1 re-binding; the
 //     collector itself is unit-tested against hand-built AST samples in
 //     TestGHSA_GMM8_GuardCollectorCatchesLiteralForgeries).
 //
@@ -775,13 +808,14 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 		t.Errorf("expected exactly 1 internalLifecycle assignment site (submitMessageWithLane), found %d: %v",
 			len(flagAssignSites), flagAssignSites)
 	}
-	// R2 follow-up (P3): NO production site may construct the lane flag
-	// through a composite-literal field key — that covers both forgery
-	// shapes proven MISSED by the earlier collector:
-	//   &BridgeMessage{internalLifecycle: true}          (field init)
-	//   *msg = BridgeMessage{internalLifecycle: true}    (whole-struct overwrite)
+	// R2+R3 follow-up (P3): NO production site may construct the lane flag
+	// through a composite literal — keyed or positional (guard scope and
+	// elided-type boundary are documented on scanNode's CompositeLit case):
+	//   &BridgeMessage{internalLifecycle: true}          (field init, R2)
+	//   *msg = BridgeMessage{internalLifecycle: true}    (whole-struct overwrite, R2)
+	//   BridgeMessage{v1, ..., vN, true}                 (positional, R3)
 	if len(scan.FlagLitSites) != 0 {
-		t.Errorf("internalLifecycle composite-literal keys found (forge-the-lane vector):\n%v", scan.FlagLitSites)
+		t.Errorf("internalLifecycle composite-literal constructions found (forge-the-lane vector):\n%v", scan.FlagLitSites)
 	}
 	if len(apiReferences) != 0 {
 		t.Errorf("bridge_api.go must not reference the internal lifecycle lane; found:\n%s",
@@ -1129,6 +1163,47 @@ func f(m *other) {
 }
 `,
 			wantCaught: true,
+		},
+		{
+			// R3 shape: POSITIONAL BridgeMessage literal — internalLifecycle
+			// is the struct's last field, so a trailing positional value
+			// sets it without any key. Syntax-only parse (no type-check)
+			// is sufficient: the collector is purely syntactic.
+			name: "positional literal, package level",
+			code: `package p
+var _ = BridgeMessage{"id", true}
+`,
+			wantCaught: true,
+		},
+		{
+			// R3 shape via whole-struct overwrite with positional values.
+			name: "positional literal, whole-struct overwrite",
+			code: `package p
+func f(msg *BridgeMessage) {
+	*msg = BridgeMessage{"a", true}
+}
+`,
+			wantCaught: true,
+		},
+		{
+			// Declared boundary: elided-type literal inside a typed slice —
+			// the inner CompositeLit has Type == nil and is NOT flagged at
+			// the syntax level; runtime P2-1 re-binding is the backstop.
+			name: "elided-type literal (declared boundary)",
+			code: `package p
+var _ = []*BridgeMessage{{"a", true}}
+`,
+			wantCaught: false,
+		},
+		{
+			// Negative control: positional literal of a DIFFERENT type —
+			// the positional rule is scoped to BridgeMessage-typed
+			// literals only.
+			name: "positional literal of another type",
+			code: `package p
+var _ = other{"a", "b"}
+`,
+			wantCaught: false,
 		},
 	}
 
