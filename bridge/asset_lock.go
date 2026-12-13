@@ -818,12 +818,19 @@ func (alm *AssetLockManager) MintAsset(ctx context.Context, lockID string) error
 	}
 
 	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane.
-	// The message is unsigned by construction (there is no external signer
-	// for a state-machine-internal mint instruction); the lane replaces
+	// The message is UNSIGNED AT SUBMISSION — the lane's authorization
+	// derives from the lock state machine's pre-gates (status + confirmation
+	// depth + Merkle proof), not from a signature; the lane replaces
 	// verifyQuantumSignature with the strict invariant set (type/ID
 	// whitelist + lock-evidence binding) and full audit/metrics. External
 	// data cannot reach this unexported lane — see the design comment on
 	// submitInternalLifecycleMessage and the AST call-graph guard test.
+	// NOTE (downstream signing): after the lane accepts the message, the
+	// source-adapter submission step (quantaureum_adapter.go SubmitMessage)
+	// may attach the node's own validator-key signature to the stored
+	// message; on a node with no configured validator key that step fails
+	// and the lock is marked Failed — an availability limitation unchanged
+	// by this fix.
 	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "mint")); err != nil {
 		// BRIDGE-R13-H02: Mark the lock as Failed so RefundFailedLock
 		// can release the stuck source-chain funds. Previously the lock
@@ -1360,8 +1367,11 @@ func (alm *AssetLockManager) markLockFailed(lock *AssetLock, reason string) {
 // the owner. It can ONLY be called on locks in LockStatusFailed.
 //
 // This is the legacy/internal entry point with NO authorization check.
-// It is used by the timeout watcher and unit tests. External callers
-// (RPC, governance) must use RefundFailedLockAuthorized instead.
+// It is used by the authorized wrapper RefundFailedLockAuthorized, by
+// RefundFailedLockWithBurnProof (after the burn-proof checks), and by
+// same-package tests. The timeout watcher does NOT call this method —
+// it only marks stale locks Failed (scanStaleLocks); refunds are
+// operator-driven through the authorized entry points.
 //
 // BRIDGE-R15-CRIT-001 (2026-07-22): renamed from RefundFailedLock to
 // refundFailedLockLegacy. The exported RefundFailedLock is now a wrapper
@@ -1419,10 +1429,12 @@ func (alm *AssetLockManager) refundFailedLockLegacy(ctx context.Context, lockID 
 	// Minted requires a verified BurnProof before the refund may proceed.
 	// Without a burn proof, refunding the source-chain lock would create a
 	// double-spend: the user keeps the wrapped asset on the target chain AND
-	// gets the original asset back on the source chain. The legacy/internal
-	// path (timeout watcher, HandlePendingMessageEviction) does NOT supply a
-	// burn proof, so it is fail-closed for Minted locks. Operators must use
-	// RefundFailedLockWithBurnProof to supply the on-chain burn evidence.
+	// gets the original asset back on the source chain. Neither the timeout
+	// watcher nor HandlePendingMessageEviction performs a refund at all —
+	// they only mark locks Failed — so every refund on this legacy path
+	// arrives via the authorized entry points; without a burn proof
+	// (RefundFailedLockWithBurnProof) the Minted-lock refund below is
+	// fail-closed.
 	// AUDIT N-17 (2026-11-06): the mint evidence must be structural. The old
 	// condition relied solely on the human-readable FailedReason, so any
 	// failure path that rendered the status numerically (notably the timeout
@@ -1489,8 +1501,10 @@ func (alm *AssetLockManager) refundFailedLockLegacy(ctx context.Context, lockID 
 //   - External callers (RPC, governance) MUST use RefundFailedLockAuthorized,
 //     which enforces the authorizedOperators whitelist and fails closed
 //     when no operators are configured.
-//   - Internal callers (timeout watcher) and same-package tests use the
-//     unexported refundFailedLockLegacy directly.
+//   - The authorized wrappers (RefundFailedLockAuthorized,
+//     RefundFailedLockWithBurnProof) and same-package tests delegate to the
+//     unexported refundFailedLockLegacy; the timeout watcher never refunds —
+//     it only marks stale locks Failed.
 //
 // (Function body intentionally removed — see git history for the original
 // implementation if needed for forensic analysis.)

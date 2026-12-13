@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -577,7 +578,12 @@ func TestGHSA_GMM8_ProductionAdapterLaneGates(t *testing.T) {
 //     MintAsset / BurnAsset / UnlockAsset / refundFailedLockLegacy;
 //   - armInternalLifecycleLane is called from anything other than
 //     NewAssetLockManager;
-//   - the HTTP API surface (bridge_api.go) references the lane at all.
+//   - the HTTP API surface (bridge_api.go) references the lane at all;
+//   - the internalLifecycle lane flag is assigned anywhere other than
+//     submitMessageWithLane (R1 follow-up P3-1: this closes the blind
+//     spots of the original FuncDecl-only walk — package-level FuncLit
+//     initializers are scanned separately and any lane call or lane-flag
+//     assignment inside them is a violation).
 //
 // A future in-package caller outside the allowlist trips this test, keeping
 // the "external data cannot reach the internal lane" red line enforced by
@@ -601,7 +607,12 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 
 	submitCallers := map[string]string{} // caller func -> file
 	armCallers := map[string]string{}    // caller func -> file
-	apiReferences := []string{}          // file:line of lane refs in bridge_api.go
+	// flagAssignSites records every function that ASSIGNS the unexported
+	// internalLifecycle lane flag. Only submitMessageWithLane may set it
+	// (at submission, from the call-path-selected lane); any other site is
+	// a forge-the-lane vector.
+	flagAssignSites := map[string]string{}
+	apiReferences := []string{} // file:line of lane refs in bridge_api.go
 
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
@@ -631,32 +642,61 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse %s: %v", path, err)
 		}
+
+		// Guarded call / flag-assignment collector. A call or an assignment
+		// inside a FuncLit nested in a package-level GenDecl (var x = func()
+		// { ... }()) escapes the FuncDecl walk below — R1 follow-up P3-1 —
+		// so package-level value specs get their own pass and are always a
+		// violation when they touch the lane.
+		recordCall := func(callee, caller string) {
+			switch callee {
+			case "submitInternalLifecycleMessage":
+				submitCallers[caller] = path
+			case "armInternalLifecycleLane":
+				armCallers[caller] = path
+			}
+		}
+		collectFromNode := func(caller string, n ast.Node) {
+			ast.Inspect(n, func(inner ast.Node) bool {
+				switch v := inner.(type) {
+				case *ast.CallExpr:
+					switch sel := v.Fun.(type) {
+					case *ast.SelectorExpr:
+						recordCall(sel.Sel.Name, caller)
+					case *ast.Ident:
+						recordCall(sel.Name, caller)
+					}
+				case *ast.AssignStmt:
+					for _, lhs := range v.Lhs {
+						if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "internalLifecycle" {
+							flagAssignSites[caller] = path
+						}
+					}
+				}
+				return true
+			})
+		}
+
 		for _, decl := range file.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok {
+				// Package-level FuncLits (var x = func() { ... }()): any
+				// lane call or lane-flag assignment there is a violation.
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, val := range vs.Values {
+						collectFromNode("<pkg-level-funclit>", val)
+					}
+				}
+				continue
+			}
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Body == nil {
 				continue
 			}
-			caller := fn.Name.Name
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				var callee string
-				switch sel := call.Fun.(type) {
-				case *ast.SelectorExpr:
-					callee = sel.Sel.Name
-				case *ast.Ident:
-					callee = sel.Name
-				}
-				switch callee {
-				case "submitInternalLifecycleMessage":
-					submitCallers[caller] = path
-				case "armInternalLifecycleLane":
-					armCallers[caller] = path
-				}
-				return true
-			})
+			collectFromNode(fn.Name.Name, fn.Body)
 		}
 	}
 
@@ -674,6 +714,18 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 		if !allowedArm[caller] {
 			t.Errorf("armInternalLifecycleLane called from %s (%s): only NewAssetLockManager may arm the lane", caller, file)
 		}
+	}
+	// The lane flag may only be set by the submission pipeline itself; any
+	// other assignment site (including package-level FuncLits) is a way to
+	// forge the lane and must fail this guard.
+	for caller, file := range flagAssignSites {
+		if caller != "submitMessageWithLane" {
+			t.Errorf("internalLifecycle flag assigned in %s (%s): only submitMessageWithLane may set the lane flag", caller, file)
+		}
+	}
+	if len(flagAssignSites) != 1 {
+		t.Errorf("expected exactly 1 internalLifecycle assignment site (submitMessageWithLane), found %d: %v",
+			len(flagAssignSites), flagAssignSites)
 	}
 	if len(apiReferences) != 0 {
 		t.Errorf("bridge_api.go must not reference the internal lifecycle lane; found:\n%s",
@@ -883,5 +935,76 @@ func TestGHSA_GMM8_PendingEvictionHookRunsAfterUnlock(t *testing.T) {
 	got, ok := alm.GetLock(lock.ID)
 	if !ok || got.Status != LockStatusFailed {
 		t.Fatalf("lock should be Failed after pending-message eviction, got %+v (ok=%v)", got, ok)
+	}
+}
+
+// TestGHSA_GMM8_RestartReloadsFlaglessAndFailsClosed covers the R1
+// follow-up P3-3 (design-claimed, now tested): the lane flag is unexported
+// and has no JSON tag, so a message persisted via SaveMessage and reloaded
+// via LoadMessagesByStatus comes back WITHOUT the internalLifecycle flag;
+// feeding it to ProcessMessage must fail closed at the external-lane gates
+// (source BlockNumber == 0 → confirmation-depth rejection), never execute.
+func TestGHSA_GMM8_RestartReloadsFlaglessAndFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "bridge-msgs.db")
+
+	// Phase 1: submit an internal-lane message with a persistent store.
+	cfg := DefaultBridgeConfig()
+	cfg.ConfirmationsRequired = 0
+	b := NewQuantumBridge(cfg).(*QuantumBridge)
+	store, err := NewBoltMessageStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewBoltMessageStore: %v", err)
+	}
+	b.SetStore(store)
+	b.adapters["source-chain"] = &trackingAdapter{chainID: "source-chain"}
+	b.adapters["target-chain"] = &trackingAdapter{chainID: "target-chain"}
+	alm := NewAssetLockManager(b, types.Address{})
+	insertLockedLock(alm, "lock-restart", "source-chain", "target-chain")
+	if err := alm.MintAsset(ctx, "lock-restart"); err != nil {
+		t.Fatalf("MintAsset failed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store close: %v", err)
+	}
+	b.Stop(ctx)
+
+	// Phase 2: reopen the store and reload — the flag must be gone.
+	store2, err := NewBoltMessageStore(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = store2.Close() }()
+	reloaded, err := store2.LoadMessagesByStatus(ctx, MessageStatusPending)
+	if err != nil {
+		t.Fatalf("LoadMessagesByStatus: %v", err)
+	}
+	var mint *BridgeMessage
+	for _, m := range reloaded {
+		if m.ID == "lock-restart-mint" {
+			mint = m
+		}
+	}
+	if mint == nil {
+		t.Fatalf("mint message not found among %d reloaded PENDING messages", len(reloaded))
+	}
+	if mint.internalLifecycle {
+		t.Fatal("reloaded message must NOT carry the internalLifecycle flag (unexported, not persisted)")
+	}
+
+	// Phase 3: feeding the flagless reloaded message to ProcessMessage must
+	// fail closed at the external-lane confirmation-depth gate (no source
+	// block number on a lifecycle message), never execute.
+	cfg2 := DefaultBridgeConfig()
+	cfg2.ConfirmationsRequired = 0
+	b2 := NewQuantumBridge(cfg2).(*QuantumBridge)
+	defer b2.Stop(ctx)
+	b2.adapters["source-chain"] = &trackingAdapter{chainID: "source-chain"}
+	b2.adapters["target-chain"] = &trackingAdapter{chainID: "target-chain"}
+
+	if err := b2.ProcessMessage(ctx, mint); err == nil {
+		t.Fatal("flagless reloaded lifecycle message must be rejected by ProcessMessage (fail-closed on restart)")
+	} else if !strings.Contains(err.Error(), "no source block number") {
+		t.Fatalf("expected confirmation-depth rejection, got: %v", err)
 	}
 }

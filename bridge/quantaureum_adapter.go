@@ -689,7 +689,7 @@ func (q *QuantaureumChainAdapter) SignMessage(ctx context.Context, msg *BridgeMe
 // (not optional) and bound to the message ID.
 func (q *QuantaureumChainAdapter) VerifyMessage(ctx context.Context, msg *BridgeMessage) (bool, error) {
 	// GHSA-gmm8-xh55-8xj8 (QNT-04): internal-lane (AssetLock lifecycle)
-	// messages are unsigned by construction — their authority is the lock
+	// messages are UNSIGNED AT SUBMISSION — their authority is the lock
 	// state machine's pre-gates enforced at the internal submission lane
 	// (see QuantumBridge.submitInternalLifecycleMessage). The lane flag is
 	// unexported and settable only by that lane at submission, so externally

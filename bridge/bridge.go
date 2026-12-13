@@ -1982,6 +1982,15 @@ func (q *QuantumBridge) SubmitMessage(ctx context.Context, msg *BridgeMessage) e
 // machine itself, so the lane replaces signature verification with strict
 // invariants (evidence binding below) plus audit logging and metrics.
 //
+// DOWNSTREAM SIGNING NOTE (QNT-04 R1 follow-up, honesty fix): "unsigned"
+// here means unsigned at submission — the lane's authorization does not
+// depend on a signature. After the lane accepts a message, the
+// source-adapter submission step (quantaureum_adapter.go SubmitMessage)
+// may attach the node's own validator-key signature to the stored message;
+// on a node with no configured validator key that adapter step fails and
+// the lock is marked Failed. That is an availability limitation unchanged
+// by this fix, not a security property of the lane.
+//
 // The lane is armed only by NewAssetLockManager (armInternalLifecycleLane);
 // on a bridge without an AssetLockManager every internal-lane submission is
 // rejected (fail-closed). Every invariant failure returns an error AND
