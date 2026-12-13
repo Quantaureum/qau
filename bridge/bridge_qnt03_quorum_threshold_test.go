@@ -621,3 +621,168 @@ func TestQNT03_R2_FallbackQuorumWithoutSet(t *testing.T) {
 		t.Fatalf("GetAggregatedSignatureForHash at fallback quorum: %v", err)
 	}
 }
+
+// TestQNT03_R3_HeartbeatDeactivationExcludedFromQuorum is the R2-F2
+// regression: heartbeat-driven deactivation (checkValidatorHealth) must
+// immediately exclude the deactivated member's stored signatures from
+// the quorum count, without touching the threshold, and the message must
+// remain completable by remaining active members (not over-rejecting).
+func TestQNT03_R3_HeartbeatDeactivationExcludedFromQuorum(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 2, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	vals := qnt03Validators(3)
+	qnt03SeedSet(t, vs, vals)
+
+	const msgID = "qnt03-r3-heartbeat"
+	msgHash := []byte("qnt03-r3-heartbeat-hash")
+	for i := 0; i < 2; i++ {
+		if err := sa.AddSignature(msgID, msgHash, vals[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("pre-heartbeat: 2 active-member signatures should meet threshold 2")
+	}
+
+	// Simulate heartbeat staleness for vals[0] and run the health check.
+	vn.mu.Lock()
+	vals[0].LastSeen = time.Now().Unix() - 301
+	vn.mu.Unlock()
+	vn.checkValidatorHealth()
+
+	v, ok := vs.GetValidator(vals[0].Address)
+	if !ok || v.Active {
+		t.Fatal("heartbeat must deactivate the stale validator")
+	}
+	if v.MissedCount != 1 {
+		t.Fatalf("MissedCount = %d, want 1", v.MissedCount)
+	}
+
+	// The deactivated member's stored signature loses quorum credit
+	// immediately (intersection counting over Active members).
+	if sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("R2-F2: deactivated member's signature must not count toward quorum")
+	}
+	if got := sa.Threshold(); got != 2 {
+		t.Fatalf("threshold = %d, want 2 (heartbeat must not move the threshold)", got)
+	}
+
+	// Remaining active member + fresh signature from another active
+	// member complete the message (not over-rejecting).
+	if err := sa.AddSignature(msgID, msgHash, vals[2].Address, []byte{3}); err != nil {
+		t.Fatalf("AddSignature[2]: %v", err)
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("2 active-member signatures should meet threshold 2 after heartbeat")
+	}
+}
+
+// TestQNT03_R3_HeartbeatVsQuorumConcurrent is the R2-F2 concurrency
+// pressure test: heartbeat deactivation (DeactivateStale under vs.mu) and
+// epoch re-activation (SyncFromQPOS) run concurrently with quorum readers
+// (HasQuorumForHash / Threshold / ActiveQuorumState).
+//
+// Limitation: this host has no gcc, so `go test -race` cannot run locally
+// (CGO unavailable). This test is a deadlock/torn-state smoke test, NOT a
+// substitute for the race detector; the authoritative TSan run belongs to
+// the CI Linux pipeline. Sound post-quiesce invariants are asserted after
+// the writers stop.
+func TestQNT03_R3_HeartbeatVsQuorumConcurrent(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 2, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	const totalValidators = 4
+	all := qnt03Validators(totalValidators)
+	qnt03SeedSet(t, vs, all)
+
+	const msgID = "qnt03-r3-race"
+	msgHash := []byte("qnt03-r3-race-hash")
+	// Two signatures from members that the heartbeat writer will keep
+	// deactivating and the re-activation sync keeps restoring.
+	for i := 0; i < 2; i++ {
+		if err := sa.AddSignature(msgID, msgHash, all[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+
+	const rounds = 300
+	const readerCount = 4
+
+	// Fresh source objects for re-activation: AddValidator stores the
+	// seeded pointers themselves, so syncing with `all` would compare the
+	// stored objects against themselves (a no-op that could never clear a
+	// heartbeat deactivation). Production refreshes pass newly
+	// materialized BridgeValidator values from the QPOS query — `rejoin`
+	// models that.
+	rejoin := qnt03Validators(totalValidators)
+
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+
+	// Writer: alternates heartbeat deactivation of one member and epoch
+	// re-activation of the full set (mirroring production heartbeat +
+	// epoch sync interleave).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			vn.mu.Lock()
+			all[0].LastSeen = time.Now().Unix() - 301
+			vn.mu.Unlock()
+			vn.checkValidatorHealth()  // deactivates all[0] under vs.mu
+			vs.SyncFromQPOS(rejoin, 2) // re-activates everyone under vs.mu
+		}
+	}()
+
+	// Readers: hammer the quorum gates while membership flags flip.
+	for r := 0; r < readerCount; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 2000; i++ {
+				_ = sa.HasQuorumForHash(msgID, msgHash)
+				_ = sa.Threshold()
+				active, threshold := vs.ActiveQuorumState()
+				if threshold < 2 || len(active) > totalValidators {
+					// Torn/impossible snapshot (would indicate a gate
+					// read outside the vs.mu critical section).
+					panic("impossible quorum state observed")
+				}
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("heartbeat/quorum traffic did not settle within 30s (possible deadlock)")
+	}
+
+	// Post-quiesce exactness: a final re-activation sync makes all
+	// members active again, so the 2-signature message must meet the
+	// threshold; a final heartbeat pass with everyone stale must
+	// deactivate all members and revoke quorum credit.
+	vs.SyncFromQPOS(rejoin, 2)
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("post-quiesce: 2 active-member signatures should meet threshold 2")
+	}
+	vn.mu.Lock()
+	for _, v := range all {
+		v.LastSeen = time.Now().Unix() - 301
+	}
+	vn.mu.Unlock()
+	vn.checkValidatorHealth()
+	if sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("post-quiesce: fully deactivated set must yield zero quorum credit")
+	}
+	if _, threshold := vs.ActiveQuorumState(); threshold != 2 {
+		t.Fatalf("post-quiesce threshold = %d, want 2", threshold)
+	}
+}

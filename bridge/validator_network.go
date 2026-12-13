@@ -439,7 +439,7 @@ func NewSignatureAggregator(threshold int, verifier SignatureVerifier, validator
 	// NewValidatorSet / SetThreshold / SyncFromQPOS, so a standalone
 	// aggregator can never run with a quorum floor below 2. When a
 	// validatorSet is attached, the set's own clamped threshold takes
-	// precedence via effectiveThreshold regardless of this value.
+	// precedence via quorumState regardless of this value.
 	if threshold < 2 {
 		log.Printf("[bridge] WARN: NewSignatureAggregator threshold=%d < 2, clamping to 2 (BFT minimum)", threshold)
 		threshold = 2
@@ -937,6 +937,31 @@ func (vn *ValidatorNetwork) heartbeatLoop(ctx context.Context) {
 	}
 }
 
+// DeactivateStale deactivates members whose LastSeen timestamp is more
+// than timeout seconds before now, incrementing their MissedCount.
+// Returns the number of members deactivated.
+// GHSA-fxqx-j8qg-vjfp R2-F2 FIX (2026-12-14): the Active flag feeds the
+// bridge quorum decision (ActiveQuorumState reads it under vs.mu.RLock),
+// so it must never be mutated outside vs.mu — the heartbeat previously
+// flipped Active under vn.mu only, a data race on the authorization
+// path. The walk-and-update runs under a single vs.mu write lock, which
+// also makes the map walk safe against concurrent SyncFromQPOS /
+// AddValidator mutations; the broader validator-field lock-discipline
+// refactor remains tracked as Q-F3/Q-F4.
+func (vs *ValidatorSet) DeactivateStale(now int64, timeout int64) int {
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
+	count := 0
+	for _, v := range vs.validators {
+		if v.Active && now-v.LastSeen > timeout {
+			v.Active = false
+			v.MissedCount++
+			count++
+		}
+	}
+	return count
+}
+
 func (vn *ValidatorNetwork) checkValidatorHealth() {
 	vn.mu.Lock()
 	defer vn.mu.Unlock()
@@ -944,11 +969,12 @@ func (vn *ValidatorNetwork) checkValidatorHealth() {
 	now := time.Now().Unix()
 	timeout := int64(300)
 
-	for _, v := range vn.validatorSet.validators {
-		if v.Active && now-v.LastSeen > timeout {
-			v.Active = false
-			v.MissedCount++
-		}
+	// GHSA-fxqx-j8qg-vjfp R2-F2 FIX: the Active mutation moved into
+	// ValidatorSet.DeactivateStale (vs.mu write lock). Lock order here is
+	// vn.mu → vs.mu; no path in the package acquires them in the reverse
+	// order, so the nesting is deadlock-free.
+	if vn.validatorSet != nil {
+		vn.validatorSet.DeactivateStale(now, timeout)
 	}
 }
 
