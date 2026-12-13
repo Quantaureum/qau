@@ -122,6 +122,9 @@ production topology.
 | `rpcEnabled`, `rpcAddr` | HTTP JSON-RPC listener. |
 | `wsEnabled`, `wsAddr` | WebSocket JSON-RPC listener. |
 | `allowedOrigins` | Explicit browser origins permitted for cross-origin access. |
+| `rpcAuthEnabled` | API-key authentication for JSON-RPC. Keep `true` unless the listener is loopback-only; with authentication disabled, admin-gated methods fail closed (VOXY-F3). |
+| `allowUnauthenticatedAdmin` | Development-only escape hatch that admits unauthenticated calls to admin-gated RPC methods while `rpcAuthEnabled` is `false`. Default `false`. **Forbidden on mainnet/production — the node refuses to start with this option on a production network.** Local development on loopback listeners only. |
+| `allowLegacyDefiSignatures` | Temporary compatibility window (VOXY-F2) that keeps accepting DeFi signatures over the old unseparated authorization strings while clients migrate to the pipe-delimited canonical format. Default `false`. Scheduled for removal; do not enable long-term. |
 | `healthEnabled`, `healthAddr` | Health listener. |
 | `metricsEnabled`, `metricsAddr`, `metricsPath` | Prometheus metrics listener. |
 | `logLevel`, `logFormat` | Logging level and output format. |

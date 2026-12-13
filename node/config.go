@@ -335,6 +335,26 @@ type Config struct {
 	// QAU_RPC_USER_ALLOWLIST (comma-separated). See node/rpc_user_allowlist.go.
 	RPCUserAllowlist []string `json:"rpcUserAllowlist"`
 
+	// AllowLegacyDefiSignatures temporarily re-enables verification of
+	// signatures over the LEGACY bare-concatenation DeFi authorization
+	// strings (no field separators; pre-VOXY-F2 client format). Default
+	// false: only the canonical pipe-delimited format (QAU-<method>|<chainID>|
+	// <user>|<nonce>|<field>|<field>|...) is accepted. Enable ONLY while old
+	// clients migrate; scheduled for removal together with the legacy path
+	// once the extension and mobile wallets construct canonical strings
+	// (no later than two protocol releases after VOXY-F2 ships). Do not
+	// enable on mainnet long-term.
+	AllowLegacyDefiSignatures bool `json:"allowLegacyDefiSignatures,omitempty"`
+
+	// AllowUnauthenticatedAdmin (VOXY-F3, 2026-12-12) explicitly admits
+	// unauthenticated calls to admin-gated RPC methods when
+	// rpcAuthEnabled=false. Default false: with authentication disabled,
+	// admin methods fail closed with the same error as an authentication
+	// failure. LOCAL DEVELOPMENT ONLY — the node refuses to start with
+	// this option on production networks (mainnet). Never set it on
+	// testnet or any network-exposed listener.
+	AllowUnauthenticatedAdmin bool `json:"allowUnauthenticatedAdmin,omitempty"`
+
 	// CORS
 	AllowedOrigins []string `json:"allowedOrigins"` // audit-fix L-1: restrict CORS origins (empty = no CORS)
 

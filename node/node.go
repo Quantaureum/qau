@@ -671,6 +671,14 @@ type Node struct {
 	// block instead of re-entering snap.
 	forceFullSyncAfterStateReset bool
 
+	// VOXY-R2-LENIENT-BOOT: counts boot-time provenance reconciliation
+	// drifts (persisted root != anchor header root at the committed height)
+	// that were tolerated because StateRootLenient is on. The runtime
+	// analog is the syncer's stateRootMismatches counter (R97g lenient
+	// posture). A nonzero value means this node booted on a state root the
+	// canonical chain never carried — observable via StateProvenanceDriftTotal.
+	stateProvenanceDriftTotal atomic.Uint64
+
 	// R79-STAKING-RESYNC (2026-08-28): blockInsertLoop skips the per-block
 	// staking sync while the syncer is active (see the `!IsSyncing()` guard),
 	// but nothing ever replayed those skipped blocks, so a stake/unstake tx
@@ -2280,9 +2288,26 @@ func (n *Node) initState() error {
 			} else if anchorBlk, anchorErr := n.blockStore.GetBlockByHeight(lch); anchorErr != nil || anchorBlk == nil || anchorBlk.Header == nil {
 				wipeReason = fmt.Sprintf("anchor block at the state's committed height %d is missing from the store", lch)
 			} else if anchorBlk.Header.StateRoot != n.stateDB.Root() {
-				stateRoot := n.stateDB.Root()
-				wipeReason = fmt.Sprintf("state root %x does not reproduce the canonical root %x carried by the anchor block at committed height %d",
-					stateRoot[:8], anchorBlk.Header.StateRoot[:8], lch)
+				persistedRoot := n.stateDB.Root()
+				driftDetail := fmt.Sprintf("state root %x does not reproduce the canonical root %x carried by the anchor block at committed height %d",
+					persistedRoot[:8], anchorBlk.Header.StateRoot[:8], lch)
+				if n.config.StateRootLenient {
+					// VOXY-R2-LENIENT-BOOT: the M4-class derivation drift is the
+					// same mismatch R97g already tolerates at runtime (the syncer
+					// logs and counts it instead of rejecting). Wiping here would
+					// contradict that posture: a lenient follower would destroy
+					// state it is otherwise allowed to keep following with. Under
+					// lenient mode this specific arm therefore keeps the state,
+					// records the drift loudly, and boots into the normal lenient
+					// runtime posture. The other arms above (no provenance,
+					// structurally unprovable height, missing anchor block) are
+					// alien-state shapes, not derivation drift, and still wipe;
+					// strict nodes (StateRootLenient=false) keep the wipe here.
+					nodeLog.Error("initState: [VOXY-R2-LENIENT-BOOT] persisted state fails provenance reconciliation (%s) — StateRootLenient is on: keeping the drifted state and booting into the lenient runtime posture (drift counted, not wiped; strict mode still wipes)", driftDetail)
+					n.stateProvenanceDriftTotal.Add(1)
+				} else {
+					wipeReason = driftDetail
+				}
 			}
 		}
 		if wipeReason != "" {
@@ -2636,6 +2661,10 @@ func (n *Node) initConsensus() error {
 	// Initialize governance manager
 	n.governanceManager = economics.NewGovernanceManager(nil)
 	n.governanceManager.SetStakeQuerier(&stakeQuerierAdapter{sm: n.stakingManager})
+	// VOXY-F1 FIX (2026-12-12): quorum denominators are computed from the
+	// on-chain total-stake aggregate; client-supplied totalVotePower values
+	// are ignored (see economics.SetTotalStakeQuerier).
+	n.governanceManager.SetTotalStakeQuerier(&totalStakeQuerierAdapter{sm: n.stakingManager})
 	n.governanceManager.InitializeParameters(economics.DefaultGovernanceParameters())
 	// Set data directory for persistence (proposals survive restart)
 	govDataDir := filepath.Join(n.config.DataDir, "governance")
@@ -3538,6 +3567,13 @@ func (n *Node) initRPC() (retErr error) {
 		// ("QAU-<method>|<chainID>|..."). NewDeFiAPI leaves chainID=0, so
 		// without this the cross-chain replay domain separator is inert.
 		defiAPI.SetChainID(n.chainID)
+		// VOXY-F2 (2026-12-12): legacy bare-concatenation DeFi signatures are
+		// rejected by default. Operators may open the compatibility window
+		// explicitly while old clients migrate (allowLegacyDefiSignatures).
+		if n.config.AllowLegacyDefiSignatures {
+			defiAPI.SetAllowLegacyDeFiSignatures(true)
+			nodeLog.Warn("allowLegacyDefiSignatures is ENABLED: legacy bare-concatenation DeFi signatures are accepted (compatibility window; scheduled for removal)")
+		}
 		// R74-STAKE-ALLOWLIST: apply the same policy as the staking API. This
 		// used to be SetEnforceAdminAuth(true) in production with no allowlist
 		// ever configured — an empty list under enforcement is fail-closed, so
@@ -4085,12 +4121,24 @@ func (n *Node) initRPC() (retErr error) {
 		rateLimiter.Start()
 		n.rpcServer.SetRateLimiter(rateLimiter)
 	} else if n.config.DevMode || !n.config.RPCAuthEnabled {
-		authCfg := &rpc.AuthConfig{Enabled: false}
+		// VOXY-F3 FIX (2026-12-12): the disabled-auth admin gate now fails
+		// closed (rpc.ValidateAdminRequest returns ErrAuthRequired unless
+		// the explicit allow_unauthenticated_admin opt-in is set). The
+		// opt-in is refused on production networks (mainnet) at startup —
+		// fail-closed rather than warning-only, mirroring the
+		// rpcForceDisableWithRemoteAccess policy above.
+		if err := validateAdminBypassPolicy(n.config.AllowUnauthenticatedAdmin, n.chainID); err != nil {
+			return err
+		}
+		authCfg := &rpc.AuthConfig{
+			Enabled:                   false,
+			AllowUnauthenticatedAdmin: n.config.AllowUnauthenticatedAdmin,
+		}
 		n.authManager = rpc.NewAuthManager(authCfg)
 		if n.config.DevMode {
 			nodeLog.Info("Dev mode: authentication and rate limiting disabled (localhost RPC only)")
 		} else {
-			nodeLog.Warn("RPC auth disabled by config (rpcAuthEnabled=false) — only safe for localhost RPC")
+			nodeLog.Warn("RPC auth disabled by config (rpcAuthEnabled=false) — admin-gated methods fail closed unless allowUnauthenticatedAdmin is set (local development only)")
 		}
 	} else {
 		n.authManager = newAuthMgr()
@@ -7182,6 +7230,15 @@ func (n *Node) initBridgeHeaderVerifier(qb *bridge.QuantumBridge) error {
 //
 // This method is called from processEpochBoundary in block_producer.go.
 // It is safe to call when the bridge is disabled (no-op).
+//
+// VOXY-F4 FIX (2026-12-12): the early-return paths below are FAIL-SAFE but
+// no longer silent. When the QPOS validator-set query fails or yields no
+// active validators, the bridge trust set is RETAINED from the last
+// successful sync (never reset on a query error — that could drop
+// legitimate validators from arbitration mid-epoch), but the failure is
+// recorded: ERROR-level audit log + the consecutive-failure counter
+// (qau_bridge_validator_refresh_failures gauge). A successful refresh
+// resets the counter.
 func (n *Node) RefreshBridgeValidators() {
 	if n.bridge == nil {
 		return
@@ -7190,12 +7247,19 @@ func (n *Node) RefreshBridgeValidators() {
 	if !ok {
 		return
 	}
+	refreshGuard := newBridgeRefreshGuard(qb.Metrics())
 	if n.validatorManager == nil {
+		refreshGuard.recordFailure("validator manager is nil")
 		return
 	}
 
 	vmVS, err := n.validatorManager.GetValidatorSet()
-	if err != nil || vmVS == nil || vmVS.ValidatorCount() == 0 {
+	if err != nil {
+		refreshGuard.recordFailure(fmt.Sprintf("validator set query failed: %v", err))
+		return
+	}
+	if vmVS == nil || vmVS.ValidatorCount() == 0 {
+		refreshGuard.recordFailure("validator set is nil or empty")
 		return
 	}
 
@@ -7213,6 +7277,7 @@ func (n *Node) RefreshBridgeValidators() {
 		})
 	}
 	if len(entries) == 0 {
+		refreshGuard.recordFailure("no active validators with public keys")
 		return
 	}
 
@@ -7227,6 +7292,10 @@ func (n *Node) RefreshBridgeValidators() {
 		nodeLog.Info("Bridge validator set refreshed: added=%d updated=%d deactivated=%d threshold=%d",
 			result.Added, result.Updated, result.Deactivated, result.Threshold)
 	}
+	// VOXY-F4: a completed refresh resets the consecutive-failure counter
+	// (SyncFromQPOS result is best-effort; reaching this point means the
+	// QPOS set was queried and translated successfully).
+	refreshGuard.recordSuccess()
 }
 
 // injectBridgeTrustedKeys decodes hex-encoded trusted public keys from config
@@ -11626,6 +11695,29 @@ func (a *stakeQuerierAdapter) GetStakeAmountAtHeight(addr types.Address, height 
 		return big.NewInt(0), nil
 	}
 	return new(big.Int).Set(info.Amount), nil
+}
+
+// totalStakeQuerierAdapter adapts StakingManager to the economics
+// TotalStakeQuerier interface.
+//
+// VOXY-F1 FIX (2026-12-12): governance quorum denominators are computed
+// from this on-chain aggregate instead of the client-supplied
+// totalVotePower request field. The aggregate is the same value the
+// staking module maintains from chain transactions, so every node
+// replaying the same chain derives the same denominator.
+type totalStakeQuerierAdapter struct {
+	sm *economics.StakingManager
+}
+
+// GetTotalStaked implements economics.TotalStakeQuerier. A nil aggregate
+// from the staking manager is treated as a query failure so governance
+// fails closed instead of snapshotting an unusable denominator.
+func (a *totalStakeQuerierAdapter) GetTotalStaked() (*big.Int, error) {
+	total := a.sm.GetTotalStaked()
+	if total == nil || total.Sign() < 0 {
+		return nil, errors.New("staking manager returned no usable total staked aggregate")
+	}
+	return new(big.Int).Set(total), nil
 }
 
 // multisigWalletLookupAdapter wraps *multisig.MultisigStateStore and implements

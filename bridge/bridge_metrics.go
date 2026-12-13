@@ -88,6 +88,15 @@ type BridgeMetrics struct {
 	// network, 0 when disconnected. The alert rule fires when value = 1
 	// (i.e., disconnected).
 	RelayerConnected prometheus.Gauge
+
+	// VOXY-F4 (2026-12-12): consecutive bridge validator-set refresh
+	// failures (node.RefreshBridgeValidators). A persistently nonzero value
+	// means the arbitration trust set is FROZEN on the last successfully
+	// synced QPOS set — new validators cannot sign and jailed validators
+	// may still be trusted. Retaining the trust set + exposing the
+	// staleness is deliberately fail-safe (no trust-set reset on refresh
+	// errors).
+	ValidatorRefreshFailures prometheus.Gauge
 }
 
 // NewBridgeMetrics returns the process-wide singleton BridgeMetrics,
@@ -190,6 +199,13 @@ func NewBridgeMetrics() *BridgeMetrics {
 				Subsystem: metricsSubsystem,
 				Name:      "relayer_connected",
 				Help:      "Whether the bridge relayer is connected (1=connected, 0=disconnected).",
+			}),
+
+			ValidatorRefreshFailures: promauto.NewGauge(prometheus.GaugeOpts{
+				Namespace: metricsNamespace,
+				Subsystem: metricsSubsystem,
+				Name:      "validator_refresh_failures",
+				Help:      "Consecutive bridge validator-set refresh failures. Nonzero means the arbitration trust set is frozen on the last successfully synced QPOS set.",
 			}),
 		}
 	})
@@ -305,6 +321,19 @@ func (m *BridgeMetrics) SetActiveValidators(count int) {
 		return
 	}
 	m.ActiveValidators.Set(float64(count))
+}
+
+// SetValidatorRefreshFailures records the number of consecutive bridge
+// validator-set refresh failures (VOXY-F4, 2026-12-12). Called from
+// node.RefreshBridgeValidators: incremented on every failed refresh attempt
+// (query error, empty validator set) and reset to 0 on success. A nonzero
+// value means the arbitration trust set is retained from the last
+// successful sync — staleness is observable without failing open.
+func (m *BridgeMetrics) SetValidatorRefreshFailures(count uint64) {
+	if m == nil {
+		return
+	}
+	m.ValidatorRefreshFailures.Set(float64(count))
 }
 
 // SetL1AnchorLag records the number of L1 blocks elapsed since the last

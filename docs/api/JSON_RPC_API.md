@@ -42,6 +42,15 @@ rejected instead of being served unauthenticated. Rate limiting is on by default
 (1000 requests/s globally, 100 requests/s per IP, burst 50) with stricter per-method
 limits for expensive or key-handling methods; see `rpc/ratelimit.go`.
 
+**Admin methods fail closed when RPC authentication is disabled (VOXY-F3).** On a
+node running with `rpcAuthEnabled=false`, admin-gated methods return the same
+error as an authentication failure (`authentication required`) — responses do not
+reveal whether authentication is off or the credentials were wrong, and admin
+methods are never served unauthenticated by default. The explicit
+`allowUnauthenticatedAdmin` node config option (default `false`) restores
+unauthenticated admin access for local development on loopback listeners; the
+node refuses to start with it on production (mainnet) networks.
+
 ## Namespaces
 
 | Namespace | Methods | Admin-gated |
@@ -363,6 +372,30 @@ enforced in code and pinned by tests.
   without storage keys are served normally.
 - **Serialization of Verkle proofs is versioned.** Proof blobs carry an explicit wire
   version so a decoder cannot silently mis-read a future format.
+- **Governance quorum denominators are server-computed (VOXY-F1).** The
+  `totalVotePower` field of `qau_createProposal` and `qau_finalizeProposal` is
+  deprecated and ignored for quorum accounting: it stays part of the signed
+  payload so existing clients keep verifying, but the node computes the
+  denominator from its on-chain total-stake aggregate and stores that as the
+  proposal snapshot. Callers may stop sending the field; it will be removed
+  from the signed payload in a future release. A proposal whose denominator
+  cannot be computed server-side fails closed instead of accepting a
+  client-supplied value.
+- **DeFi signatures bind pipe-delimited authorization strings (VOXY-F2).**
+  All state-mutating DeFi methods (`qau_addLiquidity`, `qau_removeLiquidity`,
+  `qau_swap`, `qau_supply`, `qau_withdraw`, `qau_borrow`, `qau_repay`,
+  `qau_liquidate`, `qau_stakeFarm`, `qau_unstakeFarm`, `qau_harvestFarm`)
+  verify the Dilithium3 signature over the canonical format
+  `QAU-<method>|<chainID>|<user>|<nonce>|<field>|<field>|...` where the
+  trailing fields are the method's operation parameters joined with `|`
+  (optional slippage bounds contribute an empty field when absent).
+  Signatures over the old bare-concatenation strings (no separators) are
+  rejected by default; operators may temporarily set
+  `allowLegacyDefiSignatures=true` in the node config while old clients
+  migrate — that switch and the legacy path are scheduled for removal once
+  the extension and mobile wallets emit the canonical format. Client
+  wallets MUST be updated to build the same pipe-delimited string before
+  signing.
 
 ## Admin whitelist without a handler
 

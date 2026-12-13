@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -38,6 +39,17 @@ type DeFiAPI struct {
 	// admin addresses are configured. When false (default, test/dev mode), the
 	// allowlist is optional (backward-compatible).
 	enforceAdminAuth bool
+
+	// VOXY-F2 (2026-12-12): compatibility window for signatures over the
+	// LEGACY bare-concatenation authorization strings (no field separators).
+	// Default false — only the canonical pipe-delimited format
+	// (defiAuthParams) is accepted. Operators may temporarily set
+	// allowLegacyDefiSignatures=true in the node config while old clients
+	// migrate. RETIREMENT PLAN: this switch and the legacy verification path
+	// are scheduled for removal once all first-party clients (extension,
+	// mobile) construct canonical strings — no later than two protocol
+	// releases after this fix ships. Do not enable on mainnet long-term.
+	allowLegacyDeFiSignatures bool
 }
 
 // NewDeFiAPI creates a new DeFi API
@@ -158,6 +170,62 @@ func (api *DeFiAPI) RegisterHandlers(server *Server) {
 	api.RegisterDeFiHandlers(server)
 }
 
+// errDefiSignatureMismatch is the internal sentinel for "the Dilithium3
+// signature does not verify against the presented authorization string".
+// verifyDeFiSignatureCompat uses it to distinguish a format mismatch (safe
+// to retry against the legacy format while the compatibility window is
+// open) from replay-reservation or deadline errors (never retried). The
+// client-facing error text stays "signature verification failed".
+var errDefiSignatureMismatch = errors.New("signature verification failed")
+
+// defiAuthParams builds the CANONICAL DeFi authorization string:
+// pipe-delimited fields, mirroring the governance-side R37-P3-37 format.
+//
+// VOXY-F2 (2026-12-12): all DeFi authorization strings are built by THIS
+// constructor and no other. Client-side signing documentation and the
+// node-side verification share the same field order and the same
+// delimiter, so a signature can no longer correspond to several field
+// splits of one bare-concatenated byte string (the reported defect).
+//
+// The full signed message is:
+//
+//	"QAU-" + method + "|" + chainID + "|" + user + "|" + nonce + "|" + defiAuthParams(...)
+func defiAuthParams(fields ...string) string {
+	return strings.Join(fields, "|")
+}
+
+// minLPTokensField renders an optional *big.Int slippage bound as a
+// canonical authorization-string field: "" when absent, decimal string
+// otherwise. Used by addLiquidity/removeLiquidity so the canonical format
+// keeps a stable field arity regardless of whether the optional parameter
+// was supplied.
+func minLPTokensField(v *big.Int) string {
+	if v == nil {
+		return ""
+	}
+	return v.String()
+}
+
+// legacyDefiAuthParams builds the LEGACY (pre-VOXY-F2) authorization string:
+// bare concatenation without separators. It exists ONLY for the backward
+// compatibility window (SetAllowLegacyDeFiSignatures / config
+// allowLegacyDefiSignatures) so old clients keep verifying while they
+// migrate to defiAuthParams. Scheduled for removal together with the
+// compatibility switch — see the DeFiAPI.allowLegacyDeFiSignatures comment.
+func legacyDefiAuthParams(fields ...string) string {
+	return strings.Join(fields, "")
+}
+
+// SetAllowLegacyDeFiSignatures opens the VOXY-F2 compatibility window:
+// after a canonical-format verification failure, the LEGACY
+// bare-concatenation format is retried. Default is closed (fail-closed);
+// production nodes must only enable this temporarily while old clients
+// migrate. See the allowLegacyDeFiSignatures field comment for the
+// retirement plan.
+func (api *DeFiAPI) SetAllowLegacyDeFiSignatures(enabled bool) {
+	api.allowLegacyDeFiSignatures = enabled
+}
+
 // verifyDeFiSignature verifies a Dilithium3 signature for a DeFi operation.
 // audit-fix R3-H3: all state-mutating DeFi RPC calls must include a signature
 // proving ownership of the address being operated on.
@@ -210,7 +278,7 @@ func (api *DeFiAPI) verifyDeFiSignature(method string, userAddr types.Address, n
 
 	// Verify Dilithium3 signature
 	if !crypto.Verify(pubKey, message, sigBytes) {
-		return fmt.Errorf("signature verification failed")
+		return errDefiSignatureMismatch
 	}
 
 	// Reserve only after the signature checks out: unauthenticated traffic must
@@ -221,6 +289,28 @@ func (api *DeFiAPI) verifyDeFiSignature(method string, userAddr types.Address, n
 	}
 
 	return nil
+}
+
+// verifyDeFiSignatureCompat verifies a DeFi operation against the canonical
+// (pipe-delimited) authorization string first. VOXY-F2 (2026-12-12): if the
+// signature does not verify against the canonical string AND the operator
+// has explicitly opened the legacy compatibility window
+// (SetAllowLegacyDeFiSignatures / config allowLegacyDefiSignatures), the
+// LEGACY bare-concatenation string built by legacyDefiAuthParams is retried.
+// Only a genuine signature mismatch triggers the retry — deadline,
+// allowlist and replay-reservation errors are never retried, so a legacy
+// retry cannot bypass or double-consume nonce reservations. When the window
+// is closed (default) this is exactly verifyDeFiSignature on the canonical
+// string.
+func (api *DeFiAPI) verifyDeFiSignatureCompat(method string, userAddr types.Address, nonce, canonicalParams, legacyParams string, signature, pubKeyHex string) error {
+	err := api.verifyDeFiSignature(method, userAddr, nonce, canonicalParams, signature, pubKeyHex)
+	if err == nil || !errors.Is(err, errDefiSignatureMismatch) {
+		return err
+	}
+	if !api.allowLegacyDeFiSignatures || legacyParams == canonicalParams {
+		return err
+	}
+	return api.verifyDeFiSignature(method, userAddr, nonce, legacyParams, signature, pubKeyHex)
 }
 
 // extractDeFiAuth extracts nonce, signature and publicKey from args for authenticated operations.
@@ -391,11 +481,16 @@ func (api *DeFiAPI) AddLiquidity(ctx context.Context, params json.RawMessage) (a
 	}
 
 	// R45-M-M3 FIX: Include minLPTokens in signature for replay protection.
-	authParams := poolID + amountAStr + amountBStr
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor (stable field arity: the optional
+	// minLPTokens contributes an empty field when absent). Legacy retry is
+	// gated by the compat window.
+	canonicalParams := defiAuthParams(poolID, amountAStr, amountBStr, minLPTokensField(minLPTokens))
+	legacyParams := legacyDefiAuthParams(poolID, amountAStr, amountBStr)
 	if minLPTokens != nil {
-		authParams += minLPTokens.String()
+		legacyParams += minLPTokens.String()
 	}
-	if err := api.verifyDeFiSignature("qau_addLiquidity", user, nonce, authParams, sig, pubKey); err != nil {
+	if err := api.verifyDeFiSignatureCompat("qau_addLiquidity", user, nonce, canonicalParams, legacyParams, sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -517,14 +612,18 @@ func (api *DeFiAPI) RemoveLiquidity(ctx context.Context, params json.RawMessage)
 	}
 
 	// R45-M-M3 FIX: Include slippage params in signature for replay protection.
-	signedMsg := poolID + lpAmountStr
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor (stable field arity for the two
+	// optional slippage bounds). Legacy retry is gated by the compat window.
+	canonicalParams := defiAuthParams(poolID, lpAmountStr, minLPTokensField(minAmountA), minLPTokensField(minAmountB))
+	legacyParams := legacyDefiAuthParams(poolID, lpAmountStr)
 	if minAmountA != nil {
-		signedMsg += minAmountA.String()
+		legacyParams += minAmountA.String()
 	}
 	if minAmountB != nil {
-		signedMsg += minAmountB.String()
+		legacyParams += minAmountB.String()
 	}
-	if err := api.verifyDeFiSignature("qau_removeLiquidity", user, nonce, signedMsg, sig, pubKey); err != nil {
+	if err := api.verifyDeFiSignatureCompat("qau_removeLiquidity", user, nonce, canonicalParams, legacyParams, sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -685,9 +784,14 @@ func (api *DeFiAPI) Swap(ctx context.Context, params json.RawMessage) (any, *Err
 		}
 	}
 
-	// Include minAmountOut in signed message for replay protection
-	signedMsg := poolID + tokenIn + amountInStr + minAmountOut.String()
-	if err := api.verifyDeFiSignature("qau_swap", user, nonce, signedMsg, sig, pubKey); err != nil {
+	// Include minAmountOut in signed message for replay protection.
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor; legacy retry is gated by the
+	// compat window.
+	if err := api.verifyDeFiSignatureCompat("qau_swap", user, nonce,
+		defiAuthParams(poolID, tokenIn, amountInStr, minAmountOut.String()),
+		legacyDefiAuthParams(poolID, tokenIn, amountInStr, minAmountOut.String()),
+		sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -919,7 +1023,13 @@ func (api *DeFiAPI) Supply(ctx context.Context, params json.RawMessage) (any, *E
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid amount", "cannot parse amount")
 	}
 
-	if err := api.verifyDeFiSignature("qau_supply", user, nonce, poolID+amountStr, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor; legacy retry is gated by the
+	// compat window.
+	if err := api.verifyDeFiSignatureCompat("qau_supply", user, nonce,
+		defiAuthParams(poolID, amountStr),
+		legacyDefiAuthParams(poolID, amountStr),
+		sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -976,7 +1086,13 @@ func (api *DeFiAPI) Withdraw(ctx context.Context, params json.RawMessage) (any, 
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid amount", "cannot parse amount")
 	}
 
-	if err := api.verifyDeFiSignature("qau_withdraw", user, nonce, poolID+amountStr, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor; legacy retry is gated by the
+	// compat window.
+	if err := api.verifyDeFiSignatureCompat("qau_withdraw", user, nonce,
+		defiAuthParams(poolID, amountStr),
+		legacyDefiAuthParams(poolID, amountStr),
+		sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -1039,7 +1155,13 @@ func (api *DeFiAPI) Borrow(ctx context.Context, params json.RawMessage) (any, *E
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid amount", "cannot parse amount")
 	}
 
-	if err := api.verifyDeFiSignature("qau_borrow", user, nonce, poolID+amountStr, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor; legacy retry is gated by the
+	// compat window.
+	if err := api.verifyDeFiSignatureCompat("qau_borrow", user, nonce,
+		defiAuthParams(poolID, amountStr),
+		legacyDefiAuthParams(poolID, amountStr),
+		sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -1100,7 +1222,13 @@ func (api *DeFiAPI) Repay(ctx context.Context, params json.RawMessage) (any, *Er
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid amount", "cannot parse amount")
 	}
 
-	if err := api.verifyDeFiSignature("qau_repay", user, nonce, poolID+amountStr, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor; legacy retry is gated by the
+	// compat window.
+	if err := api.verifyDeFiSignatureCompat("qau_repay", user, nonce,
+		defiAuthParams(poolID, amountStr),
+		legacyDefiAuthParams(poolID, amountStr),
+		sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -1181,8 +1309,12 @@ func (api *DeFiAPI) Liquidate(ctx context.Context, params json.RawMessage) (any,
 	// Verify liquidator signature: the liquidator must prove ownership of their address.
 	// L9-041 FIX: Use delimiters between fields to prevent field collision attacks
 	// where different parameter combinations produce the same concatenated string.
-	authParams := poolID + "|" + borrowerAddr + "|" + repayAmountStr + "|" + collateralToken
-	if err := api.verifyDeFiSignature("qau_liquidate", liquidator, nonce, authParams, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): route through the shared defiAuthParams
+	// constructor (single source of truth for the format). The legacy
+	// qau_liquidate format was already pipe-delimited, so canonical == legacy
+	// here and the compat window has no effect on this method.
+	authParams := defiAuthParams(poolID, borrowerAddr, repayAmountStr, collateralToken)
+	if err := api.verifyDeFiSignatureCompat("qau_liquidate", liquidator, nonce, authParams, authParams, sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -1368,7 +1500,13 @@ func (api *DeFiAPI) StakeFarm(ctx context.Context, params json.RawMessage) (any,
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid amount", "cannot parse amount")
 	}
 
-	if err := api.verifyDeFiSignature("qau_stakeFarm", user, nonce, farmID+amountStr, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor; legacy retry is gated by the
+	// compat window.
+	if err := api.verifyDeFiSignatureCompat("qau_stakeFarm", user, nonce,
+		defiAuthParams(farmID, amountStr),
+		legacyDefiAuthParams(farmID, amountStr),
+		sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -1430,7 +1568,13 @@ func (api *DeFiAPI) UnstakeFarm(ctx context.Context, params json.RawMessage) (an
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid amount", "cannot parse amount")
 	}
 
-	if err := api.verifyDeFiSignature("qau_unstakeFarm", user, nonce, farmID+amountStr, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): pipe-delimited canonical format via the
+	// shared defiAuthParams constructor; legacy retry is gated by the
+	// compat window.
+	if err := api.verifyDeFiSignatureCompat("qau_unstakeFarm", user, nonce,
+		defiAuthParams(farmID, amountStr),
+		legacyDefiAuthParams(farmID, amountStr),
+		sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 
@@ -1485,7 +1629,9 @@ func (api *DeFiAPI) HarvestFarm(ctx context.Context, params json.RawMessage) (an
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid user address", err.Error())
 	}
 
-	if err := api.verifyDeFiSignature("qau_harvestFarm", user, nonce, farmID, sig, pubKey); err != nil {
+	// VOXY-F2 FIX (2026-12-12): route through the shared defiAuthParams
+	// constructor (single field, canonical == legacy here).
+	if err := api.verifyDeFiSignatureCompat("qau_harvestFarm", user, nonce, defiAuthParams(farmID), defiAuthParams(farmID), sig, pubKey); err != nil {
 		return nil, NewError(ErrCodeUnauthorized, err.Error())
 	}
 

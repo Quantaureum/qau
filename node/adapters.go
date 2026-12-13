@@ -1145,6 +1145,11 @@ func (a *chainInfoAdapter) GetQPOSStatus() map[string]any {
 	// following the chain but has stopped proposing on purpose.
 	result["stateTrusted"] = a.node.IsStateTrusted()
 	result["stateRootMismatchStreak"] = a.node.StateRootMismatchStreak()
+	// VOXY-R2-LENIENT-BOOT: boot-time provenance drifts tolerated under
+	// StateRootLenient (persisted root != anchor header root). Healthy
+	// strict-mode nodes stay at 0; nonzero means this node runs on a state
+	// root the canonical chain never carried.
+	result["stateProvenanceDriftTotal"] = a.node.StateProvenanceDriftTotal()
 	if detail := a.node.StateTrustDetail(); detail != "" {
 		result["stateTrustDetail"] = detail
 	}

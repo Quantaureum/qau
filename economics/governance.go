@@ -81,6 +81,15 @@ var (
 	// that constructs proposals directly) cannot create unauthorized proposals
 	// by skipping rpc/governance_api.go's verifyGovernanceSignature.
 	ErrGovernanceSignatureInvalid = errors.New("governance: proposer Dilithium3 signature verification failed at core layer")
+
+	// VOXY-F1 (2026-12-12): returned when a trustworthy on-chain
+	// total-stake quorum denominator cannot be obtained — the wired
+	// TotalStakeQuerier failed, or production mode is enabled without a
+	// wired TotalStakeQuerier. Fail-closed: CreateProposal and
+	// FinalizeProposal must never fall back to a client-supplied
+	// denominator, because the proposer controls that value and could
+	// shrink the quorum bar to near zero.
+	ErrTotalStakeQuerierUnavailable = errors.New("governance: on-chain total stake denominator unavailable (server-side snapshot required)")
 )
 
 // GovernanceProposalSignatureMethod is the canonical method tag embedded in
@@ -473,6 +482,22 @@ type StakeSnapshotQuerier interface {
 	GetStakeAmountAtHeight(addr types.Address, height uint64) (*big.Int, error)
 }
 
+// TotalStakeQuerier is an optional capability that exposes the ON-CHAIN
+// aggregate of all staked QAU. VOXY-F1 (2026-12-12): the governance quorum
+// denominator MUST come from this server-side aggregate — never from the
+// client-supplied totalVotePower request field, which the proposer
+// controls and could set to 1 to make quorum trivially satisfiable.
+//
+// Production nodes wire this via SetTotalStakeQuerier (the node
+// integration adapts StakingManager.GetTotalStaked). The returned value
+// must reflect the staking state at the current block; error or nil or
+// negative → fail-closed (proposal creation / finalization is rejected).
+type TotalStakeQuerier interface {
+	// GetTotalStaked returns the total amount of QAU currently staked
+	// across all accounts (atomic units).
+	GetTotalStaked() (*big.Int, error)
+}
+
 // BalanceQuerier is the optional economics-side hook that lets
 // GovernanceManager.ValidateProposalCreate check the PROPOSER'S
 // native (non-staked) QAU balance for transaction-gas coverage when
@@ -602,6 +627,12 @@ type GovernanceManager struct {
 	parameters map[string]string
 
 	stakeQuerier StakeQuerier
+
+	// VOXY-F1 (2026-12-12): optional on-chain total-stake aggregate used
+	// as the AUTHORITATIVE quorum denominator. When wired, client-supplied
+	// totalVotePower values are ignored (audit-logged) and the snapshot is
+	// computed from chain state. Wired via SetTotalStakeQuerier.
+	totalStakeQuerier TotalStakeQuerier
 
 	// R43-P3-EC-04 (2026-08-03): optional native-balance querier for
 	// CreateProposal gas-coverage check. nil → legacy behavior (no
@@ -837,6 +868,23 @@ func (gm *GovernanceManager) SetStakeQuerier(sq StakeQuerier) {
 	gm.mu.Lock()
 	defer gm.mu.Unlock()
 	gm.stakeQuerier = sq
+}
+
+// SetTotalStakeQuerier wires the on-chain total-stake aggregate used as the
+// authoritative quorum denominator (VOXY-F1, 2026-12-12). Idempotent and
+// thread-safe under gm.mu. When wired:
+//   - CreateProposal stores a SERVER-computed snapshot (ignoring any
+//     client-supplied totalVotePower) and fails closed if the aggregate
+//     cannot be read.
+//   - FinalizeProposal uses the stored snapshot and ignores the
+//     caller-supplied parameter.
+//
+// Production deployments MUST wire this; SetProductionMode(true) +
+// missing querier fails closed in CreateProposal/FinalizeProposal.
+func (gm *GovernanceManager) SetTotalStakeQuerier(tq TotalStakeQuerier) {
+	gm.mu.Lock()
+	defer gm.mu.Unlock()
+	gm.totalStakeQuerier = tq
 }
 
 // SetBalanceQuerier wires the optional native-balance querier that
@@ -1613,8 +1661,41 @@ func (gm *GovernanceManager) CreateProposal(
 	}
 	// L12-004 FIX: snapshot totalVotePower at creation time so FinalizeProposal
 	// uses a fixed denominator instead of recalculating from current stakes.
-	if totalVotePower != nil {
-		proposal.SnapshotTotalVotePower = new(big.Int).Set(totalVotePower)
+	//
+	// VOXY-F1 FIX (2026-12-12): the denominator is SERVER-authoritative.
+	// The previously stored value came from the client (it was part of the
+	// signed payload, but the proposer signs it — so any proposer could
+	// self-declare totalVotePower=1 and make quorum trivially satisfiable).
+	// Now:
+	//   - TotalStakeQuerier wired → snapshot = on-chain aggregate
+	//     (GetTotalStaked); a client-supplied value is IGNORED and the
+	//     divergence is audit-logged. Querier failure → fail-closed.
+	//   - No querier + production mode → fail-closed (ErrTotalStakeQuerierUnavailable).
+	//   - No querier + non-production → legacy client value + warning
+	//     (backward compatibility for tests / devnet only).
+	if gm.totalStakeQuerier != nil {
+		aggregate, err := gm.totalStakeQuerier.GetTotalStaked()
+		if err != nil || aggregate == nil || aggregate.Sign() < 0 {
+			return nil, fmt.Errorf("%w: total stake query failed: %v", ErrTotalStakeQuerierUnavailable, err)
+		}
+		proposal.SnapshotTotalVotePower = aggregate
+		if totalVotePower != nil && totalVotePower.Cmp(aggregate) != 0 {
+			log.Printf("AUDIT VOXY-F1: proposal %d (proposer %x): client-supplied totalVotePower %s ignored; server-computed on-chain aggregate %s used as quorum denominator",
+				proposal.ID, proposer[:8], totalVotePower.String(), aggregate.String())
+		}
+	} else if gm.productionMode {
+		return nil, fmt.Errorf("%w: TotalStakeQuerier is not wired (call SetTotalStakeQuerier; client-supplied denominators are not accepted in production mode)", ErrTotalStakeQuerierUnavailable)
+	} else {
+		if totalVotePower != nil {
+			proposal.SnapshotTotalVotePower = new(big.Int).Set(totalVotePower)
+		}
+		log.Printf("WARNING VOXY-F1: proposal %d created with %s denominator; wire SetTotalStakeQuerier so the quorum denominator is computed from chain state instead of client input",
+			proposal.ID, func() string {
+				if proposal.SnapshotTotalVotePower != nil {
+					return "client-supplied totalVotePower " + proposal.SnapshotTotalVotePower.String()
+				}
+				return "no (nil)"
+			}())
 	}
 
 	// R30-IMPLEMENT (2026-07-27): GOV-R15-H03 — actually charge the deposit
@@ -1805,10 +1886,45 @@ func (gm *GovernanceManager) FinalizeProposal(proposalID uint64, totalVotePower 
 	// time instead of recalculating from current stakes. Recalculating allowed a
 	// voter to withdraw stake after voting, lowering the quorum denominator while
 	// their vote (recorded at vote time) still counted, making it easier to meet
-	// quorum. The snapshot freezes the denominator at creation time. If no snapshot
-	// was set (nil), fall back to the caller-supplied totalVotePower parameter.
+	// quorum. The snapshot freezes the denominator at creation time.
+	//
+	// VOXY-F1 FIX (2026-12-12): the denominator is SERVER-authoritative and
+	// the caller-supplied totalVotePower parameter is no longer trusted:
+	//   - Snapshot present → use it. When the snapshot was created by this
+	//     version it is the server-computed on-chain aggregate; for legacy
+	//     proposals it is the client value, so the current on-chain
+	//     aggregate is logged alongside for audit visibility.
+	//   - Snapshot nil + querier wired → compute the denominator from the
+	//     on-chain aggregate now (covers legacy proposals created before
+	//     this fix); querier failure → fail-closed.
+	//   - Snapshot nil + no querier + production mode → fail-closed.
+	//   - Snapshot nil + no querier + non-production → legacy caller value
+	//     + warning (tests / devnet only).
 	if proposal.SnapshotTotalVotePower != nil {
 		totalVotePower = new(big.Int).Set(proposal.SnapshotTotalVotePower)
+		if gm.totalStakeQuerier != nil {
+			if aggregate, err := gm.totalStakeQuerier.GetTotalStaked(); err != nil || aggregate == nil {
+				log.Printf("AUDIT VOXY-F1: proposal %d finalize: total-stake query failed (%v); proceeding with stored snapshot denominator %s",
+					proposal.ID, err, totalVotePower.String())
+			} else if aggregate.Cmp(totalVotePower) != 0 {
+				log.Printf("AUDIT VOXY-F1: proposal %d finalize: stored snapshot denominator %s, current on-chain total staked %s (legitimate drift expected; client-supplied denominators must be investigated)",
+					proposal.ID, totalVotePower.String(), aggregate.String())
+			}
+		}
+	} else if gm.totalStakeQuerier != nil {
+		aggregate, err := gm.totalStakeQuerier.GetTotalStaked()
+		if err != nil || aggregate == nil || aggregate.Sign() < 0 {
+			return fmt.Errorf("%w: total stake query failed: %v", ErrTotalStakeQuerierUnavailable, err)
+		}
+		totalVotePower = aggregate
+		log.Printf("AUDIT VOXY-F1: proposal %d finalize: no stored snapshot; on-chain aggregate %s used as quorum denominator (caller-supplied value ignored)",
+			proposal.ID, aggregate.String())
+	} else if gm.productionMode {
+		return fmt.Errorf("%w: proposal %d has no snapshot denominator and no TotalStakeQuerier is wired (call SetTotalStakeQuerier; caller-supplied denominators are not accepted in production mode)",
+			ErrTotalStakeQuerierUnavailable, proposal.ID)
+	} else if totalVotePower != nil {
+		log.Printf("WARNING VOXY-F1: proposal %d finalized with caller-supplied totalVotePower %s; wire SetTotalStakeQuerier so the denominator is computed from chain state",
+			proposal.ID, totalVotePower.String())
 	}
 
 	// CS-01 FIX: Guard against nil totalVotePower. If neither the proposal

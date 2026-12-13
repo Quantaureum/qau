@@ -12,6 +12,8 @@
   "rpcAddr": "127.0.0.1:8545",
   "wsEnabled": true,
   "wsAddr": "127.0.0.1:8546",
+  "allowUnauthenticatedAdmin": false,
+  "allowLegacyDefiSignatures": false,
   "frontendEnabled": false,
   "frontendAddr": ":8088",
   "healthEnabled": true,
