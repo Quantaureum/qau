@@ -992,6 +992,26 @@ func (vn *ValidatorNetwork) RemoveValidator(caller string, addr types.Address) e
 	return vn.validatorSet.RemoveValidator(addr)
 }
 
+// TouchValidator records arbitration activity for a validator: refreshes
+// LastSeen and increments SignedCount.
+// GHSA-fxqx-j8qg-vjfp R3-F2 FIX (2026-12-14): SignMessage previously wrote
+// these fields under vn.mu while the heartbeat (DeactivateStale) reads
+// LastSeen under vs.mu — a cross-lock race pairing. This method moves the
+// mutation under vs.mu, so every production write to LastSeen / Active /
+// SignedCount / MissedCount happens under the set's own lock.
+// Returns an error when the address is not a set member.
+func (vs *ValidatorSet) TouchValidator(addr types.Address) error {
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
+	v, ok := vs.validators[addr]
+	if !ok {
+		return fmt.Errorf("validator not found: %s", addr.ToHexAddress())
+	}
+	v.LastSeen = time.Now().Unix()
+	v.SignedCount++
+	return nil
+}
+
 // SignMessage adds a validator's signature for a message.
 // AUDIT (2026 security review) HIGH-08 FIX: Now requires messageHash (full payload hash)
 // instead of signing only the messageID. This prevents payload substitution
@@ -1007,10 +1027,18 @@ func (vn *ValidatorNetwork) SignMessage(messageID string, messageHash []byte, va
 		return err
 	}
 
+	// GHSA-fxqx-j8qg-vjfp R3-F2 FIX: the LastSeen/SignedCount bookkeeping
+	// moved into ValidatorSet.TouchValidator (vs.mu write lock). The call
+	// stays inside the vn.mu section, preserving the package-wide
+	// vn.mu → vs.mu acquisition order used by checkValidatorHealth; no
+	// path acquires the two mutexes in the reverse order, so the nesting
+	// is deadlock-free.
 	vn.mu.Lock()
-	v.LastSeen = time.Now().Unix()
-	v.SignedCount++
+	err = vn.validatorSet.TouchValidator(validator)
 	vn.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
 	// P3-1: record arbitration signature metric.
 	vn.metrics.IncArbitrationSignature()

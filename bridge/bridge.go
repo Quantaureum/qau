@@ -2404,11 +2404,11 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 	// Atomically transition PENDING → VERIFIED
 	// AUDIT R4-BRDG-04 (2026-07-15): Now that the quorum check is above, only
 	// messages that have passed quorum reach VERIFIED status. The retry loop
-	// for VERIFIED messages re-checks the quorum COUNT only (stored
-	// signatures vs threshold, via HasQuorumForHash). It does NOT re-validate
-	// the individual signers' current liveness: a signer that is slashed or
-	// deactivated AFTER signing still contributes its stored signature to the
-	// count on retry. Signer-set changes take effect only through the
+	// for VERIFIED messages re-checks the quorum count via HasQuorumForHash,
+	// which (GHSA-fxqx-j8qg-vjfp R1-P2) counts only signatures from
+	// currently Active validator-set members: a signer that is slashed or
+	// deactivated AFTER signing no longer contributes its stored signature
+	// to the count on retry. Signer-set changes take effect through the
 	// epoch-driven RefreshValidatorSet path (R31-MED-4), and MaxRetries
 	// eventually fails a message whose quorum count can no longer be met.
 	q.mu.Lock()
@@ -3514,12 +3514,13 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			// quorum BEFORE executing a VERIFIED message on retry. The
 			// primary fix is in ProcessMessage (quorum checked before the
 			// PENDING→VERIFIED transition). SCOPE NOTE (VOXY-F4,
-			// 2026-12-12): this re-check verifies the quorum COUNT only —
-			// stored signatures vs threshold via HasQuorumForHash. It does
-			// NOT re-validate signer liveness: a signer slashed or
-			// deactivated after signing still contributes its stored
-			// signature to the count on retry; signer-set changes reach the
-			// bridge only via the epoch-driven RefreshValidatorSet path.
+			// 2026-12-12): this re-check verifies the quorum count via
+			// HasQuorumForHash, which (GHSA-fxqx-j8qg-vjfp R1-P2) counts
+			// only signatures from currently Active validator-set members —
+			// a signer slashed or deactivated after signing does NOT
+			// contribute its stored signature to the count on retry;
+			// signer-set changes reach the bridge via the epoch-driven
+			// RefreshValidatorSet path.
 			// The count check still blocks executing a message whose stored
 			// signatures were cleared or never met threshold. Skip (don't
 			// execute) if the count no longer holds; the retry loop will

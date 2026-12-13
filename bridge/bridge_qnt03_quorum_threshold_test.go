@@ -786,3 +786,63 @@ func TestQNT03_R3_HeartbeatVsQuorumConcurrent(t *testing.T) {
 		t.Fatalf("post-quiesce threshold = %d, want 2", threshold)
 	}
 }
+
+// TestQNT03_R4_TouchValidatorBookkeepingUnderSetLock is the R3-F2
+// regression: SignMessage's LastSeen/SignedCount bookkeeping now runs
+// under vs.mu (ValidatorSet.TouchValidator), so a just-signed validator
+// is immediately protected from heartbeat staleness, and a
+// heartbeat-deactivated validator is immediately rejected by the signing
+// path.
+func TestQNT03_R4_TouchValidatorBookkeepingUnderSetLock(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 2, nil, &mockVerifier{allowAll: true}, "governance")
+	vs := vn.GetValidatorSet()
+
+	vals := qnt03Validators(3)
+	qnt03SeedSet(t, vs, vals)
+
+	// Reset LastSeen so the refresh is observable deterministically.
+	vn.mu.Lock()
+	vals[0].LastSeen = 0
+	vn.mu.Unlock()
+
+	const msgID = "qnt03-r4-touch"
+	msgHash := []byte("qnt03-r4-touch-hash")
+	if err := vn.SignMessage(msgID, msgHash, vals[0].Address, []byte{1}); err != nil {
+		t.Fatalf("SignMessage: %v", err)
+	}
+
+	v, ok := vs.GetValidator(vals[0].Address)
+	if !ok {
+		t.Fatal("validator missing")
+	}
+	if v.SignedCount != 1 {
+		t.Fatalf("SignedCount = %d, want 1 (TouchValidator via SignMessage)", v.SignedCount)
+	}
+	if v.LastSeen == 0 {
+		t.Fatal("LastSeen not refreshed by TouchValidator")
+	}
+
+	// The freshly touched validator survives the heartbeat pass.
+	vn.checkValidatorHealth()
+	if !v.Active {
+		t.Fatal("freshly signed validator must not be heartbeat-deactivated")
+	}
+
+	// A stale validator is deactivated and the signing path immediately
+	// rejects it (deactivation determination effective at once).
+	vn.mu.Lock()
+	vals[1].LastSeen = time.Now().Unix() - 301
+	vn.mu.Unlock()
+	vn.checkValidatorHealth()
+	if v2, _ := vs.GetValidator(vals[1].Address); v2.Active {
+		t.Fatal("stale validator must be heartbeat-deactivated")
+	}
+	if err := vn.SignMessage(msgID, msgHash, vals[1].Address, []byte{2}); err == nil {
+		t.Fatal("SignMessage must reject a deactivated validator")
+	}
+
+	// TouchValidator on an unknown address fails without mutation.
+	if err := vs.TouchValidator(types.Address{0xAA}); err == nil {
+		t.Fatal("TouchValidator must fail for a non-member address")
+	}
+}
