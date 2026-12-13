@@ -39,7 +39,14 @@ var (
 const (
 	// stakingScanCheckpointVersion bumps on an incompatible checkpoint layout;
 	// files with any other version are discarded and the full scan reruns.
-	stakingScanCheckpointVersion = 1
+	//
+	// v2: the classifier aligned with the live block-processing path (AND of
+	// recipient and tx type). v1 checkpoints were written with the looser OR
+	// classifier and may contain records that are not staking transactions at
+	// all (an ordinary transfer to the staking system address was collected as
+	// a stake), so every v1 file is discarded and the full scan reruns.
+	// GHSA-p3pj-jr6q-7c67.
+	stakingScanCheckpointVersion = 2
 
 	// stakingScanCheckpointFile is the checkpoint file name inside the node
 	// data directory.
@@ -201,9 +208,10 @@ func (n *Node) loadValidatedStakingScanCheckpoint(latestHeight uint64) *stakingS
 
 // scanStakingTransactions reads blocks [fromHeight..toHeight] and collects the
 // staking-related transactions in block order, classifying them exactly as the
-// original full scan did. A block that cannot be read is skipped (the same
-// tolerance the full scan has always had) but ends the contiguous run, so a
-// checkpoint never claims a range that was not fully read.
+// live block-processing path (syncStakingFromBlock) does. A block that cannot
+// be read is skipped (the same tolerance the full scan has always had) but ends
+// the contiguous run, so a checkpoint never claims a range that was not fully
+// read.
 // Caller must hold stakingScanMu.
 func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanResult {
 	var res stakingScanResult
@@ -224,31 +232,30 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 		n.stakingScanBlocksRead.Add(1)
 
 		for _, tx := range blk.Transactions {
-			// Determine if this is a staking/unstaking/reward transaction.
-			// Two detection methods:
-			//   1. tx.To matches the system contract address (preferred)
-			//   2. tx.Type indicates the operation (fallback for legacy txs
-			//      where To was not set to the system contract address)
-			isStake := (tx.To != nil && *tx.To == stakingContract) ||
-				(tx.Type == encoding.TxTypeStake)
-			isUnstake := (tx.To != nil && *tx.To == unstakeContract) ||
-				(tx.Type == encoding.TxTypeUnstake)
+			// Classification MUST match the live block-processing path in
+			// syncStakingFromBlock exactly: recipient AND tx type must both
+			// match. The previous OR fallback ("matching recipient alone" or
+			// "matching type alone") collected an ordinary transfer to the
+			// staking system address as a stake, so a rebuilding node
+			// registered a validator and stake weight that continuously
+			// running nodes never created — a validator-set divergence
+			// between live and rebuilt nodes. GHSA-p3pj-jr6q-7c67.
+			// The executor refuses stake/unstake transactions whose To does
+			// not match the system contract (canonical
+			// VerifyTransactionAuthorization enforces TxTypeStake =>
+			// To == contract), so there are no legitimate legacy
+			// To-less staking transactions to recover.
+			isStake := tx.To != nil && *tx.To == stakingContract && tx.Type == encoding.TxTypeStake
+			isUnstake := tx.To != nil && *tx.To == unstakeContract && tx.Type == encoding.TxTypeUnstake
 			isReward := tx.To != nil && *tx.To == rewardsContract
 
 			if !isStake && !isUnstake && !isReward {
 				continue
 			}
 
-			// Fix up To address for legacy staking transactions where To was
-			// nil. SyncFromChain requires To == StakingContractAddress, so we
-			// set it here.
 			toHex := ""
 			if tx.To != nil {
 				toHex = tx.To.ToHexAddress()
-			} else if isStake {
-				toHex = stakingContract.ToHexAddress()
-			} else if isUnstake {
-				toHex = unstakeContract.ToHexAddress()
 			}
 
 			rec := stakingScanRecord{

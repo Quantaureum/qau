@@ -12,8 +12,9 @@ package node
 //     skipping any staking transaction;
 //   - a corrupt, tampered, unsupported, or absent checkpoint falls back to
 //     the full genesis scan;
-//   - the equivalence holds with genesis validators and legacy type-based
-//     staking transactions in the mix.
+//   - the equivalence holds with genesis validators in the mix, and a legacy
+//     To-less stake transaction is ignored by the rescan exactly as the live
+//     block-processing path ignores it.
 
 import (
 	"crypto/sha256"
@@ -511,7 +512,10 @@ func TestStakingScanCheckpoint_InvalidCheckpointFallsBackToFullScan(t *testing.T
 // TestStakingScanCheckpoint_ResumeMatchesFullScanWithGenesisAndLegacyTxs
 // covers the awkward corners: genesis validators (one staking only after the
 // checkpoint, one never staking on-chain) plus a legacy stake tx that carries
-// no To address and is detected by tx type alone.
+// no To address. Since the classifier aligned with the live path (recipient
+// AND type must both match, GHSA-p3pj-jr6q-7c67), that To-less transaction is
+// ignored by the rescan exactly as syncStakingFromBlock ignores it: it must
+// not create stake, and the checkpoint resume must still match the full scan.
 func TestStakingScanCheckpoint_ResumeMatchesFullScanWithGenesisAndLegacyTxs(t *testing.T) {
 	env := newStakingScanEnv(t)
 	v1, pk1 := env.validator("genesis1")
@@ -545,12 +549,14 @@ func TestStakingScanCheckpoint_ResumeMatchesFullScanWithGenesisAndLegacyTxs(t *t
 		t.Fatalf("first boot read %d blocks, want 6", got)
 	}
 
-	// The chain advances past the checkpoint: v1 (a genesis validator) stakes
-	// on-chain for the first time via a legacy To-less transaction.
+	// The chain advances past the checkpoint: v1 (a genesis validator) sends a
+	// legacy To-less stake transaction. The rescan must ignore it (no To
+	// address => not a stake, matching the live path) while still counting the
+	// other blocks' staking activity.
 	env.putBlock(7, &encoding.Transaction{
 		Type:      encoding.TxTypeStake,
 		From:      v1,
-		Value:     stakingTestQAU(40), // no To: legacy detection via tx type
+		Value:     stakingTestQAU(40), // no To: ignored by the AND classifier
 		GasLimit:  21000,
 		GasPrice:  big.NewInt(1),
 		Nonce:     1,
@@ -576,8 +582,9 @@ func TestStakingScanCheckpoint_ResumeMatchesFullScanWithGenesisAndLegacyTxs(t *t
 	requireEqualStates(t,
 		takeStakingSnapshot(t, control.stakingManager, v1, v2, v3),
 		takeStakingSnapshot(t, boot2.stakingManager, v1, v2, v3))
-	// Genesis stakes are re-added on top of chain stakes by both paths.
-	wantStake(t, boot2, v1, new(big.Int).Add(stakingTestQAU(30000), stakingTestQAU(40)))
+	// The To-less legacy stake is ignored: v1 keeps only its genesis stake,
+	// identical to what the live path would hold.
+	wantStake(t, boot2, v1, stakingTestQAU(30000))
 	wantStake(t, boot2, v2, stakingTestQAU(25000))
 	wantStake(t, boot2, v3, stakingTestQAU(64))
 }
