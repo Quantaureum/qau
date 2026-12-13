@@ -156,10 +156,16 @@ async function ensureGoRuntime(): Promise<typeof globalThis> {
     return g;
   }
   // Node: dynamic require to avoid bundler static analysis issues, and to
-  // keep tsup from trying to parse wasm_exec.js as TypeScript.
-  // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require(DEPLOYED_EXEC_PATH);
+  // keep tsup from trying to parse wasm_exec.js as TypeScript. In CJS run
+  // `require` is native; under ESM runtimes (Node ESM, vitest) fall back to
+  // createRequire so the same path works in both module systems.
+  if (typeof require === 'function') {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports
+    require(DEPLOYED_EXEC_PATH);
+  } else {
+    const { createRequire } = await import('node:module');
+    createRequire(import.meta.url)(DEPLOYED_EXEC_PATH);
+  }
   if (!g.Go) {
     throw new Error('[Quantaureum] wasm_exec.js loaded but did not register global Go class');
   }
@@ -282,10 +288,17 @@ export async function loadQuantumWasmModule(): Promise<QuantumCryptoModule> {
         rg._dilithium3_error = 'go_exit:' + code;
       };
 
-      // `WebAssembly.instantiate(bytes, importObject)` (the bytes+importObject
-      // overload) resolves directly to a `WebAssembly.Instance` — NOT the
-      // `{ module, instance }` shape that `instantiateStreaming` returns.
-      const instance = (await WebAssembly.instantiate(wasmBytes, go.importObject)) as WebAssembly.Instance;
+      // `WebAssembly.instantiate(bytes, importObject)` resolves to
+      // `{ module, instance }` per the WebAssembly JS API spec (Node follows
+      // the spec). TypeScript's built-in lib wrongly types this overload as
+      // resolving to a bare Instance, so an explicit cast is required here.
+      // Passing the pair object to go.run() fails with
+      // "Go.run: WebAssembly.Instance expected".
+      const instantiated = (await WebAssembly.instantiate(
+        wasmBytes,
+        go.importObject,
+      )) as unknown as { module: WebAssembly.Module; instance: WebAssembly.Instance };
+      const instance = instantiated.instance;
       // do NOT await — Go blocks on select{} and never resolves until process exit
       go.run(instance).catch((err: Error) => {
         rg._dilithium3_error = 'run_err:' + (err && err.message ? err.message : String(err));

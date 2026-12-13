@@ -76,15 +76,19 @@ let hex_key = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde
 let account = Account::from_private_key_hex(hex_key)?;
 ```
 
-### Import from Mnemonic (BIP-39)
+### Mnemonic Phrases (BIP-39)
+
+Mnemonic-based key derivation is fail-closed: the canonical Quantaureum
+derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic at
+`m/44'/1668'/0'/0/0`), which this secp256k1 SDK cannot reproduce.
+`Account::from_mnemonic` always returns `Error::MnemonicNotSupported`.
+Derive the key with the canonical Go SDK or the node's `mnemonic2key` tool,
+then import it with `Account::from_private_key`.
 
 ```rust
 use quantaureum_sdk::Account;
 
-let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-let account = Account::from_mnemonic(phrase, "m/44'/60'/0'/0/0")?;
-
-// Generate a new mnemonic
+// Generate a new mnemonic (the phrase itself is a valid BIP-39 mnemonic)
 let new_mnemonic = Account::generate_mnemonic(12)?;
 println!("Mnemonic: {}", new_mnemonic);
 ```

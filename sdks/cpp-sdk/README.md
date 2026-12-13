@@ -6,7 +6,7 @@ A modern C++17 SDK for interacting with the Quantaureum network.
 
 ## Features
 
-- Account management with private keys and mnemonics
+- Account management with private keys (mnemonic-based derivation is fail-closed; see `Account::fromMnemonic`)
 - Transaction signing and submission
 - Smart-contract interaction
 - ABI encoding and decoding

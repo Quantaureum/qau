@@ -29,6 +29,8 @@
 import { sha3_256 } from '@noble/hashes/sha3';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
+import { validateMnemonic } from '@scure/bip39';
+import { wordlist } from '@scure/bip39/wordlists/english';
 
 import type { QuantumKeyPair } from './types';
 import { DILITHIUM3_PARAMS, loadQuantumWasmModule } from './wasm-loader';
@@ -97,13 +99,12 @@ export class Dilithium3 {
     hdPath: string = DEFAULT_QUANTUM_HD_PATH,
   ): Promise<QuantumKeyPair> {
     const mnemonicStr = new TextDecoder().decode(mnemonicBytes);
-    const words = mnemonicStr.trim().split(/\s+/);
-    if (![12, 15, 18, 21, 24].includes(words.length)) {
-      throw new Error(`Invalid mnemonic: expected 12-24 words, got ${words.length}`);
-    }
-    const uniqueWords = new Set(words);
-    if (uniqueWords.size < words.length / 2) {
-      throw new Error('Invalid mnemonic: insufficient word diversity (possible weak entropy)');
+    // Validate like the Go SDK reference implementation (full BIP-39 English
+    // wordlist + checksum). Cross-SDK unification (GHSA-v5c2-h66v-2mw4):
+    // heuristics that reject checksum-valid mnemonics would make the same
+    // mnemonic produce an account in one SDK and an error in another.
+    if (!validateMnemonic(mnemonicStr.trim(), wordlist)) {
+      throw new Error('Invalid mnemonic: failed BIP-39 checksum or wordlist validation');
     }
     const seed = await this.mnemonicToSeedFromBytes(mnemonicBytes, hdPath);
     try {
