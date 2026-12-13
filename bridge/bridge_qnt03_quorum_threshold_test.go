@@ -234,9 +234,12 @@ func TestQNT03_ShrinkKeepsBridgeReachable(t *testing.T) {
 		t.Fatalf("aggregator threshold after shrink = %d, want 2", got)
 	}
 
-	// The in-flight message stays executable (3 >= 2) — no dead zone.
+	// The in-flight message stays executable: it holds 3 signatures but
+	// only the 2 from validators remaining Active after the shrink count
+	// toward quorum (R1-P2 active-member filtering), and 2 >= threshold 2
+	// — no dead zone.
 	if !sa.HasQuorumForHash(msgID, msgHash) {
-		t.Fatal("post-shrink: in-flight 3-signature message must remain executable")
+		t.Fatal("post-shrink: in-flight message must remain executable (2 active-member signatures meet threshold 2)")
 	}
 	// The 2-signature message now meets the lowered threshold — the
 	// bridge stays reachable with the honest remaining set.
@@ -498,5 +501,123 @@ func TestQNT03_FallbackThresholdWithoutSet(t *testing.T) {
 	saClamped := mustNewSignatureAggregator(t, 1, &mockVerifier{allowAll: true}, nil)
 	if got := saClamped.Threshold(); got != 2 {
 		t.Fatalf("fallback threshold below floor = %d, want 2 (clamped)", got)
+	}
+}
+
+// TestQNT03_R2_StaleInactiveSignaturesNotCounted is the R1-P2 regression:
+// after a shrink, signatures left behind by DEACTIVATED validators must
+// not count toward the lowered threshold. Counterexample shape from the
+// review: N_old=12 (T_old=8) shrinks to N_new=6 (T_new=4); 3 stale
+// (deactivated) signatures + 1 new-set signature = 4 = T_new must be
+// REJECTED, while the same message completed by 4 Active-member
+// signatures must pass (proving the filter is not over-rejecting).
+func TestQNT03_R2_StaleInactiveSignaturesNotCounted(t *testing.T) {
+	vn := mustNewValidatorNetwork(t, 8, nil, &mockVerifier{allowAll: true}, "governance")
+	sa := vn.GetSignatureAggregator()
+	vs := vn.GetValidatorSet()
+
+	all := qnt03Validators(12)
+	qnt03SeedSet(t, vs, all)
+
+	const msgID = "qnt03-r2-stale"
+	msgHash := []byte("qnt03-r2-stale-hash")
+	// Three soon-to-be-deactivated validators sign below T_old=8.
+	for i := 0; i < 3; i++ {
+		if err := sa.AddSignature(msgID, msgHash, all[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature[%d]: %v", i, err)
+		}
+	}
+	if sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("pre-sync: 3 signatures must not meet threshold 8")
+	}
+
+	// Epoch sync shrinks 12 -> 6 (validators at addresses 4..9 remain;
+	// addresses 1..3 and 10..12 are deactivated, their signatures stay
+	// stored but must lose quorum credit).
+	remaining := all[3:9]
+	result := vs.SyncFromQPOS(remaining, qnt03BFTThreshold(6))
+	if result.Threshold != 4 {
+		t.Fatalf("SyncFromQPOS threshold = %d, want 4", result.Threshold)
+	}
+	if result.Deactivated != 6 {
+		t.Fatalf("SyncFromQPOS deactivated = %d, want 6", result.Deactivated)
+	}
+	if got := sa.Threshold(); got != 4 {
+		t.Fatalf("aggregator threshold after shrink = %d, want 4", got)
+	}
+
+	// One new-set (corrupted) validator signs: raw count reaches T_new=4,
+	// but only 1 signer is Active — quorum must be REJECTED.
+	if err := sa.AddSignature(msgID, msgHash, all[3].Address, []byte{4}); err != nil {
+		t.Fatalf("AddSignature new-set: %v", err)
+	}
+	if got := sa.GetSignatureCount(msgID); got != 4 {
+		t.Fatalf("raw signature count = %d, want 4 (stale signatures remain stored)", got)
+	}
+	if sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("R1-P2: 3 deactivated-member + 1 active signature must NOT meet threshold 4")
+	}
+	if sa.HasQuorum(msgID) {
+		t.Fatal("R1-P2: HasQuorum must be false for a 1-active-signer message")
+	}
+	if _, err := sa.GetAggregatedSignatureForHash(msgID, msgHash); err == nil {
+		t.Fatal("R1-P2: GetAggregatedSignatureForHash must fail below the active-member quorum")
+	}
+	if _, err := sa.GetAggregatedSignature(msgID); err == nil {
+		t.Fatal("R1-P2: GetAggregatedSignature must fail below the active-member quorum")
+	}
+
+	// Replacing the stale weight with Active-member signatures completes
+	// the message: 4 Active signers meet T_new=4 (not over-rejecting).
+	for i := 4; i < 7; i++ {
+		if err := sa.AddSignature(msgID, msgHash, all[i].Address, []byte{byte(i + 1)}); err != nil {
+			t.Fatalf("AddSignature active[%d]: %v", i, err)
+		}
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("4 Active-member signatures should meet threshold 4")
+	}
+	agg, err := sa.GetAggregatedSignatureForHash(msgID, msgHash)
+	if err != nil {
+		t.Fatalf("GetAggregatedSignatureForHash at active-member quorum: %v", err)
+	}
+	if len(agg) == 0 {
+		t.Fatal("aggregated signature must not be empty")
+	}
+}
+
+// TestQNT03_R2_FallbackQuorumWithoutSet pins the nil-set fallback quorum
+// behavior (acceptance ④ of the R1-P2 round): without membership tracking
+// there is no Active filtering, and the clamped BFT floor of 2 governs —
+// 1 signature rejected, 2 signatures accepted.
+func TestQNT03_R2_FallbackQuorumWithoutSet(t *testing.T) {
+	sa := mustNewSignatureAggregator(t, 2, &mockVerifier{allowAll: true}, nil)
+	if got := sa.Threshold(); got != 2 {
+		t.Fatalf("fallback threshold = %d, want 2 (clamped floor)", got)
+	}
+
+	const msgID = "qnt03-r2-fallback"
+	msgHash := []byte("qnt03-r2-fallback-hash")
+	if err := sa.AddSignature(msgID, msgHash, types.Address{1}, []byte{1}); err != nil {
+		t.Fatalf("AddSignature[1]: %v", err)
+	}
+	if sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("1 signature must not meet the clamped floor threshold 2")
+	}
+	if sa.HasQuorum(msgID) {
+		t.Fatal("HasQuorum: 1 signature must not meet the clamped floor threshold 2")
+	}
+	if _, err := sa.GetAggregatedSignatureForHash(msgID, msgHash); err == nil {
+		t.Fatal("GetAggregatedSignatureForHash must fail with 1 signature")
+	}
+
+	if err := sa.AddSignature(msgID, msgHash, types.Address{2}, []byte{2}); err != nil {
+		t.Fatalf("AddSignature[2]: %v", err)
+	}
+	if !sa.HasQuorumForHash(msgID, msgHash) {
+		t.Fatal("2 signatures should meet the fallback threshold 2")
+	}
+	if _, err := sa.GetAggregatedSignatureForHash(msgID, msgHash); err != nil {
+		t.Fatalf("GetAggregatedSignatureForHash at fallback quorum: %v", err)
 	}
 }

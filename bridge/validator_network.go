@@ -173,12 +173,34 @@ func (vs *ValidatorSet) GetTotalStake() *big.Int {
 // GHSA-fxqx-j8qg-vjfp FIX (2026-12-14): this read is now taken under
 // vs.mu.RLock. The threshold field is written under vs.mu.Lock by
 // SetThreshold and SyncFromQPOS, and this accessor is used on the
-// SignatureAggregator quorum hot path (effectiveThreshold), so the
-// previously unsynchronized read would be a data race.
+// SignatureAggregator quorum hot path, so the previously unsynchronized
+// read would be a data race.
 func (vs *ValidatorSet) GetThreshold() int {
 	vs.mu.RLock()
 	defer vs.mu.RUnlock()
 	return vs.threshold
+}
+
+// ActiveQuorumState returns an atomic snapshot of the quorum-relevant
+// validator-set state: the set of currently Active member addresses and
+// the BFT threshold in force.
+// GHSA-fxqx-j8qg-vjfp R1-P2 FIX (2026-12-14): quorum decisions count only
+// signatures from Active members, and the (active set, threshold) pair
+// must be read under a SINGLE vs.mu critical section — reading them
+// separately would let a concurrent SyncFromQPOS shrink interleave
+// between the two reads, pairing a stale-wide active set with a
+// fresh-lower threshold and reopening the stale-signature quorum window
+// this method exists to close.
+func (vs *ValidatorSet) ActiveQuorumState() (map[types.Address]struct{}, int) {
+	vs.mu.RLock()
+	defer vs.mu.RUnlock()
+	active := make(map[types.Address]struct{}, len(vs.validators))
+	for addr, v := range vs.validators {
+		if v.Active {
+			active[addr] = struct{}{}
+		}
+	}
+	return active, vs.threshold
 }
 
 // SetThreshold updates the BFT signature threshold.
@@ -370,8 +392,7 @@ type SignatureAggregator struct {
 	// threshold is the FALLBACK quorum threshold, used only when no
 	// validatorSet is attached (standalone/test mode without membership
 	// tracking). When a validatorSet is present, the live threshold is
-	// read from validatorSet.GetThreshold() on every quorum decision —
-	// see effectiveThreshold.
+	// read from the set on every quorum decision — see quorumState.
 	// GHSA-fxqx-j8qg-vjfp FIX (2026-12-14): the aggregator previously used
 	// this constructor value as its PERMANENT threshold even when attached
 	// to a ValidatorSet, so the bridge quorum was frozen at the startup
@@ -379,6 +400,11 @@ type SignatureAggregator struct {
 	// expansion left the old (too-low) threshold in force — down to
 	// single-signature authorization on a set that grew from N=1 — and
 	// shrinkage made quorum unreachable (bridge bricked).
+	// GHSA-fxqx-j8qg-vjfp R1-P2 FIX (2026-12-14): on top of tracking the
+	// live threshold, quorum counts only signatures from currently Active
+	// validator-set members — stale signatures left by validators later
+	// deactivated at an epoch sync no longer count toward a lowered
+	// threshold after a shrink.
 	threshold    int
 	verifier     SignatureVerifier
 	validatorSet *ValidatorSet
@@ -551,9 +577,11 @@ func hexEncodeHash(h []byte) string {
 	return string(buf)
 }
 
-// GetSignatureCount returns the MAXIMUM signature count across all hashes
-// for the given messageID. This is the count used by HasQuorum (legacy,
-// any hash) and represents the best chance of reaching quorum.
+// GetSignatureCount returns the MAXIMUM RAW signature count across all
+// hashes for the given messageID. Observability only: this count is NOT
+// filtered to Active members and is NOT the quorum decision input (the
+// quorum checks count Active-member signatures internally — see
+// HasQuorum / HasQuorumForHash).
 // BRIDGE-H05 (R30, 2026-07-27): previously returned a flat count; now
 // returns the max across per-hash signature sets.
 func (sa *SignatureAggregator) GetSignatureCount(messageID string) int {
@@ -568,23 +596,27 @@ func (sa *SignatureAggregator) GetSignatureCount(messageID string) int {
 	return max
 }
 
-// effectiveThreshold returns the quorum threshold currently in force.
+// quorumState returns the quorum gates currently in force as a single
+// atomic snapshot: the set of Active member addresses whose signatures
+// count toward quorum, and the BFT threshold.
 // GHSA-fxqx-j8qg-vjfp FIX (2026-12-14): when a validatorSet is attached,
-// the threshold is read live from the set on every quorum decision, so
+// both gates are read live from the set on every quorum decision, so
 // epoch validator-set syncs (ValidatorSet.SyncFromQPOS / SetThreshold)
-// take effect for the aggregator immediately and atomically — the set
-// updates membership and threshold together under its write lock. The
-// constructor threshold is used only when no validatorSet is attached.
+// take effect for the aggregator immediately — the set updates membership
+// and threshold together under its write lock. When no validatorSet is
+// attached (standalone/test mode without membership tracking), the active
+// set is nil (no filtering is possible) and the clamped constructor
+// threshold is the fallback.
 //
 // Callers must hold sa.mu (read or write). Lock ordering: this method
 // acquires vs.mu.RLock while sa.mu is held; every aggregator path follows
 // the same sa.mu → vs.mu order and no ValidatorSet method ever calls back
 // into the aggregator, so the ordering is deadlock-free.
-func (sa *SignatureAggregator) effectiveThreshold() int {
+func (sa *SignatureAggregator) quorumState() (map[types.Address]struct{}, int) {
 	if sa.validatorSet != nil {
-		return sa.validatorSet.GetThreshold()
+		return sa.validatorSet.ActiveQuorumState()
 	}
-	return sa.threshold
+	return nil, sa.threshold
 }
 
 // Threshold returns the quorum threshold currently in force: the live
@@ -594,7 +626,49 @@ func (sa *SignatureAggregator) effectiveThreshold() int {
 func (sa *SignatureAggregator) Threshold() int {
 	sa.mu.RLock()
 	defer sa.mu.RUnlock()
-	return sa.effectiveThreshold()
+	_, threshold := sa.quorumState()
+	return threshold
+}
+
+// countActiveSignatures counts the signatures in sigs whose signer is a
+// member of active. GHSA-fxqx-j8qg-vjfp R1-P2 FIX (2026-12-14): stale
+// signatures left behind by validators that were later deactivated
+// (jailed / removed at an epoch sync) must NOT count toward the quorum
+// threshold — after a shrink, deactivated-member signatures combined with
+// a small number of new-set signatures could otherwise satisfy the
+// lowered threshold and authorize a message both honest sets would
+// reject. A nil active set (no validatorSet attached) disables filtering.
+func countActiveSignatures(sigs map[types.Address][]byte, active map[types.Address]struct{}) int {
+	if active == nil {
+		return len(sigs)
+	}
+	count := 0
+	for addr := range sigs {
+		if _, ok := active[addr]; ok {
+			count++
+		}
+	}
+	return count
+}
+
+// filterActiveSignatures returns the subset of sigs signed by members of
+// active. GHSA-fxqx-j8qg-vjfp R1-P2 FIX: aggregation must cover exactly
+// the signer set the quorum count measured — if the count only credits
+// Active members but the aggregate mixed in deactivated-member
+// signatures, proofs built from the counted set would never match the
+// stored aggregate (and vice versa). A nil active set (no validatorSet
+// attached) returns sigs unchanged.
+func filterActiveSignatures(sigs map[types.Address][]byte, active map[types.Address]struct{}) map[types.Address][]byte {
+	if active == nil {
+		return sigs
+	}
+	filtered := make(map[types.Address][]byte, len(sigs))
+	for addr, sig := range sigs {
+		if _, ok := active[addr]; ok {
+			filtered[addr] = sig
+		}
+	}
+	return filtered
 }
 
 // HasQuorum returns true if ANY single hash has accumulated enough
@@ -602,22 +676,33 @@ func (sa *SignatureAggregator) Threshold() int {
 // used by callers that don't bind to a specific payload hash.
 // BRIDGE-H05 (R30, 2026-07-27): previously checked the flat signature
 // count; now checks per-hash counts (any hash meeting threshold suffices).
-// GHSA-fxqx-j8qg-vjfp FIX: the best per-hash signature count is snapshotted
-// BEFORE the threshold is read (via effectiveThreshold), so a concurrent
-// validator-set expansion that raises the threshold is always honored —
-// the check can never authorize a signature snapshot against a stale
-// lower threshold (the ordering matters: threshold-first would reopen the
-// frozen-threshold authorization window for the duration of the check).
+// GHSA-fxqx-j8qg-vjfp FIX: the quorum gates are read AFTER the signature
+// snapshot so a concurrent validator-set expansion that raises the
+// threshold is always honored — the check can never authorize a signature
+// snapshot against a stale lower threshold. (The signature map itself is
+// frozen under sa.mu for the whole check; reading the gates last means a
+// sync that completed before the check started is always visible, and a
+// sync landing mid-check applies from the next check on.)
+// GHSA-fxqx-j8qg-vjfp R1-P2 FIX: only signatures from currently Active
+// validator-set members count toward the threshold, and the (active set,
+// threshold) pair is read atomically.
 func (sa *SignatureAggregator) HasQuorum(messageID string) bool {
 	sa.mu.RLock()
 	defer sa.mu.RUnlock()
-	best := 0
+	// Snapshot the per-hash signer sets first (frozen under sa.mu).
+	hashes := make([]map[types.Address][]byte, 0, len(sa.signatures[messageID]))
 	for _, sigs := range sa.signatures[messageID] {
-		if len(sigs) > best {
-			best = len(sigs)
+		hashes = append(hashes, sigs)
+	}
+	// Read the gates last so the freshest set state governs the decision.
+	active, threshold := sa.quorumState()
+	best := 0
+	for _, sigs := range hashes {
+		if c := countActiveSignatures(sigs, active); c > best {
+			best = c
 		}
 	}
-	return best >= sa.effectiveThreshold()
+	return best >= threshold
 }
 
 // HasQuorumForHash checks both (a) that enough signatures have been collected
@@ -635,10 +720,11 @@ func (sa *SignatureAggregator) HasQuorum(messageID string) bool {
 // BRIDGE-H05 (R30, 2026-07-27): Now checks the per-hash signature set for
 // the EXACT hash supplied. A wrong first hash no longer blocks the correct
 // hash from reaching quorum — each hash's signature count is independent.
-// GHSA-fxqx-j8qg-vjfp FIX: like HasQuorum, the signature count is
-// snapshotted before the threshold is read (effectiveThreshold), so a
-// concurrent validator-set expansion is honored and the stale startup
-// threshold can never authorize a snapshot.
+// GHSA-fxqx-j8qg-vjfp FIX: like HasQuorum, the signature set is captured
+// before the gates are read, so a concurrent validator-set expansion is
+// honored and the stale startup threshold can never authorize a snapshot.
+// GHSA-fxqx-j8qg-vjfp R1-P2 FIX: only signatures from currently Active
+// validator-set members count toward the threshold.
 func (sa *SignatureAggregator) HasQuorumForHash(messageID string, messageHash []byte) bool {
 	sa.mu.RLock()
 	defer sa.mu.RUnlock()
@@ -647,8 +733,9 @@ func (sa *SignatureAggregator) HasQuorumForHash(messageID string, messageHash []
 	if !ok {
 		return false
 	}
-	count := len(sigs)
-	return count >= sa.effectiveThreshold()
+	// Gates last: atomic (active set, threshold) snapshot from the set.
+	active, threshold := sa.quorumState()
+	return countActiveSignatures(sigs, active) >= threshold
 }
 
 // GetAggregatedSignatureForHash returns the aggregated signature for the
@@ -665,14 +752,17 @@ func (sa *SignatureAggregator) GetAggregatedSignatureForHash(messageID string, m
 	if !ok {
 		return nil, fmt.Errorf("insufficient signatures for hash: no signatures recorded for %s", hashKey)
 	}
-	// GHSA-fxqx-j8qg-vjfp FIX: snapshot the count first, then read the
-	// live threshold (see HasQuorumForHash for the ordering rationale).
-	count := len(sigs)
-	threshold := sa.effectiveThreshold()
-	if count < threshold {
-		return nil, fmt.Errorf("insufficient signatures for hash: %d < %d", count, threshold)
+	// GHSA-fxqx-j8qg-vjfp FIX: gates are read after the signature capture
+	// (see HasQuorumForHash for the ordering rationale).
+	// GHSA-fxqx-j8qg-vjfp R1-P2 FIX: count AND aggregate over exactly the
+	// Active-member subset, so the proof is a function of the signer set
+	// the quorum count measured.
+	active, threshold := sa.quorumState()
+	counted := filterActiveSignatures(sigs, active)
+	if len(counted) < threshold {
+		return nil, fmt.Errorf("insufficient signatures for hash: %d < %d", len(counted), threshold)
 	}
-	return aggregateSignaturesDeterministic(sigs), nil
+	return aggregateSignaturesDeterministic(counted), nil
 }
 
 // GetAggregatedSignature returns the aggregated signature for the hash with
@@ -687,7 +777,6 @@ func (sa *SignatureAggregator) GetAggregatedSignature(messageID string) ([]byte,
 	sa.mu.RLock()
 	defer sa.mu.RUnlock()
 
-	var bestHash string
 	var bestCount int
 	var bestSigs map[types.Address][]byte
 	// Iterate in deterministic hash-key order so ties are broken
@@ -697,23 +786,27 @@ func (sa *SignatureAggregator) GetAggregatedSignature(messageID string) ([]byte,
 		hashKeys = append(hashKeys, hk)
 	}
 	sort.Strings(hashKeys)
-	// GHSA-fxqx-j8qg-vjfp FIX: find the best per-hash count first, then
-	// compare against the live threshold (effectiveThreshold) so a
-	// concurrent validator-set sync is honored — see HasQuorumForHash.
+	// GHSA-fxqx-j8qg-vjfp FIX: capture the per-hash signer sets first,
+	// then read the gates (see HasQuorumForHash for the ordering
+	// rationale) so a concurrent validator-set sync is honored.
+	// GHSA-fxqx-j8qg-vjfp R1-P2 FIX: select the best hash by ACTIVE-member
+	// count (not raw count — the raw-best hash may hold mostly stale
+	// signatures) and aggregate over exactly the counted signer subset.
+	hashSigs := make([]map[types.Address][]byte, 0, len(hashKeys))
 	for _, hk := range hashKeys {
-		sigs := sa.signatures[messageID][hk]
-		if len(sigs) > bestCount {
-			bestHash = hk
-			bestCount = len(sigs)
+		hashSigs = append(hashSigs, sa.signatures[messageID][hk])
+	}
+	active, threshold := sa.quorumState()
+	for _, sigs := range hashSigs {
+		if c := countActiveSignatures(sigs, active); c > bestCount {
+			bestCount = c
 			bestSigs = sigs
 		}
 	}
-	threshold := sa.effectiveThreshold()
 	if bestSigs == nil || bestCount < threshold {
 		return nil, fmt.Errorf("insufficient signatures: no hash meets threshold %d", threshold)
 	}
-	_ = bestHash // used only for selection; not in the output
-	return aggregateSignaturesDeterministic(bestSigs), nil
+	return aggregateSignaturesDeterministic(filterActiveSignatures(bestSigs, active)), nil
 }
 
 // aggregateSignaturesDeterministic computes a sha256 digest over the
