@@ -688,6 +688,16 @@ func (q *QuantaureumChainAdapter) SignMessage(ctx context.Context, msg *BridgeMe
 // verification — enabling unbacked minting. The Merkle proof is now MANDATORY
 // (not optional) and bound to the message ID.
 func (q *QuantaureumChainAdapter) VerifyMessage(ctx context.Context, msg *BridgeMessage) (bool, error) {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): internal-lane (AssetLock lifecycle)
+	// messages are unsigned by construction — their authority is the lock
+	// state machine's pre-gates enforced at the internal submission lane
+	// (see QuantumBridge.submitInternalLifecycleMessage). The lane flag is
+	// unexported and settable only by that lane at submission, so externally
+	// submitted messages always take the full signature-verification path
+	// below.
+	if msg.internalLifecycle {
+		return true, nil
+	}
 	if len(msg.QuantumSignature) != Dilithium3SignatureSize {
 		return false, fmt.Errorf("invalid Dilithium3 signature size: expected %d, got %d",
 			Dilithium3SignatureSize, len(msg.QuantumSignature))
@@ -1277,21 +1287,31 @@ func (q *QuantaureumChainAdapter) lookupValidatorPubKey(addr types.Address) (*cr
 // deadline is enforced (Deadline is a target-chain height).
 // Without confirmation depth enforcement, the bridge would execute the message on the wrong fork.
 func (q *QuantaureumChainAdapter) ExecuteMessage(ctx context.Context, msg *BridgeMessage) (bool, error) {
-	valid, err := q.VerifyMessage(ctx, msg)
-	if err != nil {
-		return false, fmt.Errorf("message verification failed: %w", err)
-	}
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): internal-lane (AssetLock lifecycle)
+	// messages carry no quantum signature and no source BlockNumber (there
+	// is no external source event — their authority is the lock state
+	// machine's pre-gates). Skip the signature + source-block checks for
+	// them; the lane flag is unexported and settable only by the internal
+	// lane at submission, so externally submitted messages always take the
+	// full verification path below.
+	var err error
+	if !msg.internalLifecycle {
+		valid, verr := q.VerifyMessage(ctx, msg)
+		if verr != nil {
+			return false, fmt.Errorf("message verification failed: %w", verr)
+		}
 
-	if !valid {
-		return false, fmt.Errorf("invalid quantum signature for message %s", msg.ID)
-	}
+		if !valid {
+			return false, fmt.Errorf("invalid quantum signature for message %s", msg.ID)
+		}
 
-	//  [MEDIUM] FIX: Enforce confirmation depth check.
-	// msg.BlockNumber must be set (non-zero) for messages originating from the source chain.
-	// Messages without a BlockNumber cannot have their depth verified and must be rejected
-	// to prevent messages from being replayed immediately after verification.
-	if msg.BlockNumber == 0 {
-		return false, fmt.Errorf("message %s has no block number: cannot verify confirmation depth", msg.ID)
+		//  [MEDIUM] FIX: Enforce confirmation depth check.
+		// msg.BlockNumber must be set (non-zero) for messages originating from the source chain.
+		// Messages without a BlockNumber cannot have their depth verified and must be rejected
+		// to prevent messages from being replayed immediately after verification.
+		if msg.BlockNumber == 0 {
+			return false, fmt.Errorf("message %s has no block number: cannot verify confirmation depth", msg.ID)
+		}
 	}
 
 	// BRIDGE-CONF-01 FIX (deep-audit 2026-07-12): confirmation DEPTH is enforced

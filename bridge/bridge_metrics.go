@@ -97,6 +97,14 @@ type BridgeMetrics struct {
 	// staleness is deliberately fail-safe (no trust-set reset on refresh
 	// errors).
 	ValidatorRefreshFailures prometheus.Gauge
+
+	// GHSA-gmm8-xh55-8xj8 (QNT-04, 2026-12-14): AssetLock lifecycle lane
+	// outcomes. Labels: kind (mint|burn|unlock|refund), outcome
+	// (accepted|rejected). "accepted" means the internal-lane invariant set
+	// passed at submission (the downstream pipeline can still fail for
+	// ordinary reasons); any increasing "rejected" count is a fail-closed
+	// invariant violation and should be alerted on.
+	InternalLifecycleMessagesTotal *prometheus.CounterVec
 }
 
 // NewBridgeMetrics returns the process-wide singleton BridgeMetrics,
@@ -115,6 +123,13 @@ func NewBridgeMetrics() *BridgeMetrics {
 				Name:      "messages_submitted_total",
 				Help:      "Total cross-chain messages submitted, by source and target chain.",
 			}, []string{"source_chain", "target_chain"}),
+
+			InternalLifecycleMessagesTotal: promauto.NewCounterVec(prometheus.CounterOpts{
+				Namespace: metricsNamespace,
+				Subsystem: metricsSubsystem,
+				Name:      "internal_lifecycle_messages_total",
+				Help:      "AssetLock lifecycle messages on the internal lane (GHSA-gmm8-xh55-8xj8), by kind and outcome. A rising rejected count signals an internal invariant violation and should be alerted on.",
+			}, []string{"kind", "outcome"}),
 
 			MessagesByStatus: promauto.NewGaugeVec(prometheus.GaugeOpts{
 				Namespace: metricsNamespace,
@@ -221,6 +236,18 @@ func (m *BridgeMetrics) IncMessagesSubmitted(sourceChain, targetChain ChainID) {
 		return
 	}
 	m.MessagesSubmittedTotal.WithLabelValues(string(sourceChain), string(targetChain)).Inc()
+}
+
+// IncInternalLifecycle increments the AssetLock internal-lifecycle lane
+// outcome counter for the given kind ("mint"|"burn"|"unlock"|"refund") and
+// outcome ("accepted"|"rejected"). GHSA-gmm8-xh55-8xj8 (QNT-04): every
+// internal-lane rejection must be observable (fail-closed, never silently
+// swallowed). Nil-safe.
+func (m *BridgeMetrics) IncInternalLifecycle(kind, outcome string) {
+	if m == nil || m.InternalLifecycleMessagesTotal == nil {
+		return
+	}
+	m.InternalLifecycleMessagesTotal.WithLabelValues(kind, outcome).Inc()
 }
 
 // SetStatusCount sets the current count of messages for a given status.

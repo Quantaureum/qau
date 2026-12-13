@@ -252,6 +252,15 @@ var ErrUnauthorizedOperator = errors.New("unauthorized operator for refund")
 // `types.Address{}` as `initialAdmin` to preserve the historical
 // fail-closed test semantics — see bridge/*_test.go.
 func NewAssetLockManager(bridge *QuantumBridge, initialAdmin types.Address) *AssetLockManager {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): arm the internal lifecycle lane on the
+	// bridge. NewAssetLockManager is the ONLY permitted caller of
+	// armInternalLifecycleLane (AST call-graph guard:
+	// TestGHSA_GMM8_InternalLaneCallGraphGuard); a bridge without an
+	// AssetLockManager stays disarmed and rejects every internal-lane
+	// submission (fail-closed).
+	if bridge != nil {
+		bridge.armInternalLifecycleLane()
+	}
 	return &AssetLockManager{
 		bridge:              bridge,
 		locks:               make(map[string]*AssetLock),
@@ -808,9 +817,14 @@ func (alm *AssetLockManager) MintAsset(ctx context.Context, lockID string) error
 		Nonce: atomic.AddUint64(&alm.nonceCounter, 1),
 	}
 
-	// BRIDGE-R10-CRIT-002: route through bridge.SubmitMessage so
-	// validateMessage (including verifyQuantumSignature) is enforced.
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane.
+	// The message is unsigned by construction (there is no external signer
+	// for a state-machine-internal mint instruction); the lane replaces
+	// verifyQuantumSignature with the strict invariant set (type/ID
+	// whitelist + lock-evidence binding) and full audit/metrics. External
+	// data cannot reach this unexported lane — see the design comment on
+	// submitInternalLifecycleMessage and the AST call-graph guard test.
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "mint")); err != nil {
 		// BRIDGE-R13-H02: Mark the lock as Failed so RefundFailedLock
 		// can release the stuck source-chain funds. Previously the lock
 		// stayed in Locked status with no refund path — user funds were
@@ -895,7 +909,9 @@ func (alm *AssetLockManager) BurnAsset(ctx context.Context, lockID string) error
 		Nonce:         atomic.AddUint64(&alm.nonceCounter, 1),
 	}
 
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane
+	// (see the mint call site for the trust-source rationale).
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "burn")); err != nil {
 		// BRIDGE-R13-H02: Mark as Failed with Minted hint so RefundFailedLock
 		// can warn about potential double-spend (wrapped asset still exists
 		// on target chain). Operator must burn the wrapped asset out-of-band
@@ -1030,7 +1046,9 @@ func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, bur
 		Nonce:         atomic.AddUint64(&alm.nonceCounter, 1),
 	}
 
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane
+	// (see the mint call site for the trust-source rationale).
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "unlock")); err != nil {
 		// BRIDGE-R13-H02: Mark as Failed so RefundFailedLock can release
 		// the source-chain funds. The user already burned their wrapped
 		// assets on the target chain (BurnAsset succeeded) — refunding
@@ -1429,7 +1447,11 @@ func (alm *AssetLockManager) refundFailedLockLegacy(ctx context.Context, lockID 
 	// trusted validator keys are configured).
 	msg := alm.buildRefundMessage(lock)
 
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane
+	// (see the mint call site for the trust-source rationale). The BRIDGE-H06
+	// burn-proof invariant was already enforced above; the lane re-asserts
+	// it from the evidence snapshot.
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "refund")); err != nil {
 		return fmt.Errorf("failed to submit refund transaction: %w", err)
 	}
 
@@ -1784,6 +1806,28 @@ func (alm *AssetLockManager) HandlePendingMessageEviction(lockID string) {
 	// (or RefundFailedLockWithBurnProof if it had reached Minted).
 	reason := fmt.Sprintf("pending message evicted from bridge memory at %s (was Pending)", time.Now().Format(time.RFC3339))
 	alm.markLockFailed(lock, reason)
+}
+
+// lockEvidence builds the plain-data lifecycleLockEvidence snapshot for the
+// given lock and lifecycle kind ("mint"|"burn"|"unlock"|"refund"). The
+// caller MUST hold alm.mu and have validated the lock state already — the
+// evidence attests to exactly the state the message was derived from, and
+// the bridge re-verifies the message against it at submission
+// (GHSA-gmm8-xh55-8xj8 / QNT-04).
+func lockEvidence(lock *AssetLock, kind string) *lifecycleLockEvidence {
+	return &lifecycleLockEvidence{
+		LockID:       lock.ID,
+		Kind:         kind,
+		SourceChain:  lock.SourceChain,
+		TargetChain:  lock.TargetChain,
+		Owner:        lock.Owner,
+		Recipient:    lock.Recipient,
+		Token:        lock.TokenAddress,
+		AssetType:    lock.AssetType,
+		Amount:       lock.Amount,
+		WasMinted:    lock.wasMinted(),
+		HasBurnProof: lock.BurnProof != nil,
+	}
 }
 
 // buildRefundMessage constructs the BridgeMessage that RefundFailedLock
