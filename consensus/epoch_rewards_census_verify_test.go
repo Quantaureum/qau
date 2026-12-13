@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"math/big"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/quantaureum/qau/crypto"
@@ -424,5 +425,78 @@ func TestFilterVerifiableCensus(t *testing.T) {
 	keptAtts, _ = q.FilterVerifiableCensus(censusVerifyTestEpoch, honest, proposers)
 	if len(keptAtts) != len(honest) {
 		t.Fatalf("honest entries dropped: got %d want %d", len(keptAtts), len(honest))
+	}
+}
+
+// TestCensusVerifySessionKeyRotationEntry (P3-b-①) pins the session-key path
+// of the settlement verifier: after the validator rotates to a session key
+// with activation epoch 6, a census entry whose Target.Epoch is 6 must verify
+// against the EffectiveSessionPubKey resolution (the exact mirror of the
+// gossip intake gate), using a signature made with the session key.
+func TestCensusVerifySessionKeyRotationEntry(t *testing.T) {
+	armCensusVerifyGate(t)
+	q, kps := buildCensusVerifyQPOS(t)
+	sourceRoot := types.Hash{0xA1}
+	targetRoot := types.Hash{0xB2}
+	q.SetEpochBlockRoot(5, sourceRoot)
+	q.SetEpochBlockRoot(6, targetRoot)
+
+	v0 := q.validators.Validators()[0]
+	master := types.Address{0xFE}
+	if err := q.ApplyValidatorKeyTx(v0.Address, EncodeVKBindMaster(v0.Address, master), 1, 5); err != nil {
+		t.Fatalf("bind master failed: %v", err)
+	}
+	sessionKP, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair failed: %v", err)
+	}
+	if err := q.ApplyValidatorKeyTx(v0.Address, EncodeVKRotateSession(v0.Address, 6, sessionKP.Public.Bytes()), 2, 5); err != nil {
+		t.Fatalf("rotate session key failed: %v", err)
+	}
+
+	att := &Attestation{
+		Slot:            EpochStartSlot(6),
+		BeaconBlockRoot: types.Hash{0x01},
+		Source:          AttestationCheckpoint{Epoch: 5, Root: sourceRoot},
+		Target:          AttestationCheckpoint{Epoch: 6, Root: targetRoot},
+		ValidatorIndex:  0,
+		KeyVersion:      0,
+	}
+	if err := q.SignAttestation(att, sessionKP.Private); err != nil {
+		t.Fatalf("SignAttestation with session key failed: %v", err)
+	}
+	_ = kps // individual keys unused for this entry
+
+	if err := q.VerifyAttestationCensus(6, []*Attestation{att}, nil); err != nil {
+		t.Fatalf("session-key-signed census entry failed verification: %v", err)
+	}
+}
+
+// TestCensusVerifyRevokedValidatorEntryRejected (P3-b-②) pins the revocation
+// gate: a census entry signed by a validator whose identity was revoked (via
+// the master-bound VKOpRevoke op) fails the settlement verifier even though
+// the signature itself is cryptographically valid, and one revoked entry
+// fails the WHOLE census (fail-closed).
+func TestCensusVerifyRevokedValidatorEntryRejected(t *testing.T) {
+	armCensusVerifyGate(t)
+	q, kps := buildCensusVerifyQPOS(t)
+	sourceRoot, targetRoot := setCensusVerifyEpochRoots(t, q, censusVerifyTestEpoch)
+	atts := makeSignedCensusAttestations(t, q, kps, censusVerifyTestEpoch, sourceRoot, targetRoot)
+
+	v1 := q.validators.Validators()[1]
+	master := types.Address{0xFD}
+	if err := q.ApplyValidatorKeyTx(v1.Address, EncodeVKBindMaster(v1.Address, master), 1, censusVerifyTestEpoch-1); err != nil {
+		t.Fatalf("bind master failed: %v", err)
+	}
+	if err := q.ApplyValidatorKeyTx(master, EncodeVKRevoke(v1.Address), 2, censusVerifyTestEpoch-1); err != nil {
+		t.Fatalf("revoke failed: %v", err)
+	}
+
+	err := q.VerifyAttestationCensus(censusVerifyTestEpoch, atts, nil)
+	if err == nil {
+		t.Fatal("revoked validator's census entry was ACCEPTED — fail-closed broken")
+	}
+	if !strings.Contains(err.Error(), "revoked") {
+		t.Errorf("error should name the revocation reason, got: %v", err)
 	}
 }

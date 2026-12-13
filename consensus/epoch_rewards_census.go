@@ -807,9 +807,16 @@ func EpochRewardsCensusVerifyActive(epoch uint64) bool {
 const maxCensusVerifyKeyVersionCandidates = 8
 
 // censusVerifyWorkers is the size of the parallel signature-verification
-// worker pool used by VerifyAttestationCensus. Each Dilithium3 verification
-// costs ~1ms, so a full 1024-entry census verifies in ~128ms on 8 workers
-// instead of ~1s sequentially.
+// worker pool used by VerifyAttestationCensus. Cost model, stated honestly:
+// every census entry prepares up to 8 KeyVersion candidates (16 for the
+// Source.Epoch == 0 genesis-root case), and each Dilithium3 verification
+// costs ~1ms, so a worst-case full 1024-entry census costs 1024*8 ≈ 8k
+// verifications ≈ 8s sequentially, or ~1-2s on 8 workers — paid once per
+// epoch boundary block. The typical case is far cheaper (key version 0, the
+// default, is tried first and hits for every honestly signed entry). There is
+// deliberately NO early-exit on first candidate success: workers race
+// candidates and the per-entry verdict is "at least one candidate verified",
+// which keeps the verdict identical on every node without ordering hazards.
 const censusVerifyWorkers = 8
 
 // censusVerifyJob is one prepared signature-verification candidate: the

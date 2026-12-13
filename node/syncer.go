@@ -44,6 +44,15 @@ var (
 	// may now disagree — the caller must treat it as a hard state-trust break.
 	ErrStateRollbackAfterApply = errors.New("state rollback after failed apply failed")
 
+	// GHSA-vgrq-2x72-7m5h (CENSUS-VERIFY): the epoch-boundary block's header
+	// census failed signature verification (consensus.QPOS.
+	// VerifyAttestationCensus). Like ErrStateRootMismatch this error means
+	// the block is INVALID — the block must be rolled back and removed from
+	// the store (ProcessBlock M4-F1 path) so an honest replacement block at
+	// the same height can be stored, and a rebuild must stop at the height
+	// instead of skipping past it.
+	ErrCensusInvalid = errors.New("epoch census failed verification")
+
 	// M4-F6: the same height has exceeded the bounded retry budget. Further
 	// attempts are refused instead of accumulating mismatches forever.
 	ErrStateRootRetryExhausted = errors.New("state root retry limit exhausted for height")
@@ -1733,14 +1742,26 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 		// persisted by PutBlockWithIndex and the state was already committed
 		// by applyBlockInternal, so the only way to keep "store and state both
 		// did not advance" is to undo both here, outside the execution frame.
-		if errors.Is(err, ErrStateRootMismatch) {
+		//
+		// GHSA-vgrq-2x72-7m5h (CENSUS-VERIFY): ErrCensusInvalid joins the same
+		// removal semantics. A census-invalid block is cryptographically
+		// INVALID, not a transient apply failure: keeping it in the store
+		// would wedge the height (the honest replacement block at the same
+		// height would be refused by PutBlockWithIndex with ErrBlockConflict,
+		// and rebuildState would keep building on the invalid block). Roll
+		// back and remove exactly like the state-root mismatch path.
+		if errors.Is(err, ErrStateRootMismatch) || errors.Is(err, ErrCensusInvalid) {
 			if rbErr := s.rollbackFailedApply(blk); rbErr != nil {
 				s.reportStateFatal(rbErr.Error())
 				syncLog.Error("M4-F1: state rollback after failed apply DID NOT complete for block %d: %v — "+
 					"store and state may now disagree; state trust is broken", blk.Header.Height, rbErr)
 				return fmt.Errorf("block %d: %w: %v", blk.Header.Height, ErrStateRollbackAfterApply, rbErr)
 			}
-			if s.noteStateRootRetry(blk.Header.Height) {
+			// The retry budget is a state-root breaker only: a census-invalid
+			// block can never become valid on retry, so it must not consume
+			// the state-root budget (and must not trip ErrStateRootRetryExhausted
+			// for a height an honest replacement block can still occupy).
+			if errors.Is(err, ErrStateRootMismatch) && s.noteStateRootRetry(blk.Header.Height) {
 				return fmt.Errorf("block %d: %w", blk.Header.Height, ErrStateRootRetryExhausted)
 			}
 		} else if errors.Is(err, state.ErrStateIndexUnavailable) {
@@ -1760,12 +1781,18 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 		// A state-root mismatch is different: retrying on top of state that is
 		// already past this height can never converge, so that path above
 		// explicitly rolls the state back and removes only the block this call
-		// inserted.
+		// inserted. ErrCensusInvalid (GHSA-vgrq-2x72-7m5h) is the same class of
+		// INVALID block — unfixable by retry — and is removed by the same path.
 		if errors.Is(err, ErrStateRootMismatch) {
 			// R97d/D: mismatch was rolled back above (block deleted, state
 			// restored) — the "block KEPT" wording below would be false and has
 			// misdirected diagnostics; say what actually happened.
 			syncLog.Error("ProcessBlock: state-root mismatch on block %d (rolled back by M4-F1 — block removed from store, state restored to height %d): %v",
+				blk.Header.Height, blk.Header.Height-1, err)
+			return err
+		}
+		if errors.Is(err, ErrCensusInvalid) {
+			syncLog.Error("ProcessBlock: epoch census failed verification on block %d (rolled back by M4-F1 — block removed from store, state restored to height %d): %v",
 				blk.Header.Height, blk.Header.Height-1, err)
 			return err
 		}
@@ -2403,8 +2430,12 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 			if err := qpos.VerifyAttestationCensus(prevEpoch, atts, prop); err != nil {
 				syncLog.Error("applyEpochRewards: block %d header census for epoch %d FAILED verification — rejecting block: %v",
 					blk.Header.Height, prevEpoch, err)
-				return fmt.Errorf("block %d epoch %d census failed verification: %w",
-					blk.Header.Height, prevEpoch, err)
+				// GHSA-vgrq-2x72-7m5h: wrap the sentinel so ProcessBlock's
+				// M4-F1 removal path and rebuildRange's fail-closed stop can
+				// identify this as an INVALID block (not a transient apply
+				// failure) via errors.Is.
+				return fmt.Errorf("block %d epoch %d census failed verification: %w: %w",
+					blk.Header.Height, prevEpoch, ErrCensusInvalid, err)
 			}
 			rewards = qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
 		} else {
@@ -6114,6 +6145,26 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 					break
 				}
 				syncLog.Error("rebuildState: block %d rejected by state-root validation (%v) — state rolled "+
+					"back to height %d and the range stopped (fail-closed); the block remains in the store (R8)",
+					h, err, h-1)
+				break
+			}
+			// GHSA-vgrq-2x72-7m5h (CENSUS-VERIFY): a census-invalid block is
+			// INVALID, not a transient apply failure — skipping it with the
+			// generic continue below would keep building state on top of a
+			// block whose settlement never legitimately happened. Stop the
+			// range at the height (fail-closed), same shape as the
+			// state-root-mismatch branch; the block stays in the store (a
+			// rebuild does not own the stored chain data).
+			if errors.Is(err, ErrCensusInvalid) {
+				if rbErr := s.rollbackRebuildApply(h); rbErr != nil {
+					s.reportStateFatal(rbErr.Error())
+					syncLog.Error("rebuildState: block %d rejected by census verification and the state "+
+						"rollback DID NOT complete: %v — store and state may now disagree; state trust is broken (R8)",
+						h, rbErr)
+					break
+				}
+				syncLog.Error("rebuildState: block %d rejected by census verification (%v) — state rolled "+
 					"back to height %d and the range stopped (fail-closed); the block remains in the store (R8)",
 					h, err, h-1)
 				break
