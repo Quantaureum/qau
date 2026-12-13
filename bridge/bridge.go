@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -931,6 +932,19 @@ var internalLifecycleKinds = map[string]bool{
 	"burn":   true,
 	"unlock": true,
 	"refund": true,
+}
+
+// internalLifecycleKindFromID extracts the lifecycle kind from a lane
+// message ID ("<lockID>-<kind>") for metric labeling. Returns "unknown"
+// when the suffix is not a whitelisted kind (the ID invariant itself is
+// enforced by verifyInternalLifecycleMessage at submission).
+func internalLifecycleKindFromID(id string) string {
+	if idx := strings.LastIndex(id, "-"); idx >= 0 {
+		if kind := id[idx+1:]; internalLifecycleKinds[kind] {
+			return kind
+		}
+	}
+	return "unknown"
 }
 
 type RateLimiter struct {
@@ -2600,6 +2614,30 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 		q.mu.RUnlock()
 		return fmt.Errorf("message %s is not pending (status: %s)", msg.ID, msg.Status)
 	}
+	// GHSA-gmm8-xh55-8xj8 R1 follow-up (P2-1): content re-binding for
+	// internal-lane messages. Exported accessors (GetMessage,
+	// GetMessagesByStatus) return deep copies that PRESERVE the lane flag,
+	// so an in-process caller can hold a flag-carrying handle and mutate
+	// fund-carrying fields (Amount/Recipient/...) before calling the
+	// exported ProcessMessage. External messages are content-bound via
+	// quorum signatures instead; internal-lane messages are re-bound here
+	// against the stored original via computeMessageHash. Any divergence
+	// is fail-closed: rejected, counted on the rejected metric, WARN-logged.
+	if msg.internalLifecycle {
+		original, stored := q.messages[msg.ID]
+		if !stored || original == nil {
+			q.mu.RUnlock()
+			reason := fmt.Errorf("internal lifecycle message %s has no stored original to re-bind against", msg.ID)
+			q.recordInternalLifecycleOutcome(msg, internalLifecycleKindFromID(msg.ID), "rejected", reason)
+			return reason
+		}
+		if subtle.ConstantTimeCompare(computeMessageHash(original), computeMessageHash(msg)) != 1 {
+			q.mu.RUnlock()
+			reason := fmt.Errorf("internal lifecycle message %s does not match the stored original (content re-binding failed; tampered handle?)", msg.ID)
+			q.recordInternalLifecycleOutcome(msg, internalLifecycleKindFromID(msg.ID), "rejected", reason)
+			return reason
+		}
+	}
 	q.mu.RUnlock()
 
 	// Verify message (safe: per-message lock held)
@@ -2854,11 +2892,18 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 // hook (eviction becomes a no-op for AssetLock state, restoring pre-fix
 // behavior for tests that don't care about lock state).
 //
-// Safe to call at any time (acquires q.mu). The hook is invoked under
-// q.mu — implementations must NOT acquire q.mu recursively or call back
-// into the bridge (deadlock risk). The AssetLockManager's
-// HandlePendingMessageEviction acquires alm.mu (a different lock), which
-// is safe.
+// Safe to call at any time (acquires q.mu).
+//
+// Locking contract (corrected by the P2-2 follow-up to
+// GHSA-gmm8-xh55-8xj8): the hook is invoked AFTER evictOldMessages has
+// released q.mu — historically it ran WHILE q.mu was held, which meant the
+// hook must not acquire q.mu, and the prior doc claim that acquiring
+// alm.mu was "safe" was wrong: AssetLockManager lifecycle methods
+// (Mint/Burn/Unlock/refund) hold alm.mu and then take q.mu, so hook-under-
+// q.mu taking alm.mu formed an ABBA lock-order window with them. With the
+// deferred invocation the q.mu→alm.mu edge no longer exists while the hook
+// runs; hook implementations must still not acquire q.mu (they may safely
+// take alm.mu, as HandlePendingMessageEviction does).
 func (q *QuantumBridge) SetPendingEvictionHook(hook func(messageID string)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -3088,9 +3133,47 @@ func (q *QuantumBridge) reconcileMemoryWithStore() {
 // evictOldMessages removes completed/expired messages when the store exceeds maxMessages.
 // audit-fix R2-L4: prevents unbounded memory growth in the bridge message store.
 // H-3 FIX: also caps finalizedIDs to prevent unbounded growth.
+// evictOldMessages bounds the in-memory state by evicting terminal and
+// stale-PENDING messages.
+//
+// GHSA-gmm8-xh55-8xj8 R1 follow-up (P2-2): the pending-eviction hook is
+// now invoked AFTER q.mu has been released. Previously the hook ran while
+// q.mu was held, and AssetLockManager.HandlePendingMessageEviction takes
+// alm.mu — while the lifecycle methods (Mint/Burn/Unlock/refund) hold
+// alm.mu and then take q.mu in submitMessageWithLane. That is a textbook
+// ABBA lock-order window: a lifecycle submit could block on q.mu held by
+// eviction while eviction blocked on alm.mu held by the same submitter.
+// Deferring the hook removes the q.mu→alm.mu acquisition edge entirely.
+// Behavioral note: the hook now fires after the evicted message has been
+// deleted from the bridge maps; HandlePendingMessageEviction only uses
+// the ID against its own lock state, so this is equivalent for it.
 func (q *QuantumBridge) evictOldMessages() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	batch := q.evictOldMessagesLocked()
+	q.mu.Unlock()
+
+	if batch.hook != nil {
+		for _, id := range batch.ids {
+			batch.hook(id)
+		}
+	}
+}
+
+// pendingEvictionBatch carries the hook function (snapshot under q.mu, so
+// a concurrent SetPendingEvictionHook(nil) cannot race the deferred
+// invocation) and the IDs whose PENDING messages were evicted.
+type pendingEvictionBatch struct {
+	hook func(messageID string)
+	ids  []string
+}
+
+// evictOldMessagesLocked is the locked body of evictOldMessages. Caller
+// must hold q.mu for writing; the function does NOT release it.
+func (q *QuantumBridge) evictOldMessagesLocked() pendingEvictionBatch {
+	var batch pendingEvictionBatch
+	// Snapshot the hook under q.mu so the deferred (post-unlock) invocation
+	// cannot race a concurrent SetPendingEvictionHook(nil).
+	batch.hook = q.pendingEvictionHook
 
 	// R43-BRIDGE-MSG-01 FIX (2026-08-03): first, bound the in-memory
 	// `messages` map to maxMessagesInMemory (the tighter, lower cap)
@@ -3103,7 +3186,7 @@ func (q *QuantumBridge) evictOldMessages() {
 	q.sweepMessages()
 
 	if len(q.messages) <= q.maxMessages && len(q.finalizedIDs) <= maxFinalizedIDs {
-		return
+		return batch
 	}
 
 	// S2-9 [LOW] FIX: collect keys to delete before iteration to avoid skipped entries
@@ -3129,7 +3212,7 @@ func (q *QuantumBridge) evictOldMessages() {
 	}
 
 	if len(q.messages) <= q.maxMessages {
-		return
+		return batch
 	}
 
 	// Evict executed, failed, and expired messages first
@@ -3156,7 +3239,7 @@ func (q *QuantumBridge) evictOldMessages() {
 				delete(chainMap, id)
 			}
 			if len(q.messages) <= q.maxMessages {
-				return
+				return batch
 			}
 		}
 	}
@@ -3176,17 +3259,16 @@ func (q *QuantumBridge) evictOldMessages() {
 			}
 		}
 		for _, id := range toEvict {
-			// BRIDGE-R15-CRIT-002 (2026-07-22): Invoke the pending
-			// eviction hook BEFORE deleting the message so the
-			// AssetLockManager can mark the corresponding AssetLock as
-			// Failed (giving the operator a refund path). Without this
-			// hook, the user's locked assets would be permanently stuck
-			// on the source chain. The hook is nil-safe — if no hook
-			// is registered, eviction proceeds without lock-state
-			// mutation (restoring pre-fix behavior for tests).
-			if q.pendingEvictionHook != nil {
-				q.pendingEvictionHook(id)
-			}
+			// BRIDGE-R15-CRIT-002 (2026-07-22): notify the pending-eviction
+			// hook so the AssetLockManager can mark the corresponding
+			// AssetLock as Failed (giving the operator a refund path).
+			// Without this hook, the user's locked assets would be
+			// permanently stuck on the source chain.
+			// P2-2 (GHSA-gmm8-xh55-8xj8 R1 follow-up): the hook is DEFERRED
+			// until evictOldMessages has released q.mu — see the function
+			// comment for the ABBA rationale. The ID is collected here and
+			// the hook (snapshotted under q.mu) fires post-unlock.
+			batch.ids = append(batch.ids, id)
 			q.markFinalized(id)
 			delete(q.messages, id)
 			delete(q.messagesByStatus[MessageStatusPending], id)
@@ -3201,10 +3283,11 @@ func (q *QuantumBridge) evictOldMessages() {
 				delete(chainMap, id)
 			}
 			if len(q.messages) <= q.maxMessages {
-				return
+				return batch
 			}
 		}
 	}
+	return batch
 }
 
 // VerifyMessage verifies a cross-chain message using proof
@@ -3801,6 +3884,32 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 				q.mu.RUnlock()
 				msgMu.Unlock()
 				continue
+			}
+			// GHSA-gmm8-xh55-8xj8 R1 follow-up (P2-1): same content
+			// re-binding as ProcessMessage's entry gate — the deepCopy
+			// handle from GetMessagesByStatus preserves the lane flag, so
+			// a mutated handle must not drive a divergent payload into
+			// execution. On mismatch: reject, count, WARN, and advance the
+			// retry bookkeeping so computeBackoff throttles the loop
+			// instead of hot-spinning on a bad handle.
+			if msg.internalLifecycle {
+				original, stored := q.messages[msg.ID]
+				if !stored || original == nil ||
+					subtle.ConstantTimeCompare(computeMessageHash(original), computeMessageHash(msg)) != 1 {
+					q.mu.RUnlock()
+					msgMu.Unlock()
+					reason := fmt.Errorf("internal lifecycle message %s failed content re-binding on VERIFIED retry (missing original or tampered handle)", msg.ID)
+					q.recordInternalLifecycleOutcome(msg, internalLifecycleKindFromID(msg.ID), "rejected", reason)
+					q.logger.Warn("internal lifecycle message retry rejected", map[string]any{
+						"messageID": msg.ID,
+						"reason":    reason.Error(),
+					})
+					q.mu.Lock()
+					q.retryAttempts[msg.ID]++
+					q.lastRetryTime[msg.ID] = time.Now()
+					q.mu.Unlock()
+					continue
+				}
 			}
 			q.mu.RUnlock()
 

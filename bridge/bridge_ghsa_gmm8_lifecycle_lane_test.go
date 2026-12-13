@@ -680,3 +680,208 @@ func TestGHSA_GMM8_InternalLaneCallGraphGuard(t *testing.T) {
 			strings.Join(apiReferences, "\n"))
 	}
 }
+
+// TestGHSA_GMM8_ProcessMessageRejectsTamperedHandle covers the P2-1 R1
+// follow-up: exported accessors return deep copies that preserve the lane
+// flag, so an in-process caller can mutate a handle (Amount/Recipient/...)
+// and call the exported ProcessMessage. The entry gate must re-fetch the
+// stored original and reject any content divergence (fail-closed, counted,
+// WARN-logged). The pristine handle still processes to EXECUTED.
+func TestGHSA_GMM8_ProcessMessageRejectsTamperedHandle(t *testing.T) {
+	ctx := context.Background()
+	b, alm, _, _ := gmm8SetupBridge(t)
+	insertLockedLock(alm, "lock-tampered-handle", "source-chain", "target-chain")
+
+	if err := alm.MintAsset(ctx, "lock-tampered-handle"); err != nil {
+		t.Fatalf("MintAsset failed: %v", err)
+	}
+	id := "lock-tampered-handle-mint"
+
+	before := testutil.ToFloat64(b.metrics.InternalLifecycleMessagesTotal.WithLabelValues("mint", "rejected"))
+
+	// Tampered handle: same flag, divergent amount.
+	tampered := gmm8StoredMessage(t, b, id)
+	tampered.Amount = "999999"
+	err := b.ProcessMessage(ctx, tampered)
+	after := testutil.ToFloat64(b.metrics.InternalLifecycleMessagesTotal.WithLabelValues("mint", "rejected"))
+
+	if err == nil {
+		t.Fatal("ProcessMessage must reject a mutated internal-lane handle")
+	}
+	if !strings.Contains(err.Error(), "content re-binding failed") {
+		t.Fatalf("expected content re-binding rejection, got: %v", err)
+	}
+	if after-before != 1 {
+		t.Fatalf("rejected metric delta = %v, want 1", after-before)
+	}
+
+	// The stored original is untouched: a pristine handle still executes.
+	pristine := gmm8StoredMessage(t, b, id)
+	if pristine.Amount != "1000" {
+		t.Fatalf("stored original was mutated by the rejected call: %q", pristine.Amount)
+	}
+	if err := b.ProcessMessage(ctx, pristine); err != nil {
+		t.Fatalf("pristine handle should still process: %v", err)
+	}
+	if got := gmm8StoredMessage(t, b, id); got.Status != MessageStatusExecuted {
+		t.Fatalf("message should be EXECUTED after processing, got %s", got.Status)
+	}
+}
+
+// TestGHSA_GMM8_VerifiedRetryWithFaithfulHandle is the positive control for
+// the P2-1 VERIFIED-retry re-bind: a faithful handle (fresh deepCopy of the
+// stored original) must still execute through processPendingBatch. The
+// rejection branch of the retry re-bind is not deterministically reachable
+// from outside the loop (the loop always fetches its own faithful handle);
+// it mirrors the ProcessMessage entry gate covered by
+// TestGHSA_GMM8_ProcessMessageRejectsTamperedHandle.
+func TestGHSA_GMM8_VerifiedRetryWithFaithfulHandle(t *testing.T) {
+	ctx := context.Background()
+	b, alm, _, _ := gmm8SetupBridge(t)
+	insertLockedLock(alm, "lock-retry-ctrl", "source-chain", "target-chain")
+
+	if err := alm.MintAsset(ctx, "lock-retry-ctrl"); err != nil {
+		t.Fatalf("MintAsset failed: %v", err)
+	}
+	id := "lock-retry-ctrl-mint"
+
+	// Transition the stored message to VERIFIED (mirrors ProcessMessage's
+	// PENDING -> VERIFIED bookkeeping) so the retry loop picks it up.
+	msg := gmm8StoredMessage(t, b, id)
+	b.mu.Lock()
+	msg.Status = MessageStatusVerified
+	if internalMsg, ok := b.messages[id]; ok {
+		internalMsg.Status = MessageStatusVerified
+	}
+	delete(b.messagesByStatus[MessageStatusPending], id)
+	if b.messagesByStatus[MessageStatusVerified] == nil {
+		b.messagesByStatus[MessageStatusVerified] = make(map[string]bool)
+	}
+	b.messagesByStatus[MessageStatusVerified][id] = true
+	b.mu.Unlock()
+
+	sem := make(chan struct{}, MaxConcurrentProcessing)
+	b.processPendingBatch(sem)
+
+	// The retry loop executes in a goroutine — poll for the EXECUTED
+	// transition instead of asserting synchronously.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got := gmm8StoredMessage(t, b, id); got.Status == MessageStatusExecuted {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("VERIFIED message with a faithful handle should execute via the retry path, got %s", got.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestGHSA_GMM8_PendingEvictionHookRunsAfterUnlock covers the P2-2 R1
+// follow-up: the pending-eviction hook must fire AFTER evictOldMessages
+// released q.mu (no ABBA window with the lifecycle methods' alm.mu -> q.mu
+// order), and the evicted lock must be marked Failed by the real
+// AssetLockManager hook.
+func TestGHSA_GMM8_PendingEvictionHookRunsAfterUnlock(t *testing.T) {
+	ctx := context.Background()
+	b, alm, _, _ := gmm8SetupBridge(t)
+
+	// Insert a PENDING lock whose message will be evicted as stale-PENDING.
+	lock := &AssetLock{
+		ID:           "lock-evicted",
+		SourceChain:  "source-chain",
+		TargetChain:  "target-chain",
+		AssetType:    AssetTypeQRC20,
+		TokenAddress: types.Address{0x11},
+		Amount:       bigNewInt(1000),
+		Owner:        types.Address{0xAA},
+		Recipient:    types.Address{0xBB},
+		Status:       LockStatusPending,
+		LockTxHash:   "0xmocktxhash",
+		CreatedAt:    time.Now().Unix(),
+	}
+	alm.mu.Lock()
+	alm.locks[lock.ID] = lock
+	alm.locksByOwner[lock.Owner] = append(alm.locksByOwner[lock.Owner], lock.ID)
+	if alm.locksByStatus[LockStatusPending] == nil {
+		alm.locksByStatus[LockStatusPending] = make(map[string]bool)
+	}
+	alm.locksByStatus[LockStatusPending][lock.ID] = true
+	alm.mu.Unlock()
+
+	// Insert a stale PENDING message directly into the bridge state.
+	msg := &BridgeMessage{
+		ID:            lock.ID,
+		SourceChain:   "source-chain",
+		TargetChain:   "target-chain",
+		SourceAddress: types.Address{0xAA}.ToHexAddress(),
+		TargetAddress: types.Address{0xBB}.ToHexAddress(),
+		AssetType:     AssetTypeQRC20,
+		AssetID:       types.Address{0x11}.ToHexAddress(),
+		Amount:        "1000",
+		MessageType:   MessageTypeAssetTransfer,
+		Nonce:         950,
+		Timestamp:     time.Now().Add(-2 * time.Hour).Unix(),
+		Status:        MessageStatusPending,
+	}
+	b.mu.Lock()
+	b.messages[msg.ID] = msg
+	if b.messagesByStatus[MessageStatusPending] == nil {
+		b.messagesByStatus[MessageStatusPending] = make(map[string]bool)
+	}
+	b.messagesByStatus[MessageStatusPending][msg.ID] = true
+	if b.messagesBySourceChain[msg.SourceChain] == nil {
+		b.messagesBySourceChain[msg.SourceChain] = make(map[string]bool)
+	}
+	b.messagesBySourceChain[msg.SourceChain][msg.ID] = true
+	if b.messagesByTargetChain[msg.TargetChain] == nil {
+		b.messagesByTargetChain[msg.TargetChain] = make(map[string]bool)
+	}
+	b.messagesByTargetChain[msg.TargetChain][msg.ID] = true
+	b.mu.Unlock()
+
+	// Wire the REAL hook. Inside the hook, q.mu must be free (TryLock
+	// succeeds) — pre-fix, evictOldMessages invoked the hook while holding
+	// q.mu and TryLock would fail.
+	b.SetPendingEvictionHook(alm.HandlePendingMessageEviction)
+
+	hookFired := make(chan string, 1)
+	prev := b.pendingEvictionHook
+	b.mu.Lock()
+	b.pendingEvictionHook = func(messageID string) {
+		if !b.mu.TryLock() {
+			t.Error("eviction hook invoked while q.mu still held (ABBA window not fixed)")
+		} else {
+			b.mu.Unlock()
+		}
+		hookFired <- messageID
+		prev(messageID)
+	}
+	b.mu.Unlock()
+
+	// Force the stale-PENDING eviction branch: maxMessages == 0 is the
+	// "no cap" sentinel that only guards SubmitMessage; in evictOldMessages
+	// every cap check becomes "len(map) > 0", so our single stale-PENDING
+	// message enters the eviction path.
+	b.mu.Lock()
+	b.maxMessages = 0
+	b.mu.Unlock()
+	b.evictOldMessages()
+
+	select {
+	case firedID := <-hookFired:
+		if firedID != lock.ID {
+			t.Fatalf("hook fired for %q, want %q", firedID, lock.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("eviction hook never fired")
+	}
+
+	// The message was evicted and the lock marked Failed by the real hook.
+	if _, err := b.GetMessage(ctx, msg.ID); err == nil {
+		t.Fatal("stale PENDING message should have been evicted")
+	}
+	got, ok := alm.GetLock(lock.ID)
+	if !ok || got.Status != LockStatusFailed {
+		t.Fatalf("lock should be Failed after pending-message eviction, got %+v (ok=%v)", got, ok)
+	}
+}
