@@ -9,13 +9,13 @@ package node
 // staking state) together with the height and canonical block hash it
 // covered. A later boot that still finds the anchor hash on its chain trusts
 // the checkpointed transactions for the range they cover and only reads the
-// blocks above it; both paths then replay the same phased pipeline
-// (stake sync -> genesis re-add -> unstakes -> reward claims), so the rebuilt
-// staking state is identical to a full scan of the same tip by construction.
-// A missing, corrupt, or non-matching checkpoint falls back to the full
-// genesis scan, and a crash mid-scan simply leaves the previous checkpoint in
-// place, so the next boot re-reads everything above it — no staking
-// transaction can be skipped.
+// blocks above it; both paths then replay the same block-ordered pipeline
+// (genesis stakes first, then every collected operation in chain order), so
+// the rebuilt staking state is identical to a full scan of the same tip by
+// construction. A missing, corrupt, or non-matching checkpoint falls back to
+// the full genesis scan, and a crash mid-scan simply leaves the previous
+// checkpoint in place, so the next boot re-reads everything above it — no
+// staking transaction can be skipped.
 
 import (
 	"encoding/json"
@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/quantaureum/qau/economics"
@@ -46,7 +47,13 @@ const (
 	// all (an ordinary transfer to the staking system address was collected as
 	// a stake), so every v1 file is discarded and the full scan reruns.
 	// GHSA-p3pj-jr6q-7c67.
-	stakingScanCheckpointVersion = 2
+	//
+	// v3: records carry Seq, the scanner's per-pass collection order, so the
+	// replay can restore the exact in-block transaction order across the
+	// stake/unstake/reward category split. Checkpoints written before this
+	// field existed cannot order same-block operations and are discarded.
+	// GHSA-8r75-98wg-h57w.
+	stakingScanCheckpointVersion = 3
 
 	// stakingScanCheckpointFile is the checkpoint file name inside the node
 	// data directory.
@@ -60,13 +67,17 @@ const (
 
 // stakingScanRecord is one staking-related transaction collected by the scan,
 // checkpointed so a restart can replay it without re-reading its block. The
-// fields mirror exactly the parts of encoding.Transaction the scan consumes.
+// From/To/Value/PublicKey/BlockHeight fields mirror exactly the parts of
+// encoding.Transaction the scan consumes; Seq is scan metadata — the record's
+// position within its scan pass — and lets the replay restore the exact
+// in-block transaction order across the stake/unstake/reward category split.
 type stakingScanRecord struct {
 	From        string `json:"from"`
 	To          string `json:"to,omitempty"`
 	Value       string `json:"value,omitempty"`
 	PublicKey   []byte `json:"public_key,omitempty"`
 	BlockHeight uint64 `json:"block_height"`
+	Seq         uint64 `json:"seq,omitempty"`
 }
 
 // stakingScanCheckpoint is the persisted scan coverage: every staking
@@ -221,6 +232,13 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 	unstakeContract := economics.UnstakeContractAddress
 	rewardsContract := economics.RewardsContractAddress
 
+	// seq numbers the records this pass collects, following the block's
+	// transaction list order. The replay sorts by (BlockHeight, Seq), so
+	// operations inside one block are replayed in exactly the order live
+	// processing encountered them — the category split into stakes/unstakes/
+	// rewards slices must not reorder them (GHSA-8r75-98wg-h57w).
+	seq := uint64(0)
+
 	for height := fromHeight; height <= toHeight; height++ {
 		blk, err := n.blockStore.GetBlockByHeight(height)
 		if err != nil {
@@ -271,13 +289,19 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 			// Categorize by operation type (same branch order as the original
 			// scan: a positive-value stake wins over an unstake type match).
 			if isStake && tx.Value != nil && tx.Value.Sign() > 0 {
+				rec.Seq = seq
+				seq++
 				nodeLog.Info("Found stake tx at block %d: from=%x, value=%s",
 					height, tx.From[:8], tx.Value.String())
 				res.stakes = append(res.stakes, rec)
 			} else if isUnstake {
+				rec.Seq = seq
+				seq++
 				nodeLog.Info("Found unstake tx at block %d: from=%x", height, tx.From[:8])
 				res.unstakes = append(res.unstakes, rec)
 			} else if isReward {
+				rec.Seq = seq
+				seq++
 				nodeLog.Info("Found reward claim tx at block %d: from=%x", height, tx.From[:8])
 				res.rewards = append(res.rewards, rec)
 			}
@@ -321,7 +345,8 @@ func (n *Node) maybeSaveStakingScanCheckpoint(base *stakingScanCheckpoint, scan 
 	}
 	if base != nil {
 		// base covers [1..base.LastHeight] and the scan covers the blocks
-		// above it; both are in block order, so concatenation preserves order.
+		// above it; both are in block order (and Seq-ordered within each scan
+		// segment), so concatenation preserves the replay order.
 		cp.Stakes = append(base.Stakes, cp.Stakes...)
 		cp.Unstakes = append(base.Unstakes, cp.Unstakes...)
 		cp.Rewards = append(base.Rewards, cp.Rewards...)
@@ -355,6 +380,51 @@ func stakingRecordsUpTo(recs []stakingScanRecord, height uint64) []stakingScanRe
 		}
 	}
 	return kept
+}
+
+// stakingScanOpKind discriminates the three collected record groups during the
+// block-ordered replay.
+type stakingScanOpKind int
+
+const (
+	stakingScanOpStake stakingScanOpKind = iota
+	stakingScanOpUnstake
+	stakingScanOpReward
+)
+
+// stakingScanOp is one replay step: a collected record plus its category.
+type stakingScanOp struct {
+	kind   stakingScanOpKind
+	record stakingScanRecord
+}
+
+// mergeStakingScanOps interleaves the three per-category record lists into one
+// timeline in chain order: ascending block height, and within a block the
+// scanner's collection order (Seq, which follows the block's transaction
+// list). The sort is stable, so records whose Seq cannot discriminate them
+// (all-zero Seqs from a writer that predated the field) keep their append
+// order — the pre-fix category order — instead of an arbitrary map-like
+// shuffle. A checkpoint resume feeds base records (heights at or below
+// base.LastHeight) followed by freshly scanned ones (strictly greater
+// heights), so (BlockHeight, Seq) is a total order over the merged input.
+func mergeStakingScanOps(stakes, unstakes, rewards []stakingScanRecord) []stakingScanOp {
+	ops := make([]stakingScanOp, 0, len(stakes)+len(unstakes)+len(rewards))
+	for _, rec := range stakes {
+		ops = append(ops, stakingScanOp{kind: stakingScanOpStake, record: rec})
+	}
+	for _, rec := range unstakes {
+		ops = append(ops, stakingScanOp{kind: stakingScanOpUnstake, record: rec})
+	}
+	for _, rec := range rewards {
+		ops = append(ops, stakingScanOp{kind: stakingScanOpReward, record: rec})
+	}
+	sort.SliceStable(ops, func(i, j int) bool {
+		if ops[i].record.BlockHeight != ops[j].record.BlockHeight {
+			return ops[i].record.BlockHeight < ops[j].record.BlockHeight
+		}
+		return ops[i].record.Seq < ops[j].record.Seq
+	})
+	return ops
 }
 
 // startStakingScanCheckpointing periodically advances the staking scan
