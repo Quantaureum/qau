@@ -348,6 +348,29 @@ func TestStakingMirrorLiveMatchesRescan(t *testing.T) {
 	if !containsLine(wantLive, fmt.Sprintf("unstake[%x]=amount:%s", addrB[:8], gateStakeUnit.String())) {
 		t.Fatalf("B's unstake request line missing or wrong in dump:\n%s", wantLive)
 	}
+
+	// P3-5.2 (review round 1): the two paths must also agree on the QPOS
+	// consensus set — membership and weights item by item. The rescan flow
+	// syncs QPOS from the rebuilt ledger exactly as runPendingStakingResync
+	// does after syncStakingFromChain.
+	rescan.syncQPOSValidatorsFromStaking()
+	liveVS := live.blockProducer.QPOS().GetValidatorSet()
+	rescanVS := rescan.blockProducer.QPOS().GetValidatorSet()
+	if liveVS == nil || rescanVS == nil {
+		t.Fatalf("QPOS validator sets must exist (live=%v rescan=%v)", liveVS, rescanVS)
+	}
+	if liveVS.Size() != rescanVS.Size() {
+		t.Fatalf("QPOS set sizes diverge: live=%d rescan=%d", liveVS.Size(), rescanVS.Size())
+	}
+	for _, v := range liveVS.Validators() {
+		other := rescanVS.GetValidator(v.Address)
+		if other == nil {
+			t.Fatalf("QPOS member %x present on live but missing on rescan", v.Address[:8])
+		}
+		if v.Stake == nil || other.Stake == nil || v.Stake.Cmp(other.Stake) != 0 {
+			t.Fatalf("QPOS weight for %x diverges: live=%v rescan=%v", v.Address[:8], v.Stake, other.Stake)
+		}
+	}
 }
 
 // TestStakingMirrorHonestPathUnchanged proves the gate does not alter the
@@ -434,6 +457,56 @@ func TestStakingMirrorDefersOnMissingReceipt(t *testing.T) {
 	}
 	if !n.stakingResyncPending.Load() {
 		t.Fatal("missing-receipt deferral must queue the R79 rescan")
+	}
+}
+
+// TestStakingMirrorPartialBlockDefersMissingReceipt is the P3-5.1 (review
+// round 1) live-side negative: within ONE block, a stake whose receipt is
+// persisted is credited while a stake whose receipt is missing is skipped
+// fail-closed (per-tx continue) and the R79 rescan is queued. Both
+// transactions executed successfully — only the receipt presence differs.
+func TestStakingMirrorPartialBlockDefersMissingReceipt(t *testing.T) {
+	kp := gateKeyPair(t)
+	from := kp.Public.Address()
+	initial := new(big.Int).Add(new(big.Int).Mul(gateStakeUnit, big.NewInt(2)), big.NewInt(300000))
+
+	st := state.NewStateDB()
+	st.SetBalance(from, initial)
+
+	first := gateStakeTx(t, kp, 0, gateStakeUnit, "partial")
+	second := gateStakeTx(t, kp, 1, gateStakeUnit, "partial")
+
+	receipts := gateExecute(t, []*encoding.Transaction{first, second}, st, 1)
+	if receipts[0].Status != 1 || receipts[1].Status != 1 {
+		t.Fatalf("precondition: both stakes must execute successfully: %d %d", receipts[0].Status, receipts[1].Status)
+	}
+
+	blk := &encoding.Block{
+		Header:       &encoding.BlockHeader{Height: 1, Timestamp: 1700000000, ProposerAddr: types.Address{19: 0x77}},
+		Transactions: []*encoding.Transaction{first, second},
+	}
+	bs := gateNewBlockStore(t)
+	gatePutBlocks(t, bs, blk)
+	// Only the first transaction's receipt is persisted: the second one's
+	// receipt is missing (fast-sync staging shape within one block).
+	gateStoreReceipts(t, bs, blk, receipts[:1])
+
+	n, qpos := gateNewNode(t, bs)
+	n.syncStakingFromBlock(blk)
+
+	// The receipt-backed stake is credited exactly once; the missing-receipt
+	// stake contributed nothing.
+	if info, _ := n.stakingManager.GetStake(from); info == nil || info.Amount.Cmp(gateStakeUnit) != 0 {
+		t.Fatalf("receipt-backed stake must be credited once, got %v", info)
+	}
+	if n.stakingManager.GetTotalStaked().Cmp(gateStakeUnit) != 0 {
+		t.Fatalf("totalStaked %s; want %s", n.stakingManager.GetTotalStaked(), gateStakeUnit)
+	}
+	if rec := qpos.GetValidatorSet().GetValidator(from); rec == nil || rec.Stake.Cmp(gateStakeUnit) != 0 {
+		t.Fatalf("QPOS weight %v; want %s (deferred tx must not mint weight)", rec, gateStakeUnit)
+	}
+	if !n.stakingResyncPending.Load() {
+		t.Fatal("missing-receipt stake in the same block must queue the R79 rescan")
 	}
 }
 

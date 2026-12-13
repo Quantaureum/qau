@@ -6683,7 +6683,13 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 		// node has not executed the block locally (fast-sync staging) and
 		// must not guess from raw fields: skip fail-closed and let the R79
 		// rescan replay the block once the receipts exist.
-		if isStake || isUnstake || isReward {
+		//
+		// P3-7 (review round 1): the gate evaluates mirror candidates only.
+		// A zero-value stake is never applied by the branch below and the
+		// scan never collects one, so gating it would only queue an
+		// ineffective rescan. Same positive-value predicate as the scan side.
+		gateStake := isStake && tx.Value != nil && tx.Value.Sign() > 0
+		if gateStake || isUnstake || isReward {
 			txHash := tx.Hash()
 			applied, ready := n.stakingReceiptGate(txHash)
 			if !ready {
