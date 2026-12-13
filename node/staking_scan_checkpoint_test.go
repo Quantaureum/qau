@@ -77,6 +77,12 @@ func (env *stakingScanEnv) newControlNode() *Node {
 }
 
 // putBlock stores a block at the given height with the given transactions.
+//
+// GHSA-j5w9: the staking mirror gates its side effects on persisted execution
+// receipts, and every real ingestion path (producer, syncing validator,
+// boot-time replay) persists them. The fixture therefore stores a successful
+// receipt for every seeded transaction — the fixture txs are honest successes
+// by construction.
 func (env *stakingScanEnv) putBlock(height uint64, txs ...*encoding.Transaction) {
 	env.t.Helper()
 	blk := &encoding.Block{
@@ -89,6 +95,25 @@ func (env *stakingScanEnv) putBlock(height uint64, txs ...*encoding.Transaction)
 	}
 	if err := env.store.PutBlockWithIndex(blk); err != nil {
 		env.t.Fatalf("PutBlockWithIndex(height=%d): %v", height, err)
+	}
+	if len(txs) == 0 {
+		return
+	}
+	blkHash := block.ComputeBlockHash(blk)
+	stored := make([]*encoding.StoredReceipt, 0, len(txs))
+	for i, tx := range txs {
+		stored = append(stored, &encoding.StoredReceipt{
+			TxHash:      tx.Hash(),
+			BlockHash:   blkHash,
+			BlockNumber: height,
+			TxIndex:     uint32(i), //nolint:gosec,G115
+			Status:      1,
+			GasUsed:     21000,
+			Logs:        make([]*encoding.StoredLog, 0),
+		})
+	}
+	if err := env.store.StoreReceipts(stored); err != nil {
+		env.t.Fatalf("StoreReceipts(height=%d): %v", height, err)
 	}
 }
 

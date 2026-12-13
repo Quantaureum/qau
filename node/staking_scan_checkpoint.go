@@ -18,6 +18,7 @@ package node
 // transaction can be skipped.
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -39,7 +40,10 @@ var (
 const (
 	// stakingScanCheckpointVersion bumps on an incompatible checkpoint layout;
 	// files with any other version are discarded and the full scan reruns.
-	stakingScanCheckpointVersion = 1
+	// v2 (GHSA-j5w9): records carry TxHash/Status for the execution-receipt
+	// gate; v1 files predate the gate and are discarded so the full scan
+	// reruns under the gating rule.
+	stakingScanCheckpointVersion = 2
 
 	// stakingScanCheckpointFile is the checkpoint file name inside the node
 	// data directory.
@@ -54,12 +58,21 @@ const (
 // stakingScanRecord is one staking-related transaction collected by the scan,
 // checkpointed so a restart can replay it without re-reading its block. The
 // fields mirror exactly the parts of encoding.Transaction the scan consumes.
+//
+// GHSA-j5w9 (checkpoint v2): TxHash identifies the executed transaction so
+// the replay can re-derive the execution-receipt gate from the persisted
+// receipt (Status=1 only), and Status records the receipt verdict observed at
+// collection time (always 1 — failed executions are never collected). The
+// replay re-derives the gate rather than trusting Status, so a stale or
+// corrupted checkpoint cannot mint or drop weight on its own.
 type stakingScanRecord struct {
 	From        string `json:"from"`
 	To          string `json:"to,omitempty"`
 	Value       string `json:"value,omitempty"`
 	PublicKey   []byte `json:"public_key,omitempty"`
 	BlockHeight uint64 `json:"block_height"`
+	TxHash      string `json:"tx_hash"`
+	Status      int    `json:"status"`
 }
 
 // stakingScanCheckpoint is the persisted scan coverage: every staking
@@ -79,13 +92,20 @@ type stakingScanCheckpoint struct {
 // range (a checkpoint may only claim contiguously read coverage), and
 // anchorHash is the canonical hash observed for that height at scan time, used
 // to detect a reorg between the scan and the checkpoint write.
+//
+// GHSA-j5w9: receiptsIncomplete reports that the scan stopped at a block
+// whose staking transactions' execution receipts are not available locally
+// (the block was staged without execution, e.g. fast sync). Coverage up to
+// contiguousThrough is complete and gated; the tail above it is replayed by a
+// later pass once the receipts exist.
 type stakingScanResult struct {
-	stakes            []stakingScanRecord
-	unstakes          []stakingScanRecord
-	rewards           []stakingScanRecord
-	blocksRead        uint64
-	contiguousThrough uint64
-	anchorHash        types.Hash
+	stakes             []stakingScanRecord
+	unstakes           []stakingScanRecord
+	rewards            []stakingScanRecord
+	blocksRead         uint64
+	contiguousThrough  uint64
+	anchorHash         types.Hash
+	receiptsIncomplete bool
 }
 
 // validate checks that every checkpointed record round-trips into the data the
@@ -115,6 +135,18 @@ func (cp *stakingScanCheckpoint) validate() error {
 				if _, ok := new(big.Int).SetString(rec.Value, 10); !ok {
 					return errStakingCheckpointBadRecord
 				}
+			}
+			// GHSA-j5w9 (v2): every record must identify its transaction so
+			// the replay can re-derive the execution-receipt gate, and only
+			// successfully executed transactions are ever checkpointed.
+			if len(rec.TxHash) != 64 {
+				return errStakingCheckpointBadRecord
+			}
+			if _, err := hex.DecodeString(rec.TxHash); err != nil {
+				return errStakingCheckpointBadRecord
+			}
+			if rec.Status != 1 {
+				return errStakingCheckpointBadRecord
 			}
 		}
 	}
@@ -158,6 +190,20 @@ func (n *Node) stakingScanCheckpointPath() string {
 		return ""
 	}
 	return filepath.Join(n.config.DataDir, stakingScanCheckpointFile)
+}
+
+// removeStakingScanCheckpoint deletes the persisted checkpoint file. Used by
+// the GHSA-j5w9 rescan when a checkpointed record no longer verifies against
+// the persisted receipt: the cache cannot be trusted, so the next pass
+// re-derives everything from the blocks themselves.
+func (n *Node) removeStakingScanCheckpoint() {
+	path := n.stakingScanCheckpointPath()
+	if path == "" {
+		return
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		nodeLog.Warn("Failed to remove staking scan checkpoint: %v", err)
+	}
 }
 
 // loadValidatedStakingScanCheckpoint loads the persisted checkpoint and
@@ -223,6 +269,15 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 		res.contiguousThrough = height
 		n.stakingScanBlocksRead.Add(1)
 
+		// GHSA-j5w9: this block's candidates are collected only when every
+		// collected transaction's execution receipt is locally available.
+		// A missing receipt means the block was staged without execution
+		// (fast sync) — the gate cannot be evaluated, so the checkpointable
+		// range ends here and the retry resumes above the frontier once the
+		// state rebuild has persisted the receipts.
+		var blockStakes, blockUnstakes, blockRewards []stakingScanRecord
+		receiptsIncomplete := false
+
 		for _, tx := range blk.Transactions {
 			// Determine if this is a staking/unstaking/reward transaction.
 			// Two detection methods:
@@ -263,18 +318,73 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 
 			// Categorize by operation type (same branch order as the original
 			// scan: a positive-value stake wins over an unstake type match).
+			// GHSA-j5w9: each candidate is gated on its execution receipt —
+			// only Status=1 executions are collected; a failed execution is
+			// skipped (it moved no funds); a missing receipt stops the scan.
 			if isStake && tx.Value != nil && tx.Value.Sign() > 0 {
+				applied, ready := n.stakingReceiptGate(tx.Hash())
+				if !ready {
+					receiptsIncomplete = true
+					break
+				}
+				if !applied {
+					nodeLog.Info("Staking scan skips failed stake tx at block %d: from=%x (receipt Status=0)",
+						height, tx.From[:8])
+					continue
+				}
+				rec.TxHash = hex.EncodeToString(tx.Hash().Bytes())
+				rec.Status = 1
 				nodeLog.Info("Found stake tx at block %d: from=%x, value=%s",
 					height, tx.From[:8], tx.Value.String())
-				res.stakes = append(res.stakes, rec)
+				blockStakes = append(blockStakes, rec)
 			} else if isUnstake {
+				applied, ready := n.stakingReceiptGate(tx.Hash())
+				if !ready {
+					receiptsIncomplete = true
+					break
+				}
+				if !applied {
+					nodeLog.Info("Staking scan skips failed unstake tx at block %d: from=%x (receipt Status=0)",
+						height, tx.From[:8])
+					continue
+				}
+				rec.TxHash = hex.EncodeToString(tx.Hash().Bytes())
+				rec.Status = 1
 				nodeLog.Info("Found unstake tx at block %d: from=%x", height, tx.From[:8])
-				res.unstakes = append(res.unstakes, rec)
+				blockUnstakes = append(blockUnstakes, rec)
 			} else if isReward {
+				applied, ready := n.stakingReceiptGate(tx.Hash())
+				if !ready {
+					receiptsIncomplete = true
+					break
+				}
+				if !applied {
+					nodeLog.Info("Staking scan skips failed reward claim tx at block %d: from=%x (receipt Status=0)",
+						height, tx.From[:8])
+					continue
+				}
+				rec.TxHash = hex.EncodeToString(tx.Hash().Bytes())
+				rec.Status = 1
 				nodeLog.Info("Found reward claim tx at block %d: from=%x", height, tx.From[:8])
-				res.rewards = append(res.rewards, rec)
+				blockRewards = append(blockRewards, rec)
 			}
 		}
+
+		if receiptsIncomplete {
+			// Discard this block's partial collection; the checkpointable
+			// range ends at the previous height. Blocks without staking
+			// transactions never trigger this — the frontier tracks exactly
+			// where mirror decisions became unevaluable.
+			nodeLog.Warn("Staking scan stopped at block %d: staking transaction receipts not available yet; contiguous coverage ends at %d (rescan retries above the frontier)",
+				height, res.contiguousThrough-1)
+			res.contiguousThrough = height - 1
+			res.receiptsIncomplete = true
+			break
+		}
+
+		res.stakes = append(res.stakes, blockStakes...)
+		res.unstakes = append(res.unstakes, blockUnstakes...)
+		res.rewards = append(res.rewards, blockRewards...)
 	}
 
 	if res.contiguousThrough >= 1 {
