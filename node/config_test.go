@@ -1575,3 +1575,80 @@ func TestConfig_JSONSerialization_TSSDistributedDKG(t *testing.T) {
 		t.Error("decoded TSSDistributedDKG = false, want true")
 	}
 }
+
+// TestConfigValidate_CensusVerifyRequiresCanonicalOrder pins the CENSUS-VERIFY
+// activation cross-check (GHSA-vgrq-2x72-7m5h round-2 review, P2-a): census
+// signature verification resolves census indices through
+// CanonicalRewardValidators, which uses the address-sorted canonical order
+// only at or after epochRewardsCanonicalOrderActivationEpoch. A census-verify
+// activation armed strictly BEFORE the canonical-order activation would
+// verify signatures against the node-local live insertion order (M4-F4
+// divergence), so honest nodes could disagree on the same boundary block.
+func TestConfigValidate_CensusVerifyRequiresCanonicalOrder(t *testing.T) {
+	t.Run("census verify earlier than canonical order is rejected", func(t *testing.T) {
+		cfg := &Config{
+			NetworkID: DevnetNetworkID,
+			DataDir:   t.TempDir(),
+			EpochRewardsCanonicalOrderActivationEpoch: 10,
+			EpochRewardsCensusVerifyActivationEpoch:   5,
+		}
+		err := cfg.Validate()
+		if err == nil {
+			t.Fatal("expected error: census-verify activation must not precede the canonical-order activation")
+		}
+		if !strings.Contains(err.Error(), "epochRewardsCensusVerifyActivationEpoch") ||
+			!strings.Contains(err.Error(), "epochRewardsCanonicalOrderActivationEpoch") {
+			t.Errorf("error should name both activation fields, got: %v", err)
+		}
+	})
+
+	t.Run("census verify at the canonical-order epoch is accepted", func(t *testing.T) {
+		cfg := &Config{
+			NetworkID: DevnetNetworkID,
+			DataDir:   t.TempDir(),
+			EpochRewardsCanonicalOrderActivationEpoch: 7,
+			EpochRewardsCensusVerifyActivationEpoch:   7,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("equal activation epochs must validate, got: %v", err)
+		}
+	})
+
+	t.Run("census verify after the canonical-order epoch is accepted", func(t *testing.T) {
+		cfg := &Config{
+			NetworkID: DevnetNetworkID,
+			DataDir:   t.TempDir(),
+			EpochRewardsCanonicalOrderActivationEpoch: 3,
+			EpochRewardsCensusVerifyActivationEpoch:   9,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("later census-verify activation must validate, got: %v", err)
+		}
+	})
+
+	t.Run("census verify with canonical-order disabled is not rejected by the ordering rule", func(t *testing.T) {
+		// The ordering constraint is vacuous when the canonical-order gate
+		// stays 0 (permanently disabled); Config.Validate must not reject it.
+		// The doc comment on the field warns operators about the residual
+		// live-order resolution risk instead of failing the config.
+		cfg := &Config{
+			NetworkID:                               DevnetNetworkID,
+			DataDir:                                 t.TempDir(),
+			EpochRewardsCensusVerifyActivationEpoch: 5,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("census-verify with canonical-order disabled must validate, got: %v", err)
+		}
+	})
+
+	t.Run("census verify disabled is always accepted", func(t *testing.T) {
+		cfg := &Config{
+			NetworkID: DevnetNetworkID,
+			DataDir:   t.TempDir(),
+			EpochRewardsCanonicalOrderActivationEpoch: 10,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("disabled census-verify must validate, got: %v", err)
+		}
+	})
+}
