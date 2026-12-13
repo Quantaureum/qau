@@ -235,6 +235,23 @@ type Config struct {
 	// forks the chain at the activation epoch. See
 	// consensus/epoch_rewards_census.go.
 	EpochRewardsCensusPropStrictActivationEpoch uint64 `json:"epochRewardsCensusPropStrictActivationEpoch,omitempty"`
+	// EpochRewardsCensusVerifyActivationEpoch is the first epoch whose
+	// epoch-boundary attestation census is signature-verified before
+	// settlement (GHSA-vgrq-2x72-7m5h fix, CENSUS-VERIFY): every census entry
+	// must carry a Dilithium3 signature that verifies against the
+	// chain-reconstructed signed payload (Source.Root / Target.Root /
+	// KeyVersion are rebuilt from consensus state; see
+	// consensus/epoch_rewards_census.go). At or after the activation epoch a
+	// census that fails verification rejects the block (syncer + boot replay)
+	// and the producer drops unverifiable entries at build time. 0 / unset =
+	// disabled for EVERY epoch — required so that from-zero replay of chain
+	// history reproduces the canonical state roots (historical censuses embed
+	// attestations signed under retired signing formats this verifier cannot
+	// re-check). Arm it only at a coordinated network upgrade: set it to a
+	// FUTURE epoch (above the current tip) and use the SAME value on every
+	// node — a divergent value changes block validity at the activation
+	// boundary and forks the chain.
+	EpochRewardsCensusVerifyActivationEpoch uint64 `json:"epochRewardsCensusVerifyActivationEpoch,omitempty"`
 	// ProposerRootSelfCheckActivationEpoch is the first epoch in which the
 	// block producer refuses to sign an empty non-boundary block whose
 	// computed state root differs from the parent header's root: an identity

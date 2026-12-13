@@ -2328,8 +2328,8 @@ func (s *Syncer) SetQPOS(qpos *consensus.QPOS) {
 // producer performs in buildBlock (block_producer.go:1652-1711). This ensures
 // the validator's stateDB matches the proposer's stateDB at epoch boundaries,
 // so stateRoot validation can succeed.
-func (s *Syncer) applyEpochRewards(blk *encoding.Block) {
-	ApplyEpochRewards(s.qpos, s.stateDB, blk)
+func (s *Syncer) applyEpochRewards(blk *encoding.Block) error {
+	return ApplyEpochRewards(s.qpos, s.stateDB, blk)
 }
 
 // ApplyEpochRewards applies the deterministic epoch reward for the epoch
@@ -2339,17 +2339,26 @@ func (s *Syncer) applyEpochRewards(blk *encoding.Block) {
 // previously skipped epoch rewards entirely (empty-block skip + no reward
 // call), leaving a state root that diverges from every proposer's root
 // (R120-REPLAY-REWARDS, 2026-10-20).
-func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encoding.Block) {
+//
+// GHSA-vgrq-2x72-7m5h (QNT-01) fix: at or after the CENSUS-VERIFY activation
+// epoch the header census is signature-verified (consensus.QPOS.
+// VerifyAttestationCensus) BEFORE any reward is computed. A census that
+// fails verification returns an error so the caller rejects the block — an
+// unverifiable (fabricated) census must never reach settlement. The verdict
+// is a pure function of chain state, so every node rejects the same blocks.
+// Below the activation epoch the legacy unverified settlement applies
+// unchanged, keeping from-zero replay of chain history byte-identical.
+func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encoding.Block) error {
 	if qpos == nil || stateDB == nil || blk == nil || blk.Header == nil {
-		return
+		return nil
 	}
 	slot := blk.Header.Slot
 	if slot == 0 {
-		return
+		return nil
 	}
 	slotInEpoch := slot % consensus.SlotsPerEpoch
 	if slotInEpoch != 0 {
-		return
+		return nil
 	}
 	prevEpoch := consensus.SlotToEpoch(slot) - 1
 
@@ -2360,7 +2369,7 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	if stateDB.EpochRewardApplied(prevEpoch) {
 		syncLog.Info("M4-F2: epoch %d rewards already applied — skipping duplicate application for block %d slot %d",
 			prevEpoch, blk.Header.Height, slot)
-		return
+		return nil
 	}
 
 	// CNS-EPH-001: Recompute rewards deterministically from the on-chain census
@@ -2385,6 +2394,18 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	var rewards *consensus.EpochRewards
 	if censusData := blk.Header.Attestations; len(censusData) > 0 {
 		if atts, prop, err := consensus.DeserializeAttestationCensus(censusData); err == nil {
+			// GHSA-vgrq-2x72-7m5h (QNT-01): verify every census attestation
+			// signature against the chain-reconstructed signed payload BEFORE
+			// the census may influence settlement. Fail-closed: an error here
+			// rejects the block (the caller propagates it), so a fabricated
+			// census can neither mint attester/proposer rewards nor impose
+			// inactivity penalties on honest validators.
+			if err := qpos.VerifyAttestationCensus(prevEpoch, atts, prop); err != nil {
+				syncLog.Error("applyEpochRewards: block %d header census for epoch %d FAILED verification — rejecting block: %v",
+					blk.Header.Height, prevEpoch, err)
+				return fmt.Errorf("block %d epoch %d census failed verification: %w",
+					blk.Header.Height, prevEpoch, err)
+			}
 			rewards = qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
 		} else {
 			syncLog.Warn("applyEpochRewards: block %d header census failed to deserialize: %v (applying zero rewards)",
@@ -2392,11 +2413,11 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 		}
 	}
 	if rewards == nil || rewards.TotalRewards.Sign() == 0 {
-		return
+		return nil
 	}
 	validators := qpos.GetValidatorSet()
 	if validators == nil {
-		return
+		return nil
 	}
 	vList := epochRewardTargets(validators.Validators(), prevEpoch)
 	if r87Diag() {
@@ -2450,6 +2471,7 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	stateDB.MarkEpochRewardPending(prevEpoch, blk.Header.Height)
 	syncLog.Info("applyEpochRewards: block %d slot %d prevEpoch %d rewards=%s penalties=%s",
 		blk.Header.Height, slot, prevEpoch, rewards.TotalRewards.String(), rewards.TotalPenalties.String())
+	return nil
 }
 
 // applyBlockInternal applies a block's transactions to the state.
@@ -2558,7 +2580,9 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		// create a rebuild-to-resync failure loop. Applying rewards here is
 		// correct and cannot double-credit, because the replayed blocks are not
 		// in state.
-		s.applyEpochRewards(blk)
+		if err := s.applyEpochRewards(blk); err != nil {
+			return err
+		}
 		// AUDIT (2026) R2-HIGH-02 (NODE-): Empty blocks MUST also
 		// validate the state root. Previously the committed root was discarded
 		// (`if _, err :=`), allowing a malicious proposer to put an arbitrary
@@ -2690,7 +2714,11 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// state-root mismatch → rebuild↔resync death loop. rebuildRange replays
 	// only blocks not yet in state (R57), so their rewards are not credited and
 	// applying them here cannot double-credit.
-	s.applyEpochRewards(blk)
+	if err := s.applyEpochRewards(blk); err != nil {
+		// GHSA-vgrq-2x72-7m5h: a boundary block whose header census fails
+		// signature verification is INVALID — reject it before commit.
+		return err
+	}
 
 	if r87Diag() {
 		syncLog.Warn("R87DIAG verify-tx h=%d rootBeforeCommit=%s lastCommitted=%d txs=%d",

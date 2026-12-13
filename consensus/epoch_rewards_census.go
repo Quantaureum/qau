@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"sync"
 	"sync/atomic"
+
+	"github.com/quantaureum/qau/crypto"
+	"github.com/quantaureum/qau/types"
 )
 
 // ============================================================================
@@ -711,4 +715,457 @@ func DeserializeAttestationCensus(data []byte) ([]*Attestation, map[uint64]int, 
 	}
 
 	return atts, proposers, nil
+}
+
+// ============================================================================
+// CENSUS-VERIFY activation gate (GHSA-vgrq-2x72-7m5h / QNT-01 fix)
+// ============================================================================
+//
+// GHSA-vgrq-2x72-7m5h (HIGH): the epoch-boundary attestation census carried in
+// Header.Attestations was never signature-verified. SerializeAttestationCensus
+// deliberately omits the three fields the attestation signature binds
+// (Source.Root, Target.Root, KeyVersion), so the serialized census could not
+// be verified even in principle, and an epoch-boundary proposer could embed
+// fabricated census entries (arbitrary or empty signatures) that redirect
+// attester rewards, the proposer pool, and inactivity penalties.
+//
+// The fix keeps the wire format BYTE-IDENTICAL (no hard fork) and instead
+// reconstructs the omitted fields from consensus state at settlement time:
+//
+//   - Target.Root is the canonical epoch boundary root recorded for the
+//     attestation's target epoch (getEpochBlockRootLocked), the exact value
+//     CreateAttestation signs (validator.go) and tryUpdateFinality enforces
+//     (qpos_finality.go R105-FINALITY-TARGET-BINDING).
+//   - Source.Root is the canonical epoch boundary root recorded for the
+//     attestation's source epoch — the exact value the gossip intake gate
+//     (ProcessAttestation, CONS-003) already requires. Source.Epoch == 0
+//     (genesis-justified, exempt from CONS-003) is verified against both the
+//     recorded genesis boundary root and the zero hash.
+//   - KeyVersion is node-local signer state and is NOT chain-derived, so the
+//     verifier tries a small fixed candidate range (see
+//     maxCensusVerifyKeyVersionCandidates). The candidate range is a compile
+//     time constant, so every node derives the same verdict for the same
+//     census — acceptance is "the signature verifies under SOME candidate",
+//     which is deterministic.
+//
+// A census entry is accepted only if its Dilithium3 signature verifies over
+// buildAttestationMessage evaluated with the reconstructed roots (byte-for-
+// byte the message the validator signed). An entry with an empty signature,
+// an out-of-range index, a slot outside the rewarded epoch, or an epoch-
+// inconsistent Source/Target pair is rejected outright. Fail-closed: any
+// single failing entry fails the whole census, and a census that fails
+// verification must never reach settlement (the node layer rejects the block
+// or voids the epoch's rewards — deterministically, on every node).
+//
+// Like every other consensus-semantic switch in this file
+// (CENSUS-PROP-STRICT, M4-F4 canonical order), the strict verification is
+// gated by an activation epoch. 0 (the default) disables census verification
+// for EVERY epoch, which is required so that from-zero replay of chain
+// history reproduces the canonical state roots: historical boundary blocks
+// embed attestations signed under retired signing formats (pre-F1-6 120-byte
+// messages, pre-R42-P4 per-slot Target.Root) that this verifier cannot and
+// must not re-verify. The value
+// (node.Config.EpochRewardsCensusVerifyActivationEpoch) must be identical on
+// every node of the network and armed only at a coordinated upgrade pointing
+// at a FUTURE epoch — a divergent value changes block validity at the
+// activation boundary and forks the chain.
+var epochRewardsCensusVerifyActivation atomic.Uint64
+
+// SetEpochRewardsCensusVerifyActivation installs the activation epoch for
+// census signature verification. 0 keeps census settlement unverified (legacy
+// behavior). It must be set from node startup config before any block is
+// applied or produced.
+func SetEpochRewardsCensusVerifyActivation(epoch uint64) {
+	epochRewardsCensusVerifyActivation.Store(epoch)
+}
+
+// EpochRewardsCensusVerifyActivation returns the configured activation epoch
+// (0 = census verification disabled for every epoch).
+func EpochRewardsCensusVerifyActivation() uint64 {
+	return epochRewardsCensusVerifyActivation.Load()
+}
+
+// EpochRewardsCensusVerifyActive reports whether the rewarded epoch is subject
+// to fail-closed census signature verification.
+func EpochRewardsCensusVerifyActive(epoch uint64) bool {
+	activation := epochRewardsCensusVerifyActivation.Load()
+	return activation != 0 && epoch >= activation
+}
+
+// maxCensusVerifyKeyVersionCandidates bounds the KeyVersion candidate search.
+// KeyVersion is the signer's node-local key version (qpos_keyversion.go) and
+// is deliberately NOT carried in the census wire format, so the verifier must
+// reconstruct it. Key versions are small monotonically increasing counters
+// (the default is 0; rotation is rare), so a fixed range of 8 candidates
+// covers every realistic deployment while keeping the per-entry verification
+// cost bounded (8 Dilithium3 verifications worst case, ~1ms each). The bound
+// is a compile time constant so every node searches the SAME candidate set —
+// the verdict for a given census is therefore identical on every node. A
+// validator running KeyVersion >= 8 cannot produce verifiable census entries
+// (the producer-side filter drops them; its rewards for that epoch are voided
+// — an operations concern, never a safety one).
+const maxCensusVerifyKeyVersionCandidates = 8
+
+// censusVerifyWorkers is the size of the parallel signature-verification
+// worker pool used by VerifyAttestationCensus. Each Dilithium3 verification
+// costs ~1ms, so a full 1024-entry census verifies in ~128ms on 8 workers
+// instead of ~1s sequentially.
+const censusVerifyWorkers = 8
+
+// censusVerifyJob is one prepared signature-verification candidate: the
+// validator public key, the reconstructed 162-byte signed message, and the
+// census entry's signature.
+type censusVerifyJob struct {
+	entry  int
+	pubKey *crypto.PublicKey
+	msg    []byte
+	sig    []byte
+}
+
+// censusVerifyResult reports whether one candidate job verified.
+type censusVerifyResult struct {
+	entry int
+	ok    bool
+}
+
+// buildCensusVerificationLocked validates every census entry structurally and
+// prepares the signature-verification candidate jobs for the entries that
+// pass the structural stage. Caller MUST hold q.mu (at least RLock).
+//
+// The structural checks mirror the gossip intake gate (ProcessAttestation)
+// restricted to properties every stored attestation provably satisfies, so
+// honest producers never embed an entry the consumer would reject:
+//   - non-empty signature (ProcessAttestation rejects empty signatures),
+//   - slot inside the rewarded epoch, Target.Epoch == SlotToEpoch(slot),
+//     Source.Epoch < Target.Epoch (ProcessAttestation epoch checks),
+//   - validator index inside the canonical reward order (the index domain the
+//     census carries after CanonicalizeCensusIndices; M4-F4),
+//   - Source.Root/Target.Root reconstruction from the recorded canonical
+//     epoch boundary roots (CONS-003 intake gate for Source.Epoch > 0).
+//
+// Deliberately NOT checked here: committee membership, Active flag, and the
+// slashed set. Committee election and the live validator order are node-local
+// derivations that can diverge across honest nodes (M4-F4 insertion-history
+// divergence), so enforcing them at settlement time could reject honest
+// boundary blocks and fork the chain. The signature itself binds the claimed
+// ValidatorIndex to the validator's key, so fabrication is already impossible
+// without them: an attacker cannot redirect rewards to an index whose
+// validator did not sign. Slashed/inactive handling stays with the reward
+// formula (computeEpochRewardsUnlocked), which already skips slashed
+// validators — keeping this verifier's verdict independent of mid-epoch slash
+// state changes preserves byte-identical reward arithmetic.
+func (q *QPOS) buildCensusVerificationLocked(epoch uint64, canonicalValidators []*Validator, census []*Attestation) ([]error, []censusVerifyJob) {
+	entryErrs := make([]error, len(census))
+	jobs := make([]censusVerifyJob, 0, len(census))
+	startSlot := EpochStartSlot(epoch)
+	endSlot := startSlot + SlotsPerEpoch - 1
+
+	// The genesis boundary root (when recorded) is an additional Source.Root
+	// candidate for Source.Epoch == 0 entries, which CONS-003 exempts from
+	// the canonical-root binding.
+	genesisRoot := q.getEpochBlockRootLocked(0)
+
+	for i, att := range census {
+		if att == nil {
+			entryErrs[i] = fmt.Errorf("nil attestation")
+			continue
+		}
+		if len(att.Signature) == 0 {
+			entryErrs[i] = fmt.Errorf("empty signature")
+			continue
+		}
+		if att.Slot < startSlot || att.Slot > endSlot {
+			entryErrs[i] = fmt.Errorf("slot %d outside rewarded epoch %d range [%d,%d]",
+				att.Slot, epoch, startSlot, endSlot)
+			continue
+		}
+		if att.Target.Epoch != SlotToEpoch(att.Slot) {
+			entryErrs[i] = fmt.Errorf("target epoch %d does not match slot epoch %d",
+				att.Target.Epoch, SlotToEpoch(att.Slot))
+			continue
+		}
+		if att.Source.Epoch >= att.Target.Epoch {
+			entryErrs[i] = fmt.Errorf("source epoch %d not before target epoch %d",
+				att.Source.Epoch, att.Target.Epoch)
+			continue
+		}
+		if att.ValidatorIndex < 0 || att.ValidatorIndex >= len(canonicalValidators) {
+			entryErrs[i] = fmt.Errorf("validator index %d out of range [0,%d)",
+				att.ValidatorIndex, len(canonicalValidators))
+			continue
+		}
+
+		// Reconstruct Target.Root: the canonical boundary root of the
+		// attestation's own epoch. Fail-closed when unrecorded.
+		targetRoot := q.getEpochBlockRootLocked(att.Target.Epoch)
+		if targetRoot == (types.Hash{}) {
+			entryErrs[i] = fmt.Errorf("canonical boundary root for target epoch %d not recorded",
+				att.Target.Epoch)
+			continue
+		}
+
+		// Reconstruct Source.Root candidates.
+		var sourceRoots []types.Hash
+		if att.Source.Epoch > 0 {
+			sourceRoot := q.getEpochBlockRootLocked(att.Source.Epoch)
+			if sourceRoot == (types.Hash{}) {
+				entryErrs[i] = fmt.Errorf("canonical boundary root for source epoch %d not recorded",
+					att.Source.Epoch)
+				continue
+			}
+			sourceRoots = []types.Hash{sourceRoot}
+		} else {
+			// CONS-003 exempts Source.Epoch == 0 from the canonical-root
+			// binding (the genesis root is fixed at startup, not from
+			// epochBlockRoots). Try both plausible genesis-justified roots.
+			sourceRoots = []types.Hash{{}}
+			if genesisRoot != (types.Hash{}) {
+				sourceRoots = append(sourceRoots, genesisRoot)
+			}
+		}
+
+		// Resolve the signing public key exactly as the gossip intake gate
+		// does (verifyAttestationSignature): revoked identities are rejected,
+		// and a promoted session key effective at att.Target.Epoch replaces
+		// the individual key.
+		validator := canonicalValidators[att.ValidatorIndex]
+		if q.IsValidatorRevoked(validator.Address) {
+			entryErrs[i] = fmt.Errorf("validator %d identity is revoked", att.ValidatorIndex)
+			continue
+		}
+		pubKeyBytes := validator.PublicKeyBytes
+		if sessionPK, ok := q.EffectiveSessionPubKey(validator.Address, att.Target.Epoch); ok {
+			pubKeyBytes = sessionPK
+		}
+		if len(pubKeyBytes) == 0 {
+			entryErrs[i] = fmt.Errorf("validator %d has no public key bytes", att.ValidatorIndex)
+			continue
+		}
+		pubKey, err := crypto.PublicKeyFromBytes(pubKeyBytes)
+		if err != nil {
+			entryErrs[i] = fmt.Errorf("invalid public key for validator %d: %v", att.ValidatorIndex, err)
+			continue
+		}
+
+		// Prepare one candidate job per (sourceRoot, keyVersion) pair. The
+		// entry passes if ANY candidate verifies.
+		for _, sourceRoot := range sourceRoots {
+			for kv := uint64(0); kv < maxCensusVerifyKeyVersionCandidates; kv++ {
+				candidate := &Attestation{
+					Slot:            att.Slot,
+					BeaconBlockRoot: att.BeaconBlockRoot,
+					Source:          AttestationCheckpoint{Epoch: att.Source.Epoch, Root: sourceRoot},
+					Target:          AttestationCheckpoint{Epoch: att.Target.Epoch, Root: targetRoot},
+					ValidatorIndex:  att.ValidatorIndex,
+					Signature:       att.Signature,
+					KeyVersion:      kv,
+				}
+				jobs = append(jobs, censusVerifyJob{
+					entry:  i,
+					pubKey: pubKey,
+					msg:    buildAttestationMessage(candidate),
+					sig:    att.Signature,
+				})
+			}
+		}
+	}
+
+	return entryErrs, jobs
+}
+
+// verifyCensusProposerTableLocked structurally validates the committed
+// proposer table: every index must resolve inside the canonical reward order
+// the reward formula resolves against. Malformed entries are fail-closed at
+// settlement. Caller MUST hold q.mu (at least RLock).
+func verifyCensusProposerTableLocked(proposers map[uint64]int, canonicalLen int) error {
+	if len(proposers) == 0 {
+		return nil
+	}
+	slots := make([]uint64, 0, len(proposers))
+	for s := range proposers {
+		slots = append(slots, s)
+	}
+	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
+	for _, s := range slots {
+		idx := proposers[s]
+		if idx < 0 || idx >= canonicalLen {
+			return fmt.Errorf("proposer table entry for slot %d: index %d out of range [0,%d)",
+				s, idx, canonicalLen)
+		}
+	}
+	return nil
+}
+
+// verifyCensusSignatures runs the prepared candidate jobs through a parallel
+// Dilithium3 verification pool. An entry passes if at least ONE of its
+// candidate messages verifies; the returned per-entry slice carries an error
+// for every entry whose full candidate set failed. Candidates are grouped per
+// entry so a failed candidate never shadows a passing one, and results are
+// collected through a channel so workers never share writable memory.
+func verifyCensusSignatures(jobs []censusVerifyJob, entryCount int) []error {
+	sigErrs := make([]error, entryCount)
+	if entryCount == 0 {
+		return sigErrs
+	}
+	if len(jobs) == 0 {
+		for i := range sigErrs {
+			if sigErrs[i] == nil {
+				sigErrs[i] = fmt.Errorf("no verifiable signature candidate")
+			}
+		}
+		return sigErrs
+	}
+
+	passed := make([]bool, entryCount)
+	numWorkers := censusVerifyWorkers
+	if len(jobs) < numWorkers {
+		numWorkers = len(jobs)
+	}
+
+	jobsCh := make(chan censusVerifyJob, len(jobs))
+	results := make(chan censusVerifyResult, len(jobs))
+	var wg sync.WaitGroup
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// R7-P3 pattern: a panic in one verification job must not take
+			// down the node; the candidate simply does not pass.
+			defer func() {
+				if r := recover(); r != nil {
+					qposAdvLogger.Errorf("panic in census signature verification worker: %v", r)
+				}
+			}()
+			for job := range jobsCh {
+				results <- censusVerifyResult{entry: job.entry, ok: crypto.Verify(job.pubKey, job.msg, job.sig)}
+			}
+		}()
+	}
+	for _, job := range jobs {
+		jobsCh <- job
+	}
+	close(jobsCh)
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	for result := range results {
+		if result.ok {
+			passed[result.entry] = true
+		}
+	}
+
+	for i := range sigErrs {
+		if !passed[i] {
+			sigErrs[i] = fmt.Errorf("Dilithium3 signature verification failed for census entry %d (no candidate matched)", i)
+		}
+	}
+	return sigErrs
+}
+
+// VerifyAttestationCensus is the fail-closed settlement gate for an epoch-
+// boundary attestation census (GHSA-vgrq-2x72-7m5h). It verifies EVERY entry
+// of the deserialized census against the chain-derived signed payload before
+// the census may influence epoch rewards: structural checks first, then the
+// reconstructed-root signature verification, then the committed proposer
+// table. A nil error means the census is authentic; any error means the
+// census is untrustworthy and the caller MUST NOT settle rewards from it
+// (the node layer rejects the block or voids the epoch's rewards — the same
+// verdict on every node, because the gate is a pure function of chain state).
+//
+// epoch is the rewarded (previous) epoch of the boundary block. census and
+// proposers are the outputs of DeserializeAttestationCensus. Verification
+// runs only at or after the CENSUS-VERIFY activation epoch; below it the
+// legacy unverified settlement applies unchanged (see the gate comment).
+func (q *QPOS) VerifyAttestationCensus(epoch uint64, census []*Attestation, proposers map[uint64]int) error {
+	if !EpochRewardsCensusVerifyActive(epoch) {
+		return nil
+	}
+	if len(census) == 0 && len(proposers) == 0 {
+		return nil
+	}
+
+	q.mu.RLock()
+	canonicalValidators := CanonicalRewardValidators(epoch, q.validators.Validators())
+	entryErrs, jobs := q.buildCensusVerificationLocked(epoch, canonicalValidators, census)
+	propErr := verifyCensusProposerTableLocked(proposers, len(canonicalValidators))
+	q.mu.RUnlock()
+
+	// Deterministic error order: structural failures first (by entry index),
+	// then the proposer table, then signature failures.
+	for i, err := range entryErrs {
+		if err != nil {
+			return fmt.Errorf("census attestation %d: %w", i, err)
+		}
+	}
+	if propErr != nil {
+		return propErr
+	}
+	sigErrs := verifyCensusSignatures(jobs, len(census))
+	for i, err := range sigErrs {
+		if err != nil {
+			return fmt.Errorf("census attestation %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// FilterVerifiableCensus is the producer-side counterpart of
+// VerifyAttestationCensus and uses the SAME per-entry predicate (same
+// constructor on both sides). The epoch-boundary proposer runs it over the
+// assembled census before serialization, so an honest proposer only embeds
+// entries the whole network will verify; fabricated or unverifiable entries
+// are dropped at build time instead of poisoning the boundary block. Below
+// the CENSUS-VERIFY activation epoch the census is returned unchanged.
+func (q *QPOS) FilterVerifiableCensus(epoch uint64, census []*Attestation, proposers map[uint64]int) ([]*Attestation, map[uint64]int) {
+	if !EpochRewardsCensusVerifyActive(epoch) {
+		return census, proposers
+	}
+	if len(census) == 0 && len(proposers) == 0 {
+		return census, proposers
+	}
+
+	q.mu.RLock()
+	canonicalValidators := CanonicalRewardValidators(epoch, q.validators.Validators())
+	entryErrs, jobs := q.buildCensusVerificationLocked(epoch, canonicalValidators, census)
+	propErr := verifyCensusProposerTableLocked(proposers, len(canonicalValidators))
+	q.mu.RUnlock()
+
+	keptAtts := make([]*Attestation, 0, len(census))
+	if len(census) > 0 {
+		sigErrs := verifyCensusSignatures(jobs, len(census))
+		for i, att := range census {
+			if att == nil {
+				continue
+			}
+			var failure error
+			if entryErrs[i] != nil {
+				failure = entryErrs[i]
+			} else if sigErrs[i] != nil {
+				failure = sigErrs[i]
+			}
+			if failure == nil {
+				keptAtts = append(keptAtts, att)
+				continue
+			}
+			qposAdvLogger.Warnf("epoch %d census build: dropping unverifiable attestation entry %d (validator %d, slot %d): %v",
+				epoch, i, att.ValidatorIndex, att.Slot, failure)
+		}
+	}
+
+	keptProposers := proposers
+	if propErr != nil {
+		// Drop out-of-range table entries; keep the rest of the table.
+		keptProposers = make(map[uint64]int, len(proposers))
+		for s, idx := range proposers {
+			if idx >= 0 && idx < len(canonicalValidators) {
+				keptProposers[s] = idx
+			} else {
+				qposAdvLogger.Warnf("epoch %d census build: dropping proposer table entry for slot %d (index %d out of range)",
+					epoch, s, idx)
+			}
+		}
+	}
+
+	return keptAtts, keptProposers
 }

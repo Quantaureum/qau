@@ -762,6 +762,14 @@ func NewNode(cfg *Config) (*Node, error) {
 	// history requires until the network arms the strict semantics.
 	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
 
+	// CENSUS-VERIFY (GHSA-vgrq-2x72-7m5h): gate fail-closed census signature
+	// verification behind a network-coordinated activation epoch, same
+	// rationale as CENSUS-PROP-STRICT above: replay, sync verification, and
+	// production must reach identical settlement verdicts. 0 keeps the legacy
+	// unverified settlement for every epoch, which is what from-zero replay
+	// of chain history requires until the network arms the verification.
+	consensus.SetEpochRewardsCensusVerifyActivation(cfg.EpochRewardsCensusVerifyActivationEpoch)
+
 	// R136-PROPOSER-ROOT-SELF-CHECK: gate the producer's empty-block root
 	// self-check behind a network-coordinated activation epoch. 0 keeps the
 	// legacy stamp-and-sign behavior for every epoch. See
@@ -6077,7 +6085,12 @@ func (n *Node) replayBlocksToRestoreState() error {
 		// streak (32). Same derivation as the syncer path by construction:
 		// both call ApplyEpochRewards.
 		if replayQPOS != nil {
-			ApplyEpochRewards(replayQPOS, n.stateDB, blk)
+			// GHSA-vgrq-2x72-7m5h: a boundary block whose header census fails
+			// signature verification cannot be reproduced — abort the replay
+			// fail-closed instead of committing a divergent state.
+			if err := ApplyEpochRewards(replayQPOS, n.stateDB, blk); err != nil {
+				return err
+			}
 		}
 
 		// M4 follow-up: empty blocks must reach the checkpoint too — they are
