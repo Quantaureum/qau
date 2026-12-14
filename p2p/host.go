@@ -4309,7 +4309,9 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 		// throttled. On violation, we drop the tx and record a violation; on
 		// the 3rd violation within 1 minute, the peer is disconnected (same
 		// escalation as the global rate limiter).
-		if !h.txRateLimiter.Allow(msg.From) {
+		// GHSA-jc8f-99c9-mhvr R1-F1: batch-relayed sub-txs consume the
+		// "batch:" namespace below, not the direct per-peer tx bucket.
+		if !h.txRateLimiter.Allow(msg.rateLimitKey()) {
 			// GHSA-jc8f-99c9-mhvr FIX: a batch-relayed tx aggregates traffic
 			// from many upstream senders on one honest relay, so an overflow
 			// here reflects load routed THROUGH the relay, not proven
@@ -4679,7 +4681,7 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 				// disconnect the peer mid-response to avoid partial-state
 				// issues — the violation is recorded and the next message
 				// from this peer will trigger disconnection if needed).
-				if !h.txRateLimiter.Allow(msg.From) {
+				if !h.txRateLimiter.Allow(msg.rateLimitKey()) {
 					// GHSA-jc8f-99c9-mhvr FIX: same as MsgTypeTransaction —
 					// batch-relayed traffic aggregates upstream senders on one
 					// honest relay, so overflow is a drop-only condition.

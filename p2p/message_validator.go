@@ -526,7 +526,10 @@ func (v *MessageValidator) ValidateMessage(msg *Message) error {
 		if isSyncMessage(msg.Type) && v.syncRateLimiter != nil {
 			rl = v.syncRateLimiter
 		}
-		if !rl.allow(msg.From, msg.Type) {
+		// GHSA-jc8f-99c9-mhvr R1-F1: batch-relayed sub-messages draw from a
+		// "batch:"-prefixed bucket so a batch flood cannot exhaust the
+		// validator budget that DIRECT messages from the relay depend on.
+		if !rl.allow(msg.rateLimitKey(), msg.Type) {
 			return ErrRateLimitExceeded
 		}
 	}
