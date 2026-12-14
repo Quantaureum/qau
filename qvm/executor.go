@@ -798,6 +798,31 @@ func (e *Executor) CallWithRollback(
 			// dilithiumVerify/kyberKEM execute exactly as before.
 			callerT := typesAddr(caller)
 			originT := callerT // At top-level Call, origin == caller
+			// QNT-13 (GHSA-2vh8-v6vx-5vj9) FIX: the precompile branch previously
+			// dispatched with value used only as the CALLVALUE the precompile
+			// observes — no balance check and no balance transfer — while the
+			// plain-transfer and contract-call branches both check the caller
+			// balance and move the value. A caller could invoke a precompile
+			// with an arbitrary unbacked value through this public entry point
+			// (AA EntryPoint, parallel executor). Apply the same semantics as
+			// the other two branches (and the interpreter's opCall): check the
+			// balance, then transfer inside the frame snapshot, so a failed
+			// precompile call reverts the transfer with everything else.
+			if value != nil && value.Sign() > 0 {
+				callerBalance := stateDB.GetBalance(caller)
+				if callerBalance.Cmp(value) < 0 {
+					// Nothing was modified, so drop the frame entry instead of
+					// leaking it (same handling as the plain-transfer branch).
+					releaseFrame(stateDB, snapshot)
+					return &ExecutionResult{
+						Err:     ErrInsufficientBalance,
+						GasUsed: gas,
+					}
+				}
+				stateDB.SetBalance(caller, new(big.Int).Sub(callerBalance, value))
+				calleeBalance := stateDB.GetBalance(callee)
+				stateDB.SetBalance(callee, new(big.Int).Add(calleeBalance, value))
+			}
 			var valueT *big.Int
 			if value != nil {
 				valueT = new(big.Int).Set(value)
