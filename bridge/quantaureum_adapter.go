@@ -1012,7 +1012,11 @@ func (q *QuantaureumChainAdapter) VerifyBurnTransaction(ctx context.Context, req
 	q.mu.RLock()
 	expected := q.bridgeContractAddress
 	q.mu.RUnlock()
-	if expected != "" && !strings.EqualFold(toAddr, expected) {
+	// Audit 2026-12-15: fail closed when the contract address is unset.
+	if expected == "" {
+		return false, fmt.Errorf("bridge contract address is not configured for chain adapter (fail-closed)")
+	}
+	if !strings.EqualFold(toAddr, expected) {
 		return false, fmt.Errorf("transaction targets %s, not bridge contract %s", toAddr, expected)
 	}
 
@@ -1025,22 +1029,18 @@ func (q *QuantaureumChainAdapter) VerifyBurnTransaction(ctx context.Context, req
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", ErrBurnVerificationNotSupported, err)
 	}
-	if isZeroAddress(req.Beneficiary) && isZeroAddress(req.ValidatorAddr) && req.FundingEpoch == 0 && len(req.Signature) == 0 {
-		// Refund-only adapter: at minimum the burnAmount must match the
-		// calldata. We DON'T skip this even when other fields are zero —
-		// the receipt does NOT carry the amount, so amount consistency
-		// can only come from calldata.
-	}
 	if decoded.burnAmount.Cmp(req.Amount) != 0 {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata burnAmount %s does not match request amount %s", decoded.burnAmount.String(), req.Amount.String())
 	}
-	if !isZeroAddress(req.ValidatorAddr) && decoded.validatorAddr != req.ValidatorAddr {
+	// Audit 2026-12-15: compare every decoded field unconditionally. The old
+	// zero-value skip let a request with all fields zero pass on amount alone.
+	if decoded.validatorAddr != req.ValidatorAddr {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata validatorAddr %x does not match request %x", decoded.validatorAddr, req.ValidatorAddr)
 	}
-	if req.FundingEpoch != 0 && decoded.fundingEpoch != req.FundingEpoch {
+	if decoded.fundingEpoch != req.FundingEpoch {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata fundingEpoch %d does not match request %d", decoded.fundingEpoch, req.FundingEpoch)
 	}
-	if !isZeroAddress(req.Beneficiary) && decoded.beneficiary != req.Beneficiary {
+	if decoded.beneficiary != req.Beneficiary {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata beneficiary %x does not match request %x", decoded.beneficiary, req.Beneficiary)
 	}
 	if len(req.Signature) > 0 {
@@ -1129,15 +1129,25 @@ func (q *QuantaureumChainAdapter) fetchBurnCalldata(ctx context.Context, txHash 
 
 // decodeBurnCalldata parses the hex calldata of a burn() call. Returns
 // zero-valued r38P1_11DecodedBurn (with burnAmount=nil) on malformed input.
+// burnCalldataSelectorHex is keccak256("burn(uint256,address,uint64,bytes,address)")[:4].
+// Audit 2026-12-15: the selector was previously stripped without checking its
+// value, so any transaction calling the bridge contract with calldata whose
+// first word matched the lock amount passed VerifyBurnTransaction. Require
+// the canonical burn() selector.
+const burnCalldataSelectorHex = "17b3088f"
+
 func decodeBurnCalldata(hexInput string) (*r38P1_11DecodedBurn, error) {
 	out := &r38P1_11DecodedBurn{burnAmount: new(big.Int)}
-	// Strip 0x prefix and the 4-byte selector.
+	// Strip 0x prefix and validate the 4-byte selector.
 	h := hexInput
 	if strings.HasPrefix(h, "0x") || strings.HasPrefix(h, "0X") {
 		h = h[2:]
 	}
 	if len(h) < 8 {
 		return nil, fmt.Errorf("calldata too short (len=%d hex)", len(h))
+	}
+	if !strings.EqualFold(h[:8], burnCalldataSelectorHex) {
+		return nil, fmt.Errorf("calldata selector %s is not the burn() selector %s", h[:8], burnCalldataSelectorHex)
 	}
 	h = h[8:] // strip selector
 	args, err := hex.DecodeString(h)
