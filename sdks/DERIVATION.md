@@ -37,10 +37,11 @@ Notes:
 - Known cross-SDK parsing fork (deliberate, fail-closed): the TypeScript
   coin-type gate accepts digits-only coin segments, so it rejects inputs
   that Go's `fmt.Sscanf("%d")` happens to accept (trailing garbage such as
-  `1668abc`, whitespace such as ` 1668`, and sign prefixes such as
-  `+1668`). Keys derived through the Go SDK on such non-canonical paths
-  are therefore not recoverable through the TypeScript SDK. Canonical
-  paths (plain digits, coin type 1668) behave identically on both sides.
+  `1668abc`, or whitespace such as ` 1668`; signed inputs such as `+1668`
+  are rejected by both sides). Keys derived through the Go SDK on such
+  non-canonical garbage/whitespace paths are therefore not recoverable
+  through the TypeScript SDK. Canonical paths (plain digits, coin type
+  1668) behave identically on both sides.
 - The 4-byte length prefixes are little-endian and domain-separate the
   mnemonic from the path.
 - When a password is used with the password-variant constructor, the
