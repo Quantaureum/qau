@@ -256,6 +256,12 @@ func (e *RollupEngine) SetL1Anchor(anchor L1Anchor) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.l1Anchor = anchor
+	// GHSA-r8g5-68x8-4fgq: propagate anchor access to the fraud prover so
+	// verifyInvalidBatchFraud can bind a challenged batch to its L1
+	// commitment. L1Anchor satisfies the prover's AnchorLookup interface.
+	if e.fraudProver != nil {
+		e.fraudProver.SetAnchorLookup(anchor)
+	}
 }
 
 // GetL1Anchor returns the configured L1 anchor (may be nil).
