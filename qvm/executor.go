@@ -828,7 +828,7 @@ func (e *Executor) CallWithRollback(
 				valueT = new(big.Int).Set(value)
 			}
 			output, gasUsed, err := executePrecompiledAtomicV2(e.precompiled, calleeTypes, stateDB,
-				callerT, originT, valueT, blockCtx.Timestamp, blockCtx.ChainID, false, input, gas)
+				callerT, originT, valueT, blockCtx.Timestamp, blockCtx.ChainID, precompiled.CallKindCall, input, gas)
 			if err != nil {
 				stateDB.RevertToSnapshot(snapshot)
 				return &ExecutionResult{
@@ -1049,7 +1049,7 @@ func (e *Executor) StaticCall(
 		callerT := typesAddr(caller)
 		originT := callerT
 		output, gasUsed, err := executePrecompiledAtomicV2(e.precompiled, typesAddr(callee), stateDB,
-			callerT, originT, nil, blockCtx.Timestamp, blockCtx.ChainID, true, input, gas)
+			callerT, originT, nil, blockCtx.Timestamp, blockCtx.ChainID, precompiled.CallKindStaticCall, input, gas)
 		if err != nil {
 			return &ExecutionResult{
 				Err:     err,

@@ -44,7 +44,11 @@ type CallResult struct {
 // precompile could create/approve/execute proposals despite STATICCALL
 // supposedly forbidding state changes — breaking EVM-expected invariants
 // and potentially allowing read-only view functions to launch attacks.
-func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input []byte, callGas uint64, outOffset, outSize uint64, static bool) (executed bool, success bool, err error) {
+// Audit 2026-12-15: the echo of the enclosing env.ctx.Caller/Origin/Value and
+// the static bool as CallKind let a nested CALL report the outer caller (e.g.
+// a victim EOA) to caller-gated V2 precompiles. Each opcode now passes the
+// callee-side caller/origin/value and call kind explicitly.
+func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input []byte, callGas uint64, outOffset, outSize uint64, static bool, caller, origin Address, value *big.Int, kind precompiled.CallKind) (executed bool, success bool, err error) {
 	if env.precompiled == nil {
 		return false, false, nil
 	}
@@ -100,14 +104,20 @@ func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input [
 		// ExecuteReadOnly) maps to CallKindStaticCall so a V2 precompile can
 		// refuse state writes; QVM-R10-H2 already rejects stateful precompiles
 		// under STATICCALL earlier in the dispatch, so this is belt-and-suspenders.
-		callerT := typesAddr(env.ctx.Caller)
-		originT := typesAddr(env.ctx.Origin)
+		callerT := typesAddr(caller)
+		originT := typesAddr(origin)
 		var valueT *big.Int
-		if env.ctx.Value != nil {
-			valueT = new(big.Int).Set(env.ctx.Value)
+		if value != nil {
+			valueT = new(big.Int).Set(value)
+		}
+		// A call executed under a static guarantee stays static even when the
+		// opcode flavor is CALL/DELEGATECALL/CALLCODE.
+		effKind := kind
+		if static {
+			effKind = precompiled.CallKindStaticCall
 		}
 		output, gasUsed, runErr = executePrecompiledAtomicV2(env.precompiled, addrTypes, env.stateDB,
-			callerT, originT, valueT, env.ctx.Timestamp, env.ctx.ChainID, static, input, callGas)
+			callerT, originT, valueT, env.ctx.Timestamp, env.ctx.ChainID, effKind, input, callGas)
 	} else {
 		// Should not happen (IsPrecompiled already checked), but be defensive.
 		output, gasUsed, runErr = env.precompiled.Run(addrTypes, input, callGas)
@@ -559,7 +569,7 @@ func (i *Interpreter) opCall(env *Environment) error {
 	// propagates ReadOnly=true into this frame; forwarding it prevents
 	// stateful precompiles (e.g. multisig 0x66 ExecuteProposal) from
 	// mutating state under a static-call guarantee.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCall); executed {
 		// R5-P3-2 FIX: Use the success return value instead of Peek-ing the
 		// stack to detect failure. If precompiled execution failed, roll back
 		// the value transfer (R4-P1-1).
@@ -981,7 +991,7 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 		// R4-08: see the opCall journaling guard.
 		return env.stack.PushUint64(0)
 	}
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, true); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, true, env.ctx.Address, env.ctx.Origin, nil, precompiled.CallKindStaticCall); executed {
 		if !success {
 			env.stateDB.RevertToSnapshot(staticSnapshot)
 		} else {
@@ -1308,7 +1318,7 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 	// read-only flag instead of a hardcoded false. DELEGATECALL inside a
 	// STATICCALL chain still runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Caller, env.ctx.Origin, env.ctx.Value, precompiled.CallKindDelegateCall); executed {
 		if !success || err != nil {
 			// Precompiled failed — roll back any state changes it made.
 			env.stateDB.RevertToSnapshot(snapshot)
