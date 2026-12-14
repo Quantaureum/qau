@@ -635,17 +635,24 @@ func (s *gmm8LaneScan) scanNode(caller, file string, n ast.Node) {
 			//       `BridgeMessage{v1, ..., vN, true}` sets it without any
 			//       key. Go forbids mixing keyed and positional elements,
 			//       so "no KeyValueExpr present" == all positional.
-			// KNOWN BOUNDARIES (declared, not detected — the syntax level
-			// cannot attribute these to BridgeMessage):
+			// KNOWN BOUNDARIES (declared, not detected by the current
+			// single-pass collector):
 			//   - elided-type literals (Type == nil, e.g. a BridgeMessage
 			//     element inside a typed slice `[]*BridgeMessage{{...}}`);
-			//   - alias-indirect literals (R4): with `type BM =
+			//   - alias-indirect literals (R4/R5): with `type BM =
 			//     BridgeMessage`, a POSITIONAL `BM{"a", true}` has
 			//     Type == Ident("BM") and escapes the BridgeMessage gate
-			//     above; the alias set cannot be statically enumerated, so
-			//     widening the type check is not feasible. Keyed literals
-			//     through an alias REMAIN caught by the type-agnostic key
-			//     check below.
+			//     above. Widening the positional gate to aliases is
+			//     FEASIBLE but NOT IMPLEMENTED here: the alias set usable
+			//     in this package is enumerable (a BridgeMessage alias
+			//     reachable from package bridge can only be declared in
+			//     package bridge — a cross-package declaration would be an
+			//     import cycle), via a cross-file alias pre-pass (TypeSpec
+			//     with Assign token, RHS Ident("BridgeMessage")) feeding a
+			//     widened pass-2 positional gate; the single-pass collector
+			//     does not implement it (shadowing precision tradeoffs).
+			//     Keyed literals through an alias REMAIN caught by the
+			//     type-agnostic key check below.
 			// Neither boundary is instantiated in the current tree. The
 			// residual risk is bounded at runtime — any such value still
 			// flows through submitMessageWithLane's lane gate and the P2-1
