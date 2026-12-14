@@ -123,6 +123,13 @@ type BlockProducer struct {
 	// Protected by bp.mu.
 	lastAttestedSlot uint64
 
+	// Audit 2026-12-15: receipts are staged here by buildBlock and only
+	// persisted by postCommitBlock after the block is durably adopted. The
+	// old code wrote them during buildBlock, so discarded builds left
+	// permanent Status=1 receipts for transactions that never landed.
+	pendingReceiptsBlock types.Hash
+	pendingReceipts      []*encoding.StoredReceipt
+
 	// CNS-EPH-001 (2026-08-08): Caches the serialized attestation census of
 	// each completed epoch. processEpochBoundary fills this when an epoch
 	// closes; the next epoch-boundary block embeds it in Header.Attestations so
@@ -3783,9 +3790,12 @@ func (bp *BlockProducer) buildBlock(
 			}
 			storedReceipts = append(storedReceipts, sr)
 		}
-		if err := bp.node.blockStore.StoreReceipts(storedReceipts); err != nil {
-			bpLog.Warn("R35-P0-09: failed to persist receipts for block %d: %v (in-memory cache still active)", newHeight, err)
-		}
+		// Stage the receipts; postCommitBlock persists them only after the
+		// block survives the adoption checks (audit 2026-12-15).
+		bp.mu.Lock()
+		bp.pendingReceiptsBlock = newBlockHash
+		bp.pendingReceipts = storedReceipts
+		bp.mu.Unlock()
 	}
 
 	_ = nodeName
@@ -3953,6 +3963,22 @@ func (bp *BlockProducer) postCommitBlock(
 		if len(newBlock.Transactions) > 0 {
 			if err := bp.node.blockStore.IndexTransactions(newBlock); err != nil {
 				bpLog.Warn("Failed to index transactions: %v", err)
+			}
+		}
+		// Persist the receipts staged by buildBlock now that the block is
+		// durable (audit 2026-12-15).
+		storedHash := block.ComputeBlockHash(newBlock)
+		bp.mu.Lock()
+		var storedReceipts []*encoding.StoredReceipt
+		if bp.pendingReceiptsBlock == storedHash {
+			storedReceipts = bp.pendingReceipts
+		}
+		bp.pendingReceipts = nil
+		bp.pendingReceiptsBlock = types.Hash{}
+		bp.mu.Unlock()
+		if len(storedReceipts) > 0 {
+			if err := bp.node.blockStore.StoreReceipts(storedReceipts); err != nil {
+				bpLog.Warn("R35-P0-09: failed to persist receipts for block %d: %v (in-memory cache still active)", newHeight, err)
 			}
 		}
 	}
