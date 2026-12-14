@@ -914,6 +914,10 @@ func (e *Executor) CallWithRollback(
 	if value != nil && value.Sign() > 0 {
 		callerBalance := stateDB.GetBalance(caller)
 		if callerBalance.Cmp(value) < 0 {
+			// R4-08 follow-up (audit 2026-12-15): nothing was modified, so
+			// drop the frame entry instead of leaking it (same handling as
+			// the precompile and plain-transfer branches).
+			releaseFrame(stateDB, snapshot)
 			return &ExecutionResult{
 				Err:     ErrInsufficientBalance,
 				GasUsed: gas,

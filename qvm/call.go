@@ -565,6 +565,12 @@ func (i *Interpreter) opCall(env *Environment) error {
 		// the value transfer (R4-P1-1).
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
+		} else {
+			// R4-08 follow-up (audit 2026-12-15): a successful precompile
+			// frame keeps its writes; release its journal entry so a loop of
+			// precompile CALLs cannot exhaust the snapshot stack. Mirrors
+			// opCallCode.
+			releaseFrame(env.stateDB, snapshot)
 		}
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		return err

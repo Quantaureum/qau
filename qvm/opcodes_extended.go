@@ -895,6 +895,11 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly); executed {
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
+		} else {
+			// R4-08 follow-up (audit 2026-12-15): successful precompile AUTHCALL
+			// frame keeps its writes — release its journal entry like opCall
+			// and opCallCode.
+			releaseFrame(env.stateDB, snapshot)
 		}
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		return err
