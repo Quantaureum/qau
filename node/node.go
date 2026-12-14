@@ -6242,10 +6242,10 @@ func (n *Node) replayBlocksToRestoreState() error {
 // R86-STAKING-SCAN-CHECKPOINT: when a trustworthy scan checkpoint exists (the
 // chain still hashes to its anchor), only the blocks above it are read and its
 // transactions are replayed together with the freshly collected ones through
-// the same phased pipeline a full scan uses — so the rebuilt staking state is
-// identical to a full scan of the same tip while touching a fraction of the
-// blocks. A missing, corrupt, or non-matching checkpoint falls back to the
-// full genesis scan.
+// the same block-ordered replay a full scan uses — so the rebuilt staking
+// state is identical to a full scan of the same tip while touching a fraction
+// of the blocks. A missing, corrupt, or non-matching checkpoint falls back to
+// the full genesis scan.
 func (n *Node) syncStakingFromChain() error {
 	if n.blockStore == nil || n.stakingManager == nil {
 		nodeLog.Info("Skipping staking sync: blockStore=%v, stakingManager=%v", n.blockStore != nil, n.stakingManager != nil)
@@ -6306,8 +6306,10 @@ func (n *Node) syncStakingFromChain() error {
 	nodeLog.Info("Found %d stake, %d unstake, %d reward transactions (read %d blocks in [%d..%d])",
 		len(stakes), len(unstakes), len(rewards), scan.blocksRead, scanFrom, latestHeight)
 
-	// Process in order: stakes first, then unstakes, then rewards
-	// This ensures correct state calculation
+	// Replay everything in block order (genesis stakes first) — see
+	// applyStakingScanResults. The old phase order (all stakes, then all
+	// unstakes) diverged from live processing because an unstake is capped at
+	// the stake that exists at its own block height.
 	if err := n.applyStakingScanResults(stakes, unstakes, rewards); err != nil {
 		// GHSA-j5w9: the replay re-derives the execution-receipt gate for
 		// every record; a record that no longer verifies against the store
@@ -6337,11 +6339,23 @@ func (n *Node) syncStakingFromChain() error {
 }
 
 // applyStakingScanResults replays the collected staking transactions through
-// the staking manager: validator registration, the stake sync (which resets
-// and rebuilds the manager's stake state), the genesis re-add, unstakes, and
-// reward claims — in that order, exactly as the original single-pass full scan
-// did. Both the full scan and the checkpoint resume path go through here, so
-// their results are identical for the same transaction set.
+// the staking manager in block order. It first re-derives the execution-
+// receipt gate for every record, then resets all staking state
+// (SyncFromChain with no transactions performs exactly the reset the old
+// phased pipeline relied on), re-adds the genesis validators' stakes (they
+// predate block 1, matching the live node's init-time injection order), and
+// then replays every collected operation — stake, unstake, reward claim — in
+// the order the transactions appeared in the chain: ascending block height,
+// and within a block the scanner's collection order (Seq).
+//
+// Each operation goes through the exact function the live block-processing
+// path (syncStakingFromBlock) uses — AddStakeFromTx / ProcessUnstakeFromTx /
+// ProcessRewardClaimFromTx — because the sequencing is observable:
+// ProcessUnstakeFromTx caps the unstake at the CURRENT stake, so applying all
+// stakes before all unstakes (the pre-fix phased pipeline) let an unstake
+// consume stake that did not exist at its block height, leaving rebuilt nodes
+// with different stake balances and validator activity than continuously
+// running nodes (GHSA-8r75-98wg-h57w).
 //
 // GHSA-j5w9-9p4p-64p2: every record is first re-derived through the
 // execution-receipt gate (stakingRecordGate), the same rule the live mirror
@@ -6349,7 +6363,13 @@ func (n *Node) syncStakingFromChain() error {
 // identical to the live mirror: only successfully executed transactions are
 // replayed, a record whose receipt reports failure is dropped, and a record
 // whose receipt cannot be verified fails the rescan (fail-closed) so a stale
-// or corrupted checkpoint can never mint or drop weight on its own.
+// or corrupted checkpoint can never mint or drop weight on its own. The gate
+// filters BEFORE mergeStakingScanOps, so the (BlockHeight, Seq) ordering the
+// replay relies on is computed over the gated, surviving records only.
+//
+// Both the full scan and the checkpoint resume path go through here, so their
+// results are identical for the same transaction set, and identical to a node
+// that processed the same blocks live.
 func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRecord) error {
 	stakes, err := n.filterReceiptGatedRecords(stakes, "stake")
 	if err != nil {
@@ -6364,30 +6384,20 @@ func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRe
 		return err
 	}
 
-	// Register validators from stake transactions (in block order) so
-	// BlockValidator can verify blocks produced by them. This mirrors the
-	// inline registration the original scan performed while collecting.
-	if n.validatorManager != nil {
-		for _, rec := range stakes {
-			n.registerStakingValidatorFromRecord(rec)
-		}
-	}
-
-	// 1. Sync stakes
-	stakingTxs := make([]economics.ChainTransaction, 0, len(stakes))
-	for _, rec := range stakes {
-		stakingTxs = append(stakingTxs, rec.chainTransaction())
-	}
-	if err := n.stakingManager.SyncFromChain(stakingTxs); err != nil {
+	// Reset the staking manager: the scan rebuilds everything from the chain,
+	// so stale state (a previous scan's stakes, unstake requests, reward
+	// events) must not survive into the replay. SyncFromChain with no
+	// transactions performs exactly this reset and nothing else.
+	if err := n.stakingManager.SyncFromChain(nil); err != nil {
 		return err
 	}
 
-	// 1b. Re-add genesis validators' stakes after SyncFromChain resets the map.
-	// SyncFromChain clears sm.stakes, which removes genesis validators whose
-	// stakes were registered at init time (not via on-chain transactions).
-	// Stake() ADDS to existing stake, so validators with on-chain staking txs
-	// will get genesis_stake + chain_tx_stake (e.g., 30000 + 32 = 30032 QAU).
-	// Use MinCommission (100 = 1%) to pass the commission validation check.
+	// Re-add genesis validators' stakes BEFORE the replay. The live node
+	// injects them at init time, before any block is processed, so unstakes
+	// and reward claims inside the chain must observe them here too. Stake()
+	// adds to existing stakes; after the reset the map is empty, so no
+	// duplication is possible. Use MinCommission (100 = 1%) to pass the
+	// commission validation check, same as the live init injection.
 	if n.genesis != nil {
 		for _, v := range n.genesis.Validators {
 			addr, addrErr := parseAddressString(v.Address)
@@ -6395,34 +6405,42 @@ func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRe
 				continue
 			}
 			stake := parseStake(v.Stake)
-			// Log existing stake (if any) for debugging
-			if existing, err := n.stakingManager.GetStake(addr); err == nil {
-				nodeLog.Info("Genesis stake re-add: addr=%x, existing=%s QAU, adding=%s QAU",
-					addr[:8], existing.Amount.String(), stake.String())
-			}
 			if smErr := n.stakingManager.Stake(addr, stake, 100, 0); smErr != nil {
 				nodeLog.Warn("Failed to re-add genesis stake after sync: addr=%x, err=%v", addr[:8], smErr)
 			}
 		}
 	}
 
-	// 2. Process unstakes
-	for _, rec := range unstakes {
+	// Replay every collected operation in chain order, mirroring the live
+	// per-transaction handling.
+	for _, op := range mergeStakingScanOps(stakes, unstakes, rewards) {
+		rec := op.record
 		tx := rec.chainTransaction()
-		unstakeAmount := tx.Value
-		if unstakeAmount == nil {
-			unstakeAmount = big.NewInt(0)
-		}
-		if err := n.stakingManager.ProcessUnstakeFromTx(tx.From, unstakeAmount, tx.BlockHeight); err != nil {
-			nodeLog.Warn("failed to process unstake tx: %v", err)
-		}
-	}
-
-	// 3. Process reward claims (just resets stake height for reward calculation)
-	for _, rec := range rewards {
-		tx := rec.chainTransaction()
-		if _, err := n.stakingManager.ProcessRewardClaimFromTx(tx.From, tx.BlockHeight); err != nil {
-			nodeLog.Warn("failed to process reward claim tx: %v", err)
+		switch op.kind {
+		case stakingScanOpStake:
+			// Live path: AddStakeFromTx first; validator registration only
+			// when the stake was actually applied.
+			if err := n.stakingManager.AddStakeFromTx(tx.From, tx.Value, rec.BlockHeight); err != nil {
+				nodeLog.Warn("failed to add stake tx at block %d: %v", rec.BlockHeight, err)
+			} else {
+				n.registerStakingValidatorFromRecord(rec)
+			}
+		case stakingScanOpUnstake:
+			unstakeAmount := tx.Value
+			if unstakeAmount == nil {
+				unstakeAmount = big.NewInt(0)
+			}
+			if err := n.stakingManager.ProcessUnstakeFromTx(tx.From, unstakeAmount, rec.BlockHeight); err != nil {
+				nodeLog.Warn("failed to process unstake tx: %v", err)
+			} else {
+				// Mirror the unstake into the consensus validator set exactly
+				// as the live path does (R79-UNSTAKE-VSET).
+				n.syncValidatorSetAfterUnstake(tx.From)
+			}
+		case stakingScanOpReward:
+			if _, err := n.stakingManager.ProcessRewardClaimFromTx(tx.From, rec.BlockHeight); err != nil {
+				nodeLog.Warn("failed to process reward claim tx: %v", err)
+			}
 		}
 	}
 
@@ -6944,9 +6962,9 @@ func blockHasStakingTx(blk *encoding.Block) bool {
 // staking transaction was skipped earlier because the syncer was active.
 //
 // R79-STAKING-RESYNC (2026-08-28): syncStakingFromChain is idempotent by
-// construction (StakingManager.SyncFromChain clears the stake map, the genesis
-// stakes are re-added, then unstakes/reward claims are replayed in order), so
-// running it again mid-flight is safe. It is executed in its own goroutine
+// construction (applyStakingScanResults resets the staking manager, re-adds
+// the genesis stakes, then replays every collected operation in block order),
+// so running it again mid-flight is safe. It is executed in its own goroutine
 // because a full rescan walks every block, and guarded by an atomic so a burst
 // of blocks cannot start several rescans at once.
 func (n *Node) runPendingStakingResync() {
