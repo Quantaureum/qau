@@ -313,15 +313,16 @@ func TestR122RouterFullCycle(t *testing.T) {
 		t.Fatalf("alice LP after remove = %s, want 0", got)
 	}
 	// alice gets back token (mock): out1 = lp*b1/S
-	// at this point S=1_999_000 (the locked 1000 is not in supply); b1 = pair mock balance
+	// Audit 2026-12-15: S=2_000_000 includes the locked 1000 LP, so alice's
+	// 1_999_000 LP redeems 1_999_000/2_000_000 of the pool mock balance.
 	_ = aliceQauBefore
 	_ = aliceWqauBefore
 	mockAfter := f.tokenBal(t, f.mock, f.alice)
-	// alice withdraws all LP → receives the pool's full mock share:
-	//   pool mock = 4M - 39_486 (out via sqf) + 20_000 (in via stf) = 3_980_514
-	if new(big.Int).Sub(mockAfter, aliceMockBefore).Cmp(big.NewInt(3_980_514)) != 0 {
-		t.Fatalf("alice mock after cycle = %s (delta %s), want 3980514",
-			mockAfter, new(big.Int).Sub(mockAfter, aliceMockBefore))
+	// pool mock = 4M - 39_486 (out via sqf) + 20_000 (in via stf) = 3_980_514
+	wantMockOut := new(big.Int).Div(new(big.Int).Mul(lpBal, big.NewInt(3_980_514)), big.NewInt(2_000_000))
+	if got := new(big.Int).Sub(mockAfter, aliceMockBefore); got.Cmp(wantMockOut) != 0 {
+		t.Fatalf("alice mock after cycle = %s (delta %s), want %s",
+			mockAfter, got.String(), wantMockOut.String())
 	}
 }
 

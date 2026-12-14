@@ -319,8 +319,9 @@ func TestR122PairMintContinuous(t *testing.T) {
 	if _, err := f.callPair(f.router, input, 2_000_000); err != nil {
 		t.Fatalf("second mint: %v", err)
 	}
-	// expected: total LP = 1_999_000 + 50_000*1_999_000/1_000_000 = 1_999_000 + 99_950
-	inc := new(big.Int).Div(new(big.Int).Mul(big.NewInt(50_000), big.NewInt(1_999_000)), big.NewInt(1_000_000))
+	// Audit 2026-12-15: totalSupply now includes the locked 1000 LP, so
+	// S = 2_000_000 after the first mint: inc = 50_000*S/r0 = 100_000.
+	inc := new(big.Int).Div(new(big.Int).Mul(big.NewInt(50_000), big.NewInt(2_000_000)), big.NewInt(1_000_000))
 	want := new(big.Int).Add(big.NewInt(1_999_000), inc)
 	if got := f.lpBalanceOf(t, f.alice); got.Cmp(want) != 0 {
 		t.Fatalf("alice LP after 2nd mint = %s, want %s", got, want)
@@ -437,11 +438,10 @@ func TestR122PairBurn(t *testing.T) {
 	}
 
 	// alice receives: out0 = lp*b0/S, out1 = lp*b1/S
-	// S = supply (locked 1000 excluded) = 1_999_000; b = reserves
-	// lp = 1_999_000 -> out0 = 1_999_000*1e6/1_999_000 = 1_000_000 wqau
-	// out1 = 1_999_000*4e6/1_999_000 = 4_000_000 mock
-	wantWqau := new(big.Int).Div(new(big.Int).Mul(lpBefore, big.NewInt(1_000_000)), big.NewInt(1_999_000))
-	wantMock := new(big.Int).Div(new(big.Int).Mul(lpBefore, big.NewInt(4_000_000)), big.NewInt(1_999_000))
+	// Audit 2026-12-15: S = totalSupply = 2_000_000 (includes locked 1000);
+	// lp = 1_999_000 -> out0 = 999_500 wqau, out1 = 3_998_000 mock.
+	wantWqau := new(big.Int).Div(new(big.Int).Mul(lpBefore, big.NewInt(1_000_000)), big.NewInt(2_000_000))
+	wantMock := new(big.Int).Div(new(big.Int).Mul(lpBefore, big.NewInt(4_000_000)), big.NewInt(2_000_000))
 	if got := new(big.Int).Sub(f.tokenBal(t, f.wqau, f.alice), aliceWqauBefore); got.Cmp(wantWqau) != 0 {
 		t.Fatalf("alice wqau out = %s, want %s", got, wantWqau)
 	}
@@ -493,5 +493,32 @@ func TestR122PairPauseGate(t *testing.T) {
 	}
 	if _, err := f.callPair(f.router, mintInput, 2_000_000); err != nil {
 		t.Fatalf("mint after unpause: %v", err)
+	}
+}
+
+// TestAudit_QSwapPairSkimTransfersExcess is the audit 2026-12-15 regression:
+// skim() subtracted in the wrong operand order and branched on the wrong
+// condition, so excess tokens were never transferred out.
+func TestAudit_QSwapPairSkimTransfersExcess(t *testing.T) {
+	f := newPairFixture(t)
+	f.mustSendToken(t, f.wqau, f.alice, f.pair, big.NewInt(1_000_000))
+	f.mustSendToken(t, f.mock, f.alice, f.pair, big.NewInt(4_000_000))
+	input := append(append([]byte{}, pSelMint...), padAddressWord(f.alice)...)
+	if _, err := f.callPair(f.router, input, 2_000_000); err != nil {
+		t.Fatalf("first mint: %v", err)
+	}
+	// Accidentally send extra wqau to the pair, then skim it to bob.
+	dres := f.exec.Call(f.db, f.alice, f.wqau, []byte{0xd0, 0xe3, 0x0d, 0xb0}, 500_000, big.NewInt(12_345), f.ctx, 0)
+	if dres.Err != nil {
+		t.Fatalf("alice extra deposit: %v", dres.Err)
+	}
+	f.mustSendToken(t, f.wqau, f.alice, f.pair, big.NewInt(12_345))
+	bobBefore := f.tokenBal(t, f.wqau, f.bob)
+	skimInput := append(append([]byte{}, pSelSkim...), padAddressWord(f.bob)...)
+	if _, err := f.callPair(f.alice, skimInput, 1_000_000); err != nil {
+		t.Fatalf("skim: %v", err)
+	}
+	if got := new(big.Int).Sub(f.tokenBal(t, f.wqau, f.bob), bobBefore); got.Cmp(big.NewInt(12_345)) != 0 {
+		t.Fatalf("bob wqau after skim = %s, want 12345", got)
 	}
 }

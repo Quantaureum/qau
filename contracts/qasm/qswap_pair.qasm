@@ -972,6 +972,13 @@ mint_have_amt:
     // stack: [amount] -> mem[0xe0]
     PUSH1 0xe0
     MSTORE
+    // Audit 2026-12-15: reject a zero-share mint. Without this check a
+    // victim depositing less than the current exchange ratio minted 0 LP
+    // while their tokens were absorbed into the reserves.
+    PUSH1 0xe0
+    MLOAD
+    ISZERO
+    JUMPI @mint_too_small
     JUMP @mint_credit
 
     // ======== first mint: amount = sqrt(b0*b1) - 1000 ========
@@ -1062,6 +1069,16 @@ sqrt_done:
     PUSH1 0x40
     PUSH1 0x20
     KECCAK256           // stack: [1000, zeroKey] key on top
+    SSTORE
+    // Audit 2026-12-15: count the permanently locked 1000 LP in totalSupply.
+    // mint_credit below then adds `amount` = sqrt - 1000, so totalSupply
+    // becomes sqrt(b0*b1) exactly (previously it was sqrt - 1000, letting a
+    // 1-LP holder own a 1-unit supply and drain the pool).
+    PUSH1 0x05
+    SLOAD
+    PUSH2 0x03e8
+    ADD
+    PUSH1 0x05
     SSTORE
 
 mint_credit:
@@ -1803,19 +1820,21 @@ skim_have_b1:
     JUMPDEST
     PUSH1 0xc0
     MSTORE
-    // d0 = b0 - r0 (transfer only if > 0)
-    PUSH1 0xa0
-    MLOAD
+    // d0 = b0 - r0 (transfer only if > 0). Audit 2026-12-15: SUB pops
+    // a=top, b=second, so push r0 first then b0 (the old order computed
+    // r0-b0 and underflowed whenever tokens were in excess); branch to the
+    // transfer only when d0 != 0.
     PUSH1 0x02
     SLOAD
+    PUSH1 0xa0
+    MLOAD
     SUB
     PUSH2 0x100
     MSTORE
     PUSH2 0x100
     MLOAD
     ISZERO
-    JUMPI @skim_do0
-    JUMP @skim_after0
+    JUMPI @skim_after0
 skim_do0:
     JUMPDEST
     PUSH1 0x00
@@ -1836,19 +1855,18 @@ skim_sent0:
     JUMPDEST
 skim_after0:
     JUMPDEST
-    // d1 = b1 - r1
-    PUSH1 0xc0
-    MLOAD
+    // d1 = b1 - r1 (push r1 first then b1, same operand-order fix)
     PUSH1 0x03
     SLOAD
+    PUSH1 0xc0
+    MLOAD
     SUB
     PUSH2 0x110
     MSTORE
     PUSH2 0x110
     MLOAD
     ISZERO
-    JUMPI @skim_do1
-    JUMP @skim_after1
+    JUMPI @skim_after1
 skim_do1:
     JUMPDEST
     PUSH1 0x01
