@@ -64,6 +64,46 @@ function hexToBytes(hex: string): Uint8Array {
  */
 export const DEFAULT_QUANTUM_HD_PATH = "m/44'/1668'/0'/0/0";
 
+/** The only coin type Quantaureum allows (SLIP-44, equals the mainnet ChainID). */
+const QUANTAUREUM_COIN_TYPE = 1668;
+
+/**
+ * Validates a BIP-44 derivation path for Quantaureum use. Semantics mirror the
+ * Go SDK reference implementation (sdks/go-sdk/accounts/mnemonic.go,
+ * validateDerivationPath): the path must start with m/44', must have at least
+ * m/purpose'/coin'/account', the coin type must be in [1, 0x7FFFFFFF], and
+ * that coin type MUST be 1668. Account/change/index levels are not restricted.
+ *
+ * A non-1668 coin type would derive keys in another chain's namespace, which
+ * can leak private key material across chains (GHSA-v5c2-h66v-2mw4 follow-up;
+ * the Go SDK rejects foreign coin types the same way). Throws Error with a
+ * message in the same style as the Go implementation.
+ */
+function validateDerivationPath(path: string): void {
+  if (!path.startsWith("m/44'/")) {
+    throw new Error(
+      `Invalid derivation path: must start with m/44' for BIP-44, got: ${path}`,
+    );
+  }
+  const parts = path.split('/');
+  if (parts.length < 4) {
+    throw new Error(
+      `Invalid derivation path: must have at least m/purpose'/coin'/account', got: ${path}`,
+    );
+  }
+  const coinTypeStr = parts[2]!.replace(/'$/, '');
+  const coinType = Number.parseInt(coinTypeStr, 10);
+  if (!Number.isInteger(coinType) || coinType <= 0 || coinType > 0x7fffffff) {
+    throw new Error(`Invalid coin type in derivation path: ${parts[2]}`);
+  }
+  if (coinType !== QUANTAUREUM_COIN_TYPE) {
+    throw new Error(
+      `Invalid coin type: expected ${QUANTAUREUM_COIN_TYPE} (Quantaureum), got ${coinType}. ` +
+        'Using wrong coin type may compromise security by deriving keys for unintended chains',
+    );
+  }
+}
+
 export class Dilithium3 {
   static async generateKeyPair(seed?: Uint8Array): Promise<QuantumKeyPair> {
     const module = await this.module();
@@ -106,6 +146,10 @@ export class Dilithium3 {
     if (!validateMnemonic(mnemonicStr.trim(), wordlist)) {
       throw new Error('Invalid mnemonic: failed BIP-39 checksum or wordlist validation');
     }
+    // Coin-type gate, mirroring the Go SDK (validateDerivationPath): only
+    // coin type 1668 may be used. Non-1668 paths would derive keys in
+    // another chain's namespace.
+    validateDerivationPath(hdPath);
     const seed = await this.mnemonicToSeedFromBytes(mnemonicBytes, hdPath);
     try {
       return await this.generateKeyPair(seed);

@@ -29,6 +29,11 @@ Notes:
 - The HKDF input keying material is the **raw mnemonic bytes** (the UTF-8
   phrase as written, trimmed), NOT the BIP-39 PBKDF2 seed. Passing the
   BIP-39 seed instead silently produces a different (unspendable) key.
+- String-level APIs trim the phrase before use (Go `strings.TrimSpace`,
+  TypeScript `mnemonic.trim()`). Bytes-level APIs (e.g. the TypeScript
+  `generateKeyPairFromMnemonicBytes`) do NOT trim: callers must pass the
+  exact trimmed mnemonic bytes, or the derived key will differ from the
+  string-level result.
 - The 4-byte length prefixes are little-endian and domain-separate the
   mnemonic from the path.
 - When a password is used with the password-variant constructor, the
@@ -51,7 +56,7 @@ compliant implementation and is pinned to the same cross-SDK test vectors.
 |---|---|---|
 | Node offline tool | `cmd/mnemonic2key/main.go` | same HKDF construction, path validation, coin type 1668 |
 | Go SDK | `sdks/go-sdk/accounts/mnemonic.go` | path constant `:22`; raw-mnemonic HKDF `:119-143`, `:259-304` |
-| TypeScript SDK | `sdks/ts-sdk/src/quantum-crypto/dilithium3.ts` | path `:65`; real BIP-39 validation `:102-108`; HKDF seed `:124-156`; address `:198-207` |
+| TypeScript SDK | `sdks/ts-sdk/src/quantum-crypto/dilithium3.ts` | path `:65`; coin-type 1668 gate (Go parity) `:68-108`, enforced `:152`; real BIP-39 validation `:146`; HKDF seed `:168-200`; address `:242-252` |
 | Cross-SDK vectors (Go) | `sdks/go-sdk/accounts/mnemonic_vectors_test.go` | 3 pinned vectors, public test mnemonic |
 | Cross-SDK vectors (TS) | `sdks/ts-sdk/src/quantum-crypto/dilithium3.vectors.test.ts` | asserts the same seeds and addresses |
 
