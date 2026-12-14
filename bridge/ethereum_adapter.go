@@ -39,6 +39,14 @@ const (
 	// allowlist is considered bootstrapped and bootstrap mode is auto-disabled.
 	// 2 is the minimum to avoid a single-signature failure mode.
 	bootstrapModeAutoDisableThreshold = 2
+
+	// QNT-11 (GHSA-725p-h8w3-p6r6): maximum number of submitted message IDs
+	// recorded for replay protection. Reaching the cap rejects new
+	// submissions fail-closed (same trade-off as the bridge's global used
+	// nonces cap: the adapter halts rather than silently losing replay
+	// protection). The record is in-memory only — bridge-level dedup
+	// (finalizedIDs / usedNonces / message store) is the durable layer.
+	maxSubmittedMessageIDs = 100000
 )
 
 // ExternalChainAdapter implements ChainAdapter for external blockchains
@@ -92,6 +100,17 @@ type ExternalChainAdapter struct {
 	// verify the block header at msg.BlockNumber via sync committee signatures
 	// and confirm the block hash matches msg.BlockHash.
 	headerVerifier *BridgeHeaderVerifier
+	// QNT-11 (GHSA-725p-h8w3-p6r6): message IDs accepted by SubmitMessage,
+	// guarded by mu. An exact re-submission of an already-submitted message
+	// is rejected with a replay-protection error. Deliberately NOT a port of
+	// the Quantaureum adapter's monotonic per-source-chain nonce discipline:
+	// parsed bridge events carry nonces derived from their keccak-based
+	// message IDs (deriveEventNonce), which are not monotonic, and
+	// bridge-level nonces are only monotonic per (sourceChain, sourceAddress)
+	// — a chain-wide monotonicity gate here would reject legitimate traffic.
+	// Bridge-level dedup (finalizedIDs / usedNonces / message store) remains
+	// the durable replay barrier; this record is per-process defense in depth.
+	submittedMsgIDs map[string]struct{}
 }
 
 // NewExternalChainAdapter creates a new external chain adapter with quantum security
@@ -408,6 +427,36 @@ func (e *ExternalChainAdapter) ChainID() ChainID {
 	return e.chainID
 }
 
+// reserveSubmittedMsgID records msgID as submitted under the adapter lock,
+// enforcing QNT-11 replay protection: an exact re-submission of an
+// already-submitted message is rejected, and the record set is hard-capped
+// (fail-closed at the cap). Called BEFORE signing; the caller MUST invoke
+// releaseSubmittedMsgID if the subsequent signing step fails, so a failed
+// submission can be retried with the same message ID.
+func (e *ExternalChainAdapter) reserveSubmittedMsgID(msgID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, dup := e.submittedMsgIDs[msgID]; dup {
+		return fmt.Errorf("SubmitMessage: message %s was already submitted (replay protection)", msgID)
+	}
+	if len(e.submittedMsgIDs) >= maxSubmittedMessageIDs {
+		return fmt.Errorf("SubmitMessage: submitted message record cap reached (%d), rejecting new message %s (fail-closed replay protection)", maxSubmittedMessageIDs, msgID)
+	}
+	if e.submittedMsgIDs == nil {
+		e.submittedMsgIDs = make(map[string]struct{})
+	}
+	e.submittedMsgIDs[msgID] = struct{}{}
+	return nil
+}
+
+// releaseSubmittedMsgID drops the reservation made by reserveSubmittedMsgID
+// when the submission ultimately fails, so the message ID stays retriable.
+func (e *ExternalChainAdapter) releaseSubmittedMsgID(msgID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.submittedMsgIDs, msgID)
+}
+
 // SubmitMessage submits a quantum-signed message to the external blockchain
 func (e *ExternalChainAdapter) SubmitMessage(ctx context.Context, msg *BridgeMessage) (string, error) {
 	defer e.observeRPC("submitMessage", time.Now())
@@ -439,6 +488,19 @@ func (e *ExternalChainAdapter) SubmitMessage(ctx context.Context, msg *BridgeMes
 		return "", fmt.Errorf("relayer public key not configured")
 	}
 
+	// QNT-11 (GHSA-725p-h8w3-p6r6) FIX: reject an exact re-submission of an
+	// already-submitted message before signing. Previously this adapter
+	// performed no replay protection at all — the same message (same ID,
+	// same nonce) could be submitted any number of times, each submission
+	// re-signed with a fresh synthetic identifier, defeating dedup and audit
+	// (the Quantaureum adapter enforces nonce discipline; see the field
+	// comment on submittedMsgIDs for why monotonic nonces are not ported
+	// here). The reservation is released if signing fails so the message
+	// stays retriable.
+	if err := e.reserveSubmittedMsgID(msg.ID); err != nil {
+		return "", err
+	}
+
 	msgHash := computeMessageHash(msg)
 	signature := make([]byte, Dilithium3SignatureSize)
 
@@ -460,6 +522,7 @@ func (e *ExternalChainAdapter) SubmitMessage(ctx context.Context, msg *BridgeMes
 	}()
 
 	if signPanicked {
+		e.releaseSubmittedMsgID(msg.ID)
 		return "", fmt.Errorf("SubmitMessage: Dilithium3 SignTo panicked (possible malformed key)")
 	}
 

@@ -35,8 +35,9 @@ import (
 type failingSubmitAdapter struct {
 	chainID ChainID
 
-	mu           sync.Mutex
-	executeCalls []string
+	mu            sync.Mutex
+	executeCalls  []string
+	committedRoot types.Hash // QNT-12: root the adapter vouches for
 }
 
 func (f *failingSubmitAdapter) ChainID() ChainID { return f.chainID }
@@ -66,6 +67,9 @@ func (f *failingSubmitAdapter) GetTransactionBlockNumber(ctx context.Context, tx
 
 func (f *failingSubmitAdapter) GetMessageProof(ctx context.Context, msgID string) ([]byte, error) {
 	// Return a valid single-leaf Merkle proof so MintAsset's proof check passes.
+	// QNT-12: anchor the proof's root as this adapter's committed root so the
+	// honest mint path passes the root-anchoring check before failing at
+	// SubmitMessage (which is what this adapter is for).
 	leafHash := hashLeaf([]byte(msgID))
 	proof := &MerkleProof{
 		LeafHash:  leafHash,
@@ -73,7 +77,18 @@ func (f *failingSubmitAdapter) GetMessageProof(ctx context.Context, msgID string
 		LeafIndex: 0,
 		Root:      leafHash,
 	}
+	f.mu.Lock()
+	f.committedRoot = leafHash
+	f.mu.Unlock()
 	return EncodeMerkleProof(proof), nil
+}
+
+// GetCommittedRoot exposes the committed root anchored by GetMessageProof so
+// MintAsset's QNT-12 root-anchoring check can bind proofs to it.
+func (f *failingSubmitAdapter) GetCommittedRoot() types.Hash {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.committedRoot
 }
 
 func (f *failingSubmitAdapter) WatchEvents(ctx context.Context, callback func(*BridgeMessage) error) error {
