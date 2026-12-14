@@ -81,7 +81,7 @@ func TestGHSAJC8F_DuplicateOriginPeerCapFailsOpen(t *testing.T) {
 	ttl := time.Minute
 
 	for i := 0; i < maxDuplicateOriginPeers; i++ {
-		peer := PeerID(fmt.Sprintf("peer-%d", i))
+		peer := fmt.Sprintf("peer-%d", i)
 		if gs.isRepeatDuplicateOrigin("qau_blocks_v1", id, peer, ttl) {
 			t.Fatalf("first sighting from %s must not be flagged", peer)
 		}
@@ -90,7 +90,7 @@ func TestGHSAJC8F_DuplicateOriginPeerCapFailsOpen(t *testing.T) {
 	// open — the tracker must never fine an honest relay because a Sybil
 	// inflated the per-message peer set.
 	for i := maxDuplicateOriginPeers; i < maxDuplicateOriginPeers+6; i++ {
-		peer := PeerID(fmt.Sprintf("peer-%d", i))
+		peer := fmt.Sprintf("peer-%d", i)
 		if gs.isRepeatDuplicateOrigin("qau_blocks_v1", id, peer, ttl) {
 			t.Fatalf("peer %s beyond the per-message cap must fail open (no penalty)", peer)
 		}
