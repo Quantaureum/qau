@@ -14,14 +14,16 @@ use crate::utils::keccak256;
 /// An account representing a blockchain identity with a private key.
 ///
 /// The Account struct manages a private key and derives the corresponding
-/// public address. It supports creating accounts from random keys, existing
-/// private keys, or mnemonic phrases.
+/// public address. It supports creating accounts from random keys or existing
+/// private keys. Mnemonic-based creation is fail-closed (see
+/// [`Account::from_mnemonic`]).
 pub struct Account {
     /// The ECDSA signing key (private key)
     signing_key: SigningKey,
     /// The derived address
     address: Address,
-    /// Optional mnemonic phrase (if account was created from mnemonic)
+    /// Optional mnemonic phrase (always `None` while mnemonic derivation is
+    /// fail-closed; kept for API compatibility)
     mnemonic: Option<String>,
 }
 
@@ -124,22 +126,30 @@ impl Account {
 
     /// Creates an account from a BIP-39 mnemonic phrase.
     ///
+    /// Fail-closed by design (GHSA-v5c2-h66v-2mw4): the canonical Quantaureum
+    /// mnemonic derivation is post-quantum — Dilithium3 keys are derived via
+    /// HKDF-SHA256 over the raw mnemonic bytes at path m/44'/1668'/0'/0/0, and
+    /// the address is the last 20 bytes of SHA3-256 over the 1952-byte public
+    /// key. This SDK is secp256k1-only and cannot reproduce that derivation,
+    /// so it refuses to return an address the node cannot spend from.
+    ///
     /// # Arguments
     ///
-    /// * `phrase` - The BIP-39 mnemonic phrase
-    /// * `path` - The derivation path (e.g., "m/44'/60'/0'/0/0")
+    /// * `phrase` - Accepted for API compatibility; not used.
+    /// * `path` - Accepted for API compatibility; not used.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// A `Result` containing the Account derived from the mnemonic.
+    /// Always returns [`Error::MnemonicNotSupported`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use quantaureum_sdk::Account;
+    /// use quantaureum_sdk::{Account, Error};
     ///
     /// let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    /// let account = Account::from_mnemonic(phrase, "m/44'/60'/0'/0/0").unwrap();
+    /// let err = Account::from_mnemonic(phrase, "m/44'/1668'/0'/0/0").unwrap_err();
+    /// assert!(matches!(err, Error::MnemonicNotSupported));
     /// ```
     pub fn from_mnemonic(phrase: &str, path: &str) -> Result<Self> {
         super::mnemonic::from_mnemonic(phrase, path)
@@ -265,13 +275,6 @@ impl Account {
         chain_id: u64,
     ) -> Result<crate::types::SignedTransaction> {
         super::signing::sign_transaction(&self.signing_key, tx, chain_id)
-    }
-
-    /// Sets the mnemonic phrase for this account.
-    ///
-    /// This is used internally when creating accounts from mnemonics.
-    pub(crate) fn set_mnemonic(&mut self, mnemonic: String) {
-        self.mnemonic = Some(mnemonic);
     }
 
     /// Signs a message using the Ethereum signed message format.

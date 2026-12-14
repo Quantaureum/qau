@@ -85,10 +85,15 @@ public final class QuantaureumSDK {
     }
 
     /**
-     * Creates an account from a mnemonic phrase.
+     * Fail-closed: mnemonic-based account creation is not supported.
      *
-     * @param mnemonic the BIP-39 mnemonic phrase
-     * @return an Account instance
+     * <p>The canonical Quantaureum mnemonic derivation is Dilithium3-based,
+     * which this secp256k1 SDK cannot reproduce. See
+     * {@link Account#fromMnemonic(String)}.</p>
+     *
+     * @param mnemonic accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account accountFromMnemonic(String mnemonic) {
         return Account.fromMnemonic(mnemonic);

@@ -1,23 +1,26 @@
 // Quantaureum Java SDK source, version 1.0.0.
 package com.quantaureum.sdk.accounts;
 
-import org.web3j.crypto.Bip32ECKeyPair;
-
 import java.security.SecureRandom;
 
 /**
  * Utility class for BIP-39 mnemonic operations.
+ *
+ * <p>Mnemonic phrase generation and validation are supported. Mnemonic-based
+ * key derivation is fail-closed: the canonical Quantaureum derivation is
+ * Dilithium3-based (HKDF-SHA256 over the raw mnemonic at m/44'/1668'/0'/0/0),
+ * which this secp256k1 SDK cannot reproduce. See {@link #derivePrivateKey(String)}.</p>
  */
 public final class MnemonicUtils {
 
-    // BIP-44 path for Ethereum: m/44'/60'/0'/0/0
-    private static final int[] BIP44_ETH_PATH = {
-        44 | Bip32ECKeyPair.HARDENED_BIT,
-        60 | Bip32ECKeyPair.HARDENED_BIT,
-        0 | Bip32ECKeyPair.HARDENED_BIT,
-        0,
-        0
-    };
+    // Fail-closed message shared by all derivation entry points
+    // (GHSA-v5c2-h66v-2mw4).
+    private static final String MNEMONIC_UNSUPPORTED_MESSAGE =
+        "Mnemonic derivation is not supported: the canonical Quantaureum "
+            + "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
+            + "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
+            + "the key with the canonical Go SDK or the node's mnemonic2key tool, "
+            + "then import it with Account.fromPrivateKeyHex";
 
     private MnemonicUtils() {
         // Utility class, no instantiation
@@ -78,119 +81,47 @@ public final class MnemonicUtils {
     }
 
     /**
-     * Derives a private key from a mnemonic phrase using default Ethereum path.
+     * Fail-closed: mnemonic-based key derivation is not supported.
      *
-     * @param mnemonic the mnemonic phrase
-     * @return the 32-byte private key
+     * <p>The canonical Quantaureum mnemonic derivation is post-quantum:
+     * Dilithium3 keys are derived via HKDF-SHA256 over the raw mnemonic bytes
+     * at path m/44'/1668'/0'/0/0, and the address is the last 20 bytes of
+     * SHA3-256 over the 1952-byte public key. This SDK is secp256k1-only and
+     * cannot reproduce that derivation, so it refuses to return a key the node
+     * cannot spend from. (Previously this method silently derived
+     * Ethereum-style secp256k1 keys, producing unspendable addresses.)</p>
+     *
+     * @param mnemonic accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static byte[] derivePrivateKey(String mnemonic) {
-        return derivePrivateKey(mnemonic, 0);
+        throw new UnsupportedOperationException(MNEMONIC_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Derives a private key from a mnemonic phrase.
+     * Fail-closed: mnemonic-based key derivation is not supported.
      *
-     * @param mnemonic the mnemonic phrase
-     * @param accountIndex the account index (0-based)
-     * @return the 32-byte private key
+     * @param mnemonic accepted for API compatibility; not used
+     * @param accountIndex accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
+     * @see #derivePrivateKey(String)
      */
     public static byte[] derivePrivateKey(String mnemonic, int accountIndex) {
-        if (mnemonic == null || mnemonic.trim().isEmpty()) {
-            throw new IllegalArgumentException("Mnemonic cannot be null or empty");
-        }
-
-        if (!isValidMnemonic(mnemonic)) {
-            throw new IllegalArgumentException("Invalid mnemonic phrase");
-        }
-
-        // Calculate seed from mnemonic
-        byte[] seed = org.web3j.crypto.MnemonicUtils.generateSeed(mnemonic, "");
-
-        // Create master key pair
-        Bip32ECKeyPair masterKeyPair = Bip32ECKeyPair.generateKeyPair(seed);
-
-        // Derive using BIP-44 path with account index
-        int[] path = {
-            44 | Bip32ECKeyPair.HARDENED_BIT,
-            60 | Bip32ECKeyPair.HARDENED_BIT,
-            accountIndex | Bip32ECKeyPair.HARDENED_BIT,
-            0,
-            0
-        };
-
-        Bip32ECKeyPair derivedKeyPair = Bip32ECKeyPair.deriveKeyPair(masterKeyPair, path);
-
-        return derivedKeyPair.getPrivateKey().toByteArray();
+        throw new UnsupportedOperationException(MNEMONIC_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Derives a private key from a mnemonic phrase with a custom derivation path.
+     * Fail-closed: mnemonic-based key derivation is not supported.
      *
-     * @param mnemonic the mnemonic phrase
-     * @param path the derivation path (e.g., "m/44'/60'/0'/0/0")
-     * @return the 32-byte private key
+     * @param mnemonic accepted for API compatibility; not used
+     * @param path accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
+     * @see #derivePrivateKey(String)
      */
     public static byte[] derivePrivateKey(String mnemonic, String path) {
-        if (mnemonic == null || mnemonic.trim().isEmpty()) {
-            throw new IllegalArgumentException("Mnemonic cannot be null or empty");
-        }
-
-        if (!isValidMnemonic(mnemonic)) {
-            throw new IllegalArgumentException("Invalid mnemonic phrase");
-        }
-
-        // Calculate seed from mnemonic
-        byte[] seed = org.web3j.crypto.MnemonicUtils.generateSeed(mnemonic, "");
-
-        // Create master key pair
-        Bip32ECKeyPair masterKeyPair = Bip32ECKeyPair.generateKeyPair(seed);
-
-        // Parse path and derive
-        int[] pathArray = parsePath(path);
-        Bip32ECKeyPair derivedKeyPair = Bip32ECKeyPair.deriveKeyPair(masterKeyPair, pathArray);
-
-        byte[] privateKeyBytes = derivedKeyPair.getPrivateKey().toByteArray();
-
-        // Ensure 32 bytes (BigInteger may add leading zero or be shorter)
-        if (privateKeyBytes.length == 32) {
-            return privateKeyBytes;
-        } else if (privateKeyBytes.length > 32) {
-            byte[] result = new byte[32];
-            System.arraycopy(privateKeyBytes, privateKeyBytes.length - 32, result, 0, 32);
-            return result;
-        } else {
-            byte[] result = new byte[32];
-            System.arraycopy(privateKeyBytes, 0, result, 32 - privateKeyBytes.length, privateKeyBytes.length);
-            return result;
-        }
-    }
-
-    /**
-     * Parses a BIP-44 derivation path string.
-     *
-     * @param path the path string (e.g., "m/44'/60'/0'/0/0")
-     * @return the path as an int array
-     */
-    private static int[] parsePath(String path) {
-        String[] parts = path.split("/");
-        java.util.List<Integer> indices = new java.util.ArrayList<>();
-
-        for (String part : parts) {
-            if (part.equals("m") || part.isEmpty()) {
-                continue;
-            }
-
-            boolean hardened = part.endsWith("'") || part.endsWith("H");
-            String indexStr = hardened ? part.substring(0, part.length() - 1) : part;
-            int index = Integer.parseInt(indexStr);
-
-            if (hardened) {
-                index |= Bip32ECKeyPair.HARDENED_BIT;
-            }
-
-            indices.add(index);
-        }
-
-        return indices.stream().mapToInt(Integer::intValue).toArray();
+        throw new UnsupportedOperationException(MNEMONIC_UNSUPPORTED_MESSAGE);
     }
 }

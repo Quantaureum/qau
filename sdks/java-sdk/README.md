@@ -55,8 +55,10 @@ System.out.println("Address: " + account.getAddress());
 // Create from private key
 Account account = Account.fromPrivateKeyHex("0x...");
 
-// Create from mnemonic
-Account account = Account.fromMnemonic("word1 word2 word3 ...");
+// Note: Account.fromMnemonic is fail-closed — the canonical Quantaureum
+// mnemonic derivation is Dilithium3-based (HKDF-SHA256 at m/44'/1668'/0'/0/0)
+// and cannot be reproduced by this SDK. Derive the key with the canonical Go
+// SDK or the node's mnemonic2key tool, then import it from the private key.
 
 // Generate a new mnemonic
 String mnemonic = Account.generateMnemonic();
@@ -145,7 +147,7 @@ boolean valid = Address.isValid("0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00");
 | `create()` | Create new random account |
 | `fromPrivateKey(bytes)` | Create from private key bytes |
 | `fromPrivateKeyHex(hex)` | Create from hex private key |
-| `fromMnemonic(phrase)` | Create from mnemonic |
+| `fromMnemonic(phrase)` | Not supported: always throws `UnsupportedOperationException` (canonical derivation is Dilithium3-based) |
 | `generateMnemonic()` | Generate new mnemonic |
 | `getAddress()` | Get account address |
 | `signMessage(message)` | Sign a message |

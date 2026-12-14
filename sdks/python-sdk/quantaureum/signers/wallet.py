@@ -11,16 +11,15 @@ For any wallet and any message, signing the message and then recovering the sign
 address from the signature should return the original wallet address.
 Validates: Requirements 2.4
 
-Property 3: Wallet Import/Export Round-Trip
-For any wallet created from a mnemonic, exporting the mnemonic and importing it again
-should produce a wallet with the same address and private key.
-Validates: Requirements 2.6, 2.7
+Property 3: Mnemonic Derivation Fail-Closed
+The canonical Quantaureum mnemonic derivation is Dilithium3-based (HKDF-SHA256 over
+the raw mnemonic at m/44'/1668'/0'/0/0), which this SDK cannot reproduce, so
+Wallet.from_mnemonic always raises ValidationError instead of silently returning
+an address the node cannot spend from.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import os
 import secrets
 from typing import TYPE_CHECKING, Optional, Union
@@ -41,8 +40,11 @@ if TYPE_CHECKING:
 # BIP-39 English wordlist
 MNEMONIC_GENERATOR = Mnemonic("english")
 
-# Default derivation path (BIP-44 for Ethereum)
-DEFAULT_PATH = "m/44'/60'/0'/0/0"
+# Canonical Quantaureum BIP-44 path (coin type 1668, the mainnet chain ID).
+# Kept for API compatibility: mnemonic-based key derivation itself is
+# fail-closed in this SDK (see Wallet.from_mnemonic) because the canonical
+# derivation is Dilithium3-based, not secp256k1-based.
+DEFAULT_PATH = "m/44'/1668'/0'/0/0"
 
 
 class Wallet(Signer):
@@ -57,7 +59,9 @@ class Wallet(Signer):
     Wallets can be created from:
     - Random entropy (create_random)
     - Private key (from_private_key)
-    - Mnemonic phrase (from_mnemonic)
+
+    Mnemonic-based wallet creation is intentionally fail-closed because the
+    canonical Quantaureum derivation requires Dilithium3 (see from_mnemonic).
     """
 
     def __init__(
@@ -205,40 +209,43 @@ class Wallet(Signer):
         path: str = DEFAULT_PATH,
         provider: Optional["Provider"] = None,
     ) -> "Wallet":
-        """Create a wallet from a BIP-39 mnemonic phrase.
+        """Fail-closed: mnemonic derivation is not supported by this SDK.
+
+        The canonical Quantaureum mnemonic derivation is post-quantum:
+        Dilithium3 keys are derived via HKDF-SHA256 over the raw mnemonic bytes
+        at path m/44'/1668'/0'/0/0, and the address is the last 20 bytes of
+        SHA3-256 over the 1952-byte public key. This SDK is secp256k1-only and
+        cannot reproduce that derivation, so it refuses to return an address
+        the node cannot spend from. (Previously this method silently derived
+        Ethereum-style secp256k1 keys, producing unspendable addresses.)
+
+        To use a mnemonic with Quantaureum, derive the Dilithium3 key with the
+        canonical Go implementation (the go-sdk accounts package or the node's
+        mnemonic2key tool), then import the resulting key with
+        Wallet.from_private_key.
 
         Args:
-            mnemonic: The mnemonic phrase (12, 15, 18, 21, or 24 words).
-            path: The BIP-44 derivation path. Defaults to m/44'/60'/0'/0/0.
-            provider: Optional provider to connect to.
+            mnemonic: Accepted for API compatibility; not used.
+            path: Accepted for API compatibility; not used.
+            provider: Accepted for API compatibility; not used.
 
         Returns:
-            A new Wallet derived from the mnemonic.
+            Never returns.
 
         Raises:
-            ValidationError: If the mnemonic or path is invalid.
+            ValidationError: Always. Mnemonic derivation is not supported.
         """
-        # Validate mnemonic
-        mnemonic = mnemonic.strip()
-        if not MNEMONIC_GENERATOR.check(mnemonic):
-            raise ValidationError(
-                message="Invalid mnemonic phrase",
-                field="mnemonic",
-                value="[redacted]",
-                expected="valid BIP-39 mnemonic",
-            )
-
-        # Derive seed from mnemonic (BIP-39)
-        seed = MNEMONIC_GENERATOR.to_seed(mnemonic)
-
-        # Derive private key using BIP-32/BIP-44
-        private_key = cls._derive_key_from_seed(seed, path)
-
-        return cls(
-            private_key=private_key,
-            mnemonic=mnemonic,
-            path=path,
-            provider=provider,
+        raise ValidationError(
+            message=(
+                "Mnemonic derivation is not supported: the canonical Quantaureum "
+                "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
+                "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
+                "the key with the canonical Go SDK or the node's mnemonic2key tool, "
+                "then import it with Wallet.from_private_key."
+            ),
+            field="mnemonic",
+            value="[redacted]",
+            expected="Dilithium3-derived key (import via Wallet.from_private_key)",
         )
 
     @classmethod
@@ -264,80 +271,6 @@ class Wallet(Signer):
             )
 
         return MNEMONIC_GENERATOR.generate(strength)
-
-    @staticmethod
-    def _derive_key_from_seed(seed: bytes, path: str) -> bytes:
-        """Derive a private key from a seed using BIP-32.
-
-        Args:
-            seed: The 64-byte seed from BIP-39.
-            path: The derivation path (e.g., "m/44'/60'/0'/0/0").
-
-        Returns:
-            The 32-byte private key.
-
-        Raises:
-            ValidationError: If the path is invalid.
-        """
-        # Parse the path
-        if not path.startswith("m/"):
-            raise ValidationError(
-                message=f"Invalid derivation path: {path}",
-                field="path",
-                value=path,
-                expected="path starting with 'm/'",
-            )
-
-        # BIP-32 master key derivation
-        I = hmac.new(b"Bitcoin seed", seed, hashlib.sha512).digest()
-        master_key = I[:32]
-        master_chain_code = I[32:]
-
-        key = master_key
-        chain_code = master_chain_code
-
-        # Parse and apply each path component
-        components = path.split("/")[1:]  # Skip 'm'
-        for component in components:
-            hardened = component.endswith("'")
-            if hardened:
-                component = component[:-1]
-
-            try:
-                index = int(component)
-            except ValueError as e:
-                raise ValidationError(
-                    message=f"Invalid path component: {component}",
-                    field="path",
-                    value=path,
-                    expected="valid BIP-32 path",
-                ) from e
-
-            if hardened:
-                index += 0x80000000
-
-            # Child key derivation
-            if index >= 0x80000000:
-                # Hardened child
-                data = b"\x00" + key + index.to_bytes(4, "big")
-            else:
-                # Normal child - need public key
-                pk = eth_keys.PrivateKey(key)
-                public_key = pk.public_key.to_bytes()
-                data = public_key + index.to_bytes(4, "big")
-
-            I = hmac.new(chain_code, data, hashlib.sha512).digest()
-            child_key = I[:32]
-            chain_code = I[32:]
-
-            # Add parent key to child key (mod n)
-            key_int = int.from_bytes(key, "big")
-            child_int = int.from_bytes(child_key, "big")
-            # secp256k1 curve order
-            n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-            key = ((key_int + child_int) % n).to_bytes(32, "big")
-
-        return key
 
     def connect(self, provider: "Provider") -> "Wallet":
         """Connect this wallet to a provider.

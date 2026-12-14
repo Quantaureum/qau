@@ -161,6 +161,7 @@ if(BUILD_TESTS)
         tests/test_keccak256.cpp
         tests/test_convert.cpp
         tests/test_account.cpp
+        tests/test_account_mnemonic_fail_closed.cpp
         tests/test_abi.cpp
         tests/test_secure_random.cpp
         tests/test_key_derivation.cpp

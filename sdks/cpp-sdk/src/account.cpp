@@ -6,7 +6,6 @@
 #include "quantaureum/types/transaction.hpp"
 #include "quantaureum/crypto/ecdsa.hpp"
 #include "quantaureum/crypto/bip39.hpp"
-#include "quantaureum/crypto/bip32.hpp"
 #include <stdexcept>
 #include <cstring>
 
@@ -78,27 +77,27 @@ Account Account::fromPrivateKeyHex(const std::string& hex) {
 }
 
 Account Account::fromMnemonic(const std::string& mnemonic, const std::string& path) {
-    // audit-fix CPP-CRIT-1: Use proper BIP-39/BIP-32 derivation instead of
-    // hashing mnemonic+path with Keccak256. The old code produced keys that
-    // were completely unrelated to the standard BIP-39 derivation, meaning
-    // wallets created with this SDK could NOT be recovered with any other
-    // BIP-39-compliant wallet. Now we use BIP39::mnemonicToSeed() followed
-    // by BIP32::derivePath() for correct HD key derivation.
-    if (!crypto::BIP39::validateMnemonic(mnemonic)) {
-        throw std::invalid_argument("Invalid BIP-39 mnemonic phrase");
-    }
-
-    auto seed = crypto::BIP39::mnemonicToSeed(mnemonic);
-    auto masterKey = crypto::BIP32::deriveMasterKey(seed);
-    auto derivedKey = crypto::BIP32::derivePath(masterKey, path);
-    auto privateKeyArray = crypto::BIP32::getPrivateKey(derivedKey);
-
-    Account account;
-    account.privateKey_.fromArray(privateKeyArray);
-    account.privateKey_.lock();
-    account.mnemonic_ = mnemonic;
-    account.derivePublicKeyAndAddress();
-    return account;
+    // Fail-closed by design (GHSA-v5c2-h66v-2mw4): the canonical Quantaureum
+    // mnemonic derivation is post-quantum — Dilithium3 keys are derived via
+    // HKDF-SHA256 over the raw mnemonic bytes at path m/44'/1668'/0'/0/0, and
+    // the address is the last 20 bytes of SHA3-256 over the 1952-byte public
+    // key. This SDK is secp256k1-only and cannot reproduce that derivation, so
+    // it refuses to return an address the node cannot spend from. (Previously
+    // this method silently derived Ethereum-style secp256k1 keys, producing
+    // unspendable addresses.)
+    //
+    // To use a mnemonic with Quantaureum, derive the Dilithium3 key with the
+    // canonical Go implementation (the go-sdk accounts package or the node's
+    // mnemonic2key tool), then import the resulting key with
+    // Account::fromPrivateKeyHex.
+    (void)mnemonic;
+    (void)path;
+    throw std::runtime_error(
+        "Mnemonic derivation is not supported: the canonical Quantaureum "
+        "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
+        "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
+        "the key with the canonical Go SDK or the node's mnemonic2key tool, "
+        "then import it with Account::fromPrivateKeyHex");
 }
 
 std::string Account::generateMnemonic(int words) {

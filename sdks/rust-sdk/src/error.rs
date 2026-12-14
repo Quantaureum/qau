@@ -65,6 +65,14 @@ pub enum Error {
     #[error("Invalid mnemonic: {0}")]
     InvalidMnemonic(String),
 
+    /// Mnemonic-based key derivation is not supported.
+    ///
+    /// The canonical Quantaureum mnemonic derivation is Dilithium3-based, which
+    /// this secp256k1 SDK cannot reproduce. Failing closed prevents silently
+    /// returning addresses the node cannot spend from (GHSA-v5c2-h66v-2mw4).
+    #[error("Mnemonic derivation is not supported: the canonical Quantaureum derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive the key with the canonical Go SDK or the node's mnemonic2key tool, then import it with Account::from_private_key")]
+    MnemonicNotSupported,
+
     /// Invalid hexadecimal string.
     #[error("Invalid hex: {0}")]
     InvalidHex(String),

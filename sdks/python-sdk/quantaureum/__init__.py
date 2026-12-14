@@ -6,7 +6,7 @@ A Pythonic, type-safe SDK for interacting with the Quantaureum quantum-safe bloc
 
 This SDK provides:
 - Provider classes for connecting to Quantaureum nodes (sync and async)
-- Wallet management with BIP-39 mnemonic support
+- Wallet management (mnemonic import is fail-closed; see Wallet.from_mnemonic)
 - Smart contract interaction with ABI encoding/decoding
 - Utility functions for formatting, hashing, and validation
 - Full type hints for IDE autocompletion and type safety

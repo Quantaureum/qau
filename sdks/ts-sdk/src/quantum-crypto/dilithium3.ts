@@ -29,6 +29,8 @@
 import { sha3_256 } from '@noble/hashes/sha3';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha256';
+import { validateMnemonic } from '@scure/bip39';
+import { wordlist } from '@scure/bip39/wordlists/english';
 
 import type { QuantumKeyPair } from './types';
 import { DILITHIUM3_PARAMS, loadQuantumWasmModule } from './wasm-loader';
@@ -61,6 +63,55 @@ function hexToBytes(hex: string): Uint8Array {
  * project cryptographic contract and is removed in R40-P0-02.
  */
 export const DEFAULT_QUANTUM_HD_PATH = "m/44'/1668'/0'/0/0";
+
+/** The only coin type Quantaureum allows (SLIP-44, equals the mainnet ChainID). */
+const QUANTAUREUM_COIN_TYPE = 1668;
+
+/**
+ * Validates a BIP-44 derivation path for Quantaureum use. Semantics mirror the
+ * Go SDK reference implementation (sdks/go-sdk/accounts/mnemonic.go,
+ * validateDerivationPath): the path must start with m/44', must have at least
+ * m/purpose'/coin'/account', the coin type must be in [1, 0x7FFFFFFF], and
+ * that coin type MUST be 1668. Account/change/index levels are not restricted.
+ *
+ * A non-1668 coin type would derive keys in another chain's namespace, which
+ * can leak private key material across chains (GHSA-v5c2-h66v-2mw4 follow-up;
+ * the Go SDK rejects foreign coin types the same way). Throws Error with a
+ * message in the same style as the Go implementation.
+ */
+function validateDerivationPath(path: string): void {
+  if (!path.startsWith("m/44'/")) {
+    throw new Error(
+      `Invalid derivation path: must start with m/44' for BIP-44, got: ${path}`,
+    );
+  }
+  const parts = path.split('/');
+  if (parts.length < 4) {
+    throw new Error(
+      `Invalid derivation path: must have at least m/purpose'/coin'/account', got: ${path}`,
+    );
+  }
+  const coinTypeStr = parts[2]!.replace(/'$/, '');
+  // Digits-only pre-check before parseInt: Go's fmt.Sscanf("%d") into a
+  // uint32 rejects signed inputs such as "+1668", so this gate must reject
+  // them too. This check is deliberately stricter than Go: Sscanf also
+  // accepts trailing garbage and whitespace ("1668abc", " 1668"), which TS
+  // rejects here — fail-closed by design. The cross-SDK fork is documented
+  // in sdks/DERIVATION.md.
+  if (!/^[0-9]+$/.test(coinTypeStr)) {
+    throw new Error(`Invalid coin type in derivation path: ${parts[2]}`);
+  }
+  const coinType = Number.parseInt(coinTypeStr, 10);
+  if (!Number.isInteger(coinType) || coinType <= 0 || coinType > 0x7fffffff) {
+    throw new Error(`Invalid coin type in derivation path: ${parts[2]}`);
+  }
+  if (coinType !== QUANTAUREUM_COIN_TYPE) {
+    throw new Error(
+      `Invalid coin type: expected ${QUANTAUREUM_COIN_TYPE} (Quantaureum), got ${coinType}. ` +
+        'Using wrong coin type may compromise security by deriving keys for unintended chains',
+    );
+  }
+}
 
 export class Dilithium3 {
   static async generateKeyPair(seed?: Uint8Array): Promise<QuantumKeyPair> {
@@ -97,14 +148,17 @@ export class Dilithium3 {
     hdPath: string = DEFAULT_QUANTUM_HD_PATH,
   ): Promise<QuantumKeyPair> {
     const mnemonicStr = new TextDecoder().decode(mnemonicBytes);
-    const words = mnemonicStr.trim().split(/\s+/);
-    if (![12, 15, 18, 21, 24].includes(words.length)) {
-      throw new Error(`Invalid mnemonic: expected 12-24 words, got ${words.length}`);
+    // Validate like the Go SDK reference implementation (full BIP-39 English
+    // wordlist + checksum). Cross-SDK unification (GHSA-v5c2-h66v-2mw4):
+    // heuristics that reject checksum-valid mnemonics would make the same
+    // mnemonic produce an account in one SDK and an error in another.
+    if (!validateMnemonic(mnemonicStr.trim(), wordlist)) {
+      throw new Error('Invalid mnemonic: failed BIP-39 checksum or wordlist validation');
     }
-    const uniqueWords = new Set(words);
-    if (uniqueWords.size < words.length / 2) {
-      throw new Error('Invalid mnemonic: insufficient word diversity (possible weak entropy)');
-    }
+    // Coin-type gate, mirroring the Go SDK (validateDerivationPath): only
+    // coin type 1668 may be used. Non-1668 paths would derive keys in
+    // another chain's namespace.
+    validateDerivationPath(hdPath);
     const seed = await this.mnemonicToSeedFromBytes(mnemonicBytes, hdPath);
     try {
       return await this.generateKeyPair(seed);
@@ -124,6 +178,11 @@ export class Dilithium3 {
     mnemonicBytes: Uint8Array,
     hdPath: string,
   ): Promise<Uint8Array> {
+    // This function is public: without a gate here, callers could bypass the
+    // coin-type check enforced by the generate* entry points and derive an
+    // off-spec seed with a foreign coin type (the Go equivalent primitive is
+    // unexported, so the TS public surface must self-enforce).
+    validateDerivationPath(hdPath);
     const pathBytes = new TextEncoder().encode(hdPath);
     const salt = new TextEncoder().encode('quantaureum-dilithium3');
     try {

@@ -41,7 +41,8 @@
 //!
 //! ## Account Management
 //!
-//! Create accounts from random keys, private keys, or mnemonic phrases:
+//! Create accounts from random keys or private keys. Mnemonic-based key
+//! derivation is fail-closed (see [`Account::from_mnemonic`]):
 //!
 //! ```rust
 //! use quantaureum_sdk::Account;
@@ -52,10 +53,6 @@
 //! // Create from private key
 //! let key = [1u8; 32];
 //! let account = Account::from_private_key(&key).unwrap();
-//!
-//! // Create from mnemonic
-//! let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-//! let account = Account::from_mnemonic(phrase, "m/44'/60'/0'/0/0").unwrap();
 //! ```
 //!
 //! ## Transaction Signing
