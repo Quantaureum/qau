@@ -244,7 +244,11 @@ func (gfc *GasFeeCollector) DistributeFees(
 		}
 	}
 
-	// Distribute to validators proportionally
+	// Distribute to validators proportionally.
+	// GHSA-phg5 (QNT-10) FIX: track the sum of per-validator credits so the
+	// floor-division remainder can be accounted for. The per-validator
+	// formula itself is unchanged (same floor division as before).
+	validatorFeesSum := big.NewInt(0)
 	if totalStake.Sign() > 0 {
 		for addr, stake := range validators {
 			if stake == nil || stake.Sign() <= 0 {
@@ -254,7 +258,26 @@ func (gfc *GasFeeCollector) DistributeFees(
 			fee := new(big.Int).Mul(validatorPool, stake)
 			fee.Div(fee, totalStake)
 			distribution.ValidatorFees[addr] = fee
+			validatorFeesSum.Add(validatorFeesSum, fee)
 		}
+	}
+	// GHSA-phg5 (QNT-10) FIX: account for the second-division remainder.
+	// divDust = validatorPool - sum(per-validator fees) is >= 0 (sum of
+	// floors never exceeds the floor of the sum) and is bounded by
+	// len(positive-stake validators) - 1 wei. When no validator has positive
+	// stake, divDust equals the ENTIRE validatorPool share. Previously both
+	// vanished from the accounting (neither credited nor burned) while
+	// accumulatedFees was reset to zero. Burning is chosen over deferral
+	// because a deferred amount would re-enter the rate split next block
+	// (double-applying burn/proposer/pool rates to it) and would break the
+	// per-call conservation invariant
+	//   TotalFees == BurnedFees + sum(ValidatorFees)
+	// reported to callers. This mirrors the M-6 rate-split dust handling
+	// above and keeps that invariant exact on every path.
+	divDust := new(big.Int).Sub(validatorPool, validatorFeesSum)
+	if divDust.Sign() > 0 {
+		distribution.BurnedFees.Add(distribution.BurnedFees, divDust)
+		gfc.totalBurned.Add(gfc.totalBurned, divDust)
 	}
 
 	// Add proposer fees to their validator fees if they're a validator
@@ -264,7 +287,10 @@ func (gfc *GasFeeCollector) DistributeFees(
 		distribution.ValidatorFees[proposer] = proposerFees
 	}
 
-	// Reset accumulated fees
+	// Reset accumulated fees. GHSA-phg5 (QNT-10) FIX: this reset no longer
+	// silently drops funds — every wei of totalFees is now fully accounted
+	// for above (burned, proposer-credited, or validator-credited, including
+	// the zero-stake pool share and the division dust, both routed to burn).
 	gfc.accumulatedFees = big.NewInt(0)
 	// AUDIT (2026) ECON-05: Reset accumulated burn alongside fees.
 	gfc.accumulatedBurn = big.NewInt(0)
