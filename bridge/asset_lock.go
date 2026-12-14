@@ -1669,15 +1669,23 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	if proof == nil {
 		return fmt.Errorf("burn proof is required for Minted-status lock refund (BRIDGE-H06)")
 	}
-	// GHSA-25c4 (QNT-06) R1 FIX: normalize the caller-supplied tx hash ONCE,
-	// before every downstream gate, so the proof-swapping check, on-chain
-	// burn verification, the confirmation-depth gate, the global consumption
+	// GHSA-25c4 (QNT-06) R1 FIX: derive the canonical tx hash ONCE, before
+	// every downstream gate, so the proof-swapping check, on-chain burn
+	// verification, the confirmation-depth gate, the global consumption
 	// claim and the proof attachment all see the same canonical form. The
-	// adapters treat hex case-insensitively (EqualFold), so without this a
-	// single burn presented as 0xAbC... and then as 0xabc... would produce
-	// two distinct registry keys — each claiming successfully — i.e. the
-	// one-burn-many-refunds double refund again. TrimSpace guards against
-	// whitespace-padded submissions aliasing the same tx under a third key.
+	// adapters treat hex case-insensitively (strings.EqualFold), so without
+	// this a single burn presented as 0xAbC... and then as 0xabc... would
+	// produce two distinct registry keys — each claiming successfully — i.e.
+	// the one-burn-many-refunds double refund again. TrimSpace guards
+	// against whitespace-padded submissions aliasing the same tx under a
+	// third key.
+	//
+	// R2 FIX: the canonical form is kept in a LOCAL variable — the caller's
+	// proof object is NEVER written back. The same *BurnProof pointer may be
+	// shared by concurrent refund attempts (and concurrent reads of the
+	// field), so an in-place mutation here would be an unsynchronized data
+	// race under -race; it would also silently rewrite the caller's object
+	// even when a downstream gate rejects the refund.
 	//
 	// The 0x prefix is deliberately NOT made mandatory: the adapters' RPC
 	// layer already rejects malformed hashes fail-closed at
@@ -1685,8 +1693,8 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// bare-hex hashes — a prefix requirement would add no security while
 	// breaking those callers. Lowercase is safe for hex hashes (digits and
 	// a-f) and for the non-hex sentinel strings used by test stubs.
-	proof.TxHash = strings.ToLower(strings.TrimSpace(proof.TxHash))
-	if proof.TxHash == "" {
+	canonicalTxHash := strings.ToLower(strings.TrimSpace(proof.TxHash))
+	if canonicalTxHash == "" {
 		return fmt.Errorf("burn proof TxHash is required (BRIDGE-H06)")
 	}
 	if proof.Amount == nil || proof.Amount.Sign() <= 0 {
@@ -1745,7 +1753,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// reproduced from BurnProof's struct so the request mirrors exactly
 	// what the caller of RefundFailedLockWithBurnProof attested to.
 	burnReq := &BurnVerificationRequest{
-		TxHash:        proof.TxHash,
+		TxHash:        canonicalTxHash,
 		ChainID:       proof.ChainID,
 		Amount:        proof.Amount,
 		ValidatorAddr: proof.ValidatorAddr,
@@ -1758,7 +1766,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		return fmt.Errorf("R38-P1-11: burn verification error: %w", err)
 	}
 	if !verified {
-		return fmt.Errorf("R38-P1-11: burn verification returned false (tx %s is not a valid burn)", proof.TxHash)
+		return fmt.Errorf("R38-P1-11: burn verification returned false (tx %s is not a valid burn)", canonicalTxHash)
 	}
 
 	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: confirmation-depth gate on the burn
@@ -1774,20 +1782,20 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// current head before any refund is released. confirmationsRequired <= 0
 	// keeps the existing "no depth required" semantics of
 	// HasSufficientConfirmations.
-	burnBlock, err := adapter.GetTransactionBlockNumber(ctx, proof.TxHash)
+	burnBlock, err := adapter.GetTransactionBlockNumber(ctx, canonicalTxHash)
 	if err != nil {
-		return fmt.Errorf("GHSA-25c4: cannot locate burn tx %s on chain %s (fail-closed): %w", proof.TxHash, proof.ChainID, err)
+		return fmt.Errorf("GHSA-25c4: cannot locate burn tx %s on chain %s (fail-closed): %w", canonicalTxHash, proof.ChainID, err)
 	}
 	if burnBlock == 0 {
 		// 0 means "unknown block" — same fail-closed treatment as UnlockAsset.
-		return fmt.Errorf("GHSA-25c4: burn tx %s on chain %s has unknown block number (fail-closed)", proof.TxHash, proof.ChainID)
+		return fmt.Errorf("GHSA-25c4: burn tx %s on chain %s has unknown block number (fail-closed)", canonicalTxHash, proof.ChainID)
 	}
 	burnConfirmed, err := adapter.HasSufficientConfirmations(ctx, burnBlock)
 	if err != nil {
-		return fmt.Errorf("GHSA-25c4: failed to verify burn confirmations for tx %s at block %d on chain %s (fail-closed): %w", proof.TxHash, burnBlock, proof.ChainID, err)
+		return fmt.Errorf("GHSA-25c4: failed to verify burn confirmations for tx %s at block %d on chain %s (fail-closed): %w", canonicalTxHash, burnBlock, proof.ChainID, err)
 	}
 	if !burnConfirmed {
-		return fmt.Errorf("GHSA-25c4: burn tx %s at block %d has insufficient confirmations on chain %s (fail-closed)", proof.TxHash, burnBlock, proof.ChainID)
+		return fmt.Errorf("GHSA-25c4: burn tx %s at block %d has insufficient confirmations on chain %s (fail-closed)", canonicalTxHash, burnBlock, proof.ChainID)
 	}
 
 	// 4. Acquire the write lock and validate the proof against the lock.
@@ -1823,7 +1831,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// claim below, so a proof presented in a rejected swapping attempt is
 	// never recorded as consumed — it stays available for its rightful lock.
 	if lock.BurnProof != nil {
-		if lock.BurnProof.TxHash != proof.TxHash ||
+		if lock.BurnProof.TxHash != canonicalTxHash ||
 			lock.BurnProof.ChainID != proof.ChainID ||
 			lock.BurnProof.Amount.Cmp(proof.Amount) != 0 {
 			alm.mu.Unlock()
@@ -1848,7 +1856,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// Claims are never released — a burn tx presented for a lock stays bound
 	// to it even if the downstream refund submission fails (the operator
 	// retries the SAME lock).
-	if err := alm.burnRegistry.claim(proof.ChainID, proof.TxHash, lockID, time.Now()); err != nil {
+	if err := alm.burnRegistry.claim(proof.ChainID, canonicalTxHash, lockID, time.Now()); err != nil {
 		alm.mu.Unlock()
 		return err
 	}
@@ -1857,7 +1865,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		// The proof is stored as a deep copy to prevent the caller from
 		// mutating it after attachment.
 		lock.BurnProof = &BurnProof{
-			TxHash:  proof.TxHash,
+			TxHash:  canonicalTxHash,
 			ChainID: proof.ChainID,
 			Amount:  new(big.Int).Set(proof.Amount),
 		}
