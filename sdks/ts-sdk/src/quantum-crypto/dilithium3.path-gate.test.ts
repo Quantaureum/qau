@@ -69,6 +69,28 @@ describe('Dilithium3 derivation path coin-type gate', () => {
     }
   });
 
+  it('gates the public mnemonicToSeedFromBytes primitive too', async () => {
+    // R2 follow-up: mnemonicToSeedFromBytes is public, so without its own
+    // gate it would be a complete bypass of the generate* coin-type check.
+    const bytes = new TextEncoder().encode(TEST_MNEMONIC);
+    try {
+      await expect(
+        Dilithium3.mnemonicToSeedFromBytes(bytes, "m/44'/60'/0'/0/0"),
+      ).rejects.toThrow(/expected 1668 \(Quantaureum\), got 60/);
+    } finally {
+      bytes.fill(0);
+    }
+  });
+
+  it("rejects signed coin types like '+1668' (Go Sscanf parity)", async () => {
+    await expect(
+      Dilithium3.generateKeyPairFromMnemonic(
+        TEST_MNEMONIC,
+        "m/44'/+1668'/0'/0/0",
+      ),
+    ).rejects.toThrow(/Invalid coin type in derivation path/);
+  });
+
   it('still derives with coin type 1668 at any account/index level (Go parity)', async () => {
     // The gate restricts the coin type only, mirroring the Go SDK: account,
     // change and index levels remain caller-chosen. This requires a working

@@ -56,7 +56,7 @@ compliant implementation and is pinned to the same cross-SDK test vectors.
 |---|---|---|
 | Node offline tool | `cmd/mnemonic2key/main.go` | same HKDF construction, path validation, coin type 1668 |
 | Go SDK | `sdks/go-sdk/accounts/mnemonic.go` | path constant `:22`; raw-mnemonic HKDF `:119-143`, `:259-304` |
-| TypeScript SDK | `sdks/ts-sdk/src/quantum-crypto/dilithium3.ts` | path `:65`; coin-type 1668 gate (Go parity) `:68-108`, enforced `:152`; real BIP-39 validation `:146`; HKDF seed `:168-200`; address `:242-252` |
+| TypeScript SDK | `sdks/ts-sdk/src/quantum-crypto/dilithium3.ts` | path `:65`; coin-type 1668 gate (Go parity, incl. signed-coin rejection) `:68-112`, enforced `:159` and on the public HKDF primitive `:183`; real BIP-39 validation `:153`; HKDF seed `:175-209`; address `:254-263` |
 | Cross-SDK vectors (Go) | `sdks/go-sdk/accounts/mnemonic_vectors_test.go` | 3 pinned vectors, public test mnemonic |
 | Cross-SDK vectors (TS) | `sdks/ts-sdk/src/quantum-crypto/dilithium3.vectors.test.ts` | asserts the same seeds and addresses |
 

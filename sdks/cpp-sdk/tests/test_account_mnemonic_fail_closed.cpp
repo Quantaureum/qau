@@ -14,8 +14,8 @@
 //          -Iinclude -Ithird_party tests/test_account_mnemonic_fail_closed.cpp \
 //          <library objects or sources> -o mnemonic_fail_closed_test
 //  - CMake (BUILD_TESTS=ON): registered in CMakeLists.txt, but that target is
-//    currently broken (12 of the 13 registered legacy test files were never
-//    committed); use the standalone build until the legacy tests land.
+//    currently broken (none of the 13 legacy test files were ever committed);
+//    use the standalone build until the legacy tests land.
 
 #include "quantaureum/account.hpp"
 

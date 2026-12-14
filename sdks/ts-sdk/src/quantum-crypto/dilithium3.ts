@@ -92,6 +92,13 @@ function validateDerivationPath(path: string): void {
     );
   }
   const coinTypeStr = parts[2]!.replace(/'$/, '');
+  // Digits-only pre-check before parseInt: Go's fmt.Sscanf("%d") into a
+  // uint32 rejects signed inputs such as "+1668", so this gate must reject
+  // them too. Both sides stay lenient about trailing garbage, mirroring
+  // Sscanf's behavior.
+  if (!/^[0-9]+$/.test(coinTypeStr)) {
+    throw new Error(`Invalid coin type in derivation path: ${parts[2]}`);
+  }
   const coinType = Number.parseInt(coinTypeStr, 10);
   if (!Number.isInteger(coinType) || coinType <= 0 || coinType > 0x7fffffff) {
     throw new Error(`Invalid coin type in derivation path: ${parts[2]}`);
@@ -169,6 +176,11 @@ export class Dilithium3 {
     mnemonicBytes: Uint8Array,
     hdPath: string,
   ): Promise<Uint8Array> {
+    // This function is public: without a gate here, callers could bypass the
+    // coin-type check enforced by the generate* entry points and derive an
+    // off-spec seed with a foreign coin type (the Go equivalent primitive is
+    // unexported, so the TS public surface must self-enforce).
+    validateDerivationPath(hdPath);
     const pathBytes = new TextEncoder().encode(hdPath);
     const salt = new TextEncoder().encode('quantaureum-dilithium3');
     try {
