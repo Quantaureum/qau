@@ -128,3 +128,18 @@ func padNum(i int) string {
 	}
 	return string(s)
 }
+
+// Regression test for the 2026-12-15 audit finding: mnemonic-mode derivation
+// used HKDF-SHA3-256 instead of the canonical HKDF-SHA256, so the paper words
+// restored a different master key than every other tool.
+func TestDeriveKeyMaterialHKDFMatchesCanonicalVector(t *testing.T) {
+	const mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+	got, err := deriveKeyMaterialHKDF([]byte(mnemonic), DefaultDerivationPath)
+	if err != nil {
+		t.Fatalf("deriveKeyMaterialHKDF: %v", err)
+	}
+	const wantSeedPrefix = "85f518b996d0d439e105ec2b303ad1cc6584cfd6cb6996fbe0721208abdf0de3"
+	if gotHex := hex.EncodeToString(got[:32]); gotHex != wantSeedPrefix {
+		t.Fatalf("derived seed prefix %s, want %s", gotHex, wantSeedPrefix)
+	}
+}

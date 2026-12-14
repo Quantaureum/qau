@@ -131,7 +131,13 @@ func NewTLSManager(config *TLSConfig) (*TLSManager, error) {
 func (tm *TLSManager) GenerateSelfSignedCert() (*tls.Certificate, *TLSCertMetadata, error) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	return tm.generateSelfSignedCertLocked()
+}
 
+// generateSelfSignedCertLocked is the lock-held core of GenerateSelfSignedCert.
+// RotateCert calls it while already holding tm.mu (audit 2026-12-15: the old
+// RotateCert re-locked tm.mu here and self-deadlocked).
+func (tm *TLSManager) generateSelfSignedCertLocked() (*tls.Certificate, *TLSCertMetadata, error) {
 	// Generate Ed25519 key pair (classical elliptic-curve scheme, NOT
 	// post-quantum; chosen for standard TLS 1.3 compatibility)
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
@@ -250,7 +256,12 @@ func (tm *TLSManager) IsRenewalNeeded() bool {
 func (tm *TLSManager) SaveCert(cert *tls.Certificate, meta *TLSCertMetadata) error {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	return tm.saveCertLocked(cert, meta)
+}
 
+// saveCertLocked is the lock-held core of SaveCert (see
+// generateSelfSignedCertLocked for the RotateCert deadlock note).
+func (tm *TLSManager) saveCertLocked(cert *tls.Certificate, meta *TLSCertMetadata) error {
 	// Save certificate
 	certFile := filepath.Join(tm.config.CertDir, meta.ID+".crt")
 	certPEM := pem.EncodeToMemory(&pem.Block{
@@ -401,14 +412,14 @@ func (tm *TLSManager) RotateCert() (*TLSCertMetadata, error) {
 	oldCert := tm.cert
 	oldMeta := tm.certMeta
 
-	// Generate new certificate (pure computation, no lock needed)
-	cert, meta, err := tm.GenerateSelfSignedCert()
+	// Generate new certificate (pure computation, lock already held)
+	cert, meta, err := tm.generateSelfSignedCertLocked()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate certificate: %w", err)
 	}
 
-	// Save to disk (pure computation, no lock needed)
-	if err := tm.SaveCert(cert, meta); err != nil {
+	// Save to disk (lock already held)
+	if err := tm.saveCertLocked(cert, meta); err != nil {
 		return nil, fmt.Errorf("failed to save certificate: %w", err)
 	}
 
@@ -509,7 +520,6 @@ func (tm *TLSManager) RevokeCert(certID string) error {
 	if data, err := os.ReadFile(keyFile); err == nil { // #nosec G304
 		zeros := make([]byte, len(data))
 		if err := os.WriteFile(keyFile, zeros, 0600); err != nil {
-			tm.mu.Unlock()
 			return fmt.Errorf("RevokeCert: secure deletion of %s failed: %w", keyFile, err)
 		}
 	}
@@ -528,7 +538,6 @@ func (tm *TLSManager) RevokeCert(certID string) error {
 		for i := 1; i < len(rmErrs); i++ {
 			combined = fmt.Errorf("%w; %w", combined, rmErrs[i])
 		}
-		tm.mu.Unlock()
 		return fmt.Errorf("RevokeCert: file removal errors: %w", combined)
 	}
 

@@ -94,7 +94,7 @@ func deriveKeyMaterialHKDF(mnemonic []byte, path string) ([]byte, error) {
 	ikm = append(ikm, pathLen...)
 	ikm = append(ikm, pathBytes...)
 
-	h := hkdf.New(sha3.New256, ikm, []byte("quantaureum-dilithium3"), []byte("dilithium3-seed-v1"))
+	h := hkdf.New(sha256.New, ikm, []byte("quantaureum-dilithium3"), []byte("dilithium3-seed-v1"))
 	out := make([]byte, 64) // mode3.GenerateKey needs up to 32 bytes of seed; 64 is plenty
 	if _, err := h.Read(out); err != nil {
 		return nil, err

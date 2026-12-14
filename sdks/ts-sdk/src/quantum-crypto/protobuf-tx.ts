@@ -179,5 +179,13 @@ export function buildProtobufTransaction(
  */
 export function computeSigningHash(txParams: SdkTxParams): Uint8Array {
   const unsignedTx = buildProtobufTransaction(txParams);
-  return sha3_256(unsignedTx);
+  // Audit 2026-12-15: the node hashes signingDomainSeparator ||
+  // MarshalTransaction(tx) (encoding/proto.go SigningHash). The separator
+  // "Quantaureum Transaction v1\0" was missing here, so every TS-signed
+  // transaction was rejected and the digest was not domain-separated.
+  const separator = new TextEncoder().encode('Quantaureum Transaction v1\0');
+  const input = new Uint8Array(separator.length + unsignedTx.length);
+  input.set(separator, 0);
+  input.set(unsignedTx, separator.length);
+  return sha3_256(input);
 }
