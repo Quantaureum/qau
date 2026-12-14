@@ -2,6 +2,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -117,7 +118,11 @@ func main() {
 	recipient[18] = 0x10
 	recipient[19] = 0x01
 
-	nonce := strconv.FormatInt(time.Now().Unix(), 10)
+	nonce, err := buildAuthNonce(time.Now())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "generate auth nonce: %v\n", err)
+		os.Exit(1)
+	}
 
 	// GHSA-gfjj-g22q-2rq8: bind the canonical gas envelope, the caller
 	// supplied account nonce and the canonical Data payload into the v3
@@ -244,4 +249,18 @@ func parseQauAmountToWei(s string) (*big.Int, error) {
 		return nil, fmt.Errorf("invalid decimal amount: %q", s)
 	}
 	return wei, nil
+}
+
+// buildAuthNonce returns the staking auth nonce in the
+// "<unixDeadline>:<random>" format that the node-side
+// rpc.ParseAuthNonceDeadline gate requires: a signed unix deadline
+// (5 minutes out) plus at least 16 random bytes as hex. A bare timestamp
+// would be rejected by the gate (GHSA-gfjj R1 review P2-1).
+func buildAuthNonce(now time.Time) (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", err
+	}
+	deadline := now.Add(5 * time.Minute)
+	return fmt.Sprintf("%d:%s", deadline.Unix(), hex.EncodeToString(random)), nil
 }

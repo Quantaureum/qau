@@ -292,3 +292,28 @@ func TestGHSAgfjj_LegacyV2DigestRejectedAtRPCGate(t *testing.T) {
 		t.Fatalf("legacy v2 digest produced a pooled tx; must be rejected before submission")
 	}
 }
+
+// TestGHSAgfjj_VerifyStakeTxAuthorizationFromMismatchRejected pins the
+// P3-1 defensive binding check (GHSA-gfjj R1 review): the handlers
+// constructively guarantee tx.From == the authenticated address, but the
+// helper must reject the mismatch outright if a future refactor
+// decouples them.
+func TestGHSAgfjj_VerifyStakeTxAuthorizationFromMismatchRejected(t *testing.T) {
+	f := newGhsaGfjjFixture(t)
+	tx := &encoding.Transaction{
+		Type:      encoding.TxTypeStake,
+		Nonce:     f.accountNonce,
+		ChainID:   f.chainID,
+		From:      f.kp.Public.Address(),
+		To:        &f.contract,
+		Value:     f.amount,
+		Data:      types.EncodeStakeAuthData(1000, f.nonce),
+		GasLimit:  types.StakeTxCanonicalGasLimit,
+		GasPrice:  big.NewInt(int64(types.StakeTxCanonicalGasPriceWei)),
+		PublicKey: f.kp.Public.Bytes(),
+	}
+	other := types.Address{19: 0x99}
+	if err := f.api.verifyStakeTxAuthorization(tx, other, f.nonce); err == nil {
+		t.Fatal("tx.From != authenticated address accepted by verifyStakeTxAuthorization; defensive binding check missing")
+	}
+}

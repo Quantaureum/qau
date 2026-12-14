@@ -2,6 +2,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -129,7 +130,11 @@ func main() {
 	// of them post-signature.
 	// GHSA-gfjj-g22q-2rq8 (v3): the digest now additionally binds the gas
 	// price, gas limit, account nonce and exact Data payload.
-	nonce := strconv.FormatInt(time.Now().Unix(), 10)
+	nonce, err := buildAuthNonce(time.Now())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "generate auth nonce: %v\n", err)
+		os.Exit(1)
+	}
 	addrHex := addr.ToHexAddress()
 
 	amount, ok := new(big.Int).SetString(amountStr, 10)
@@ -177,4 +182,18 @@ func main() {
 	fmt.Printf("  \"publicKey\": \"%s\",\n", hex.EncodeToString(pubBytes))
 	fmt.Printf("  \"authHash\": \"%s\"\n", hex.EncodeToString(authHash[:]))
 	fmt.Printf("}\n")
+}
+
+// buildAuthNonce returns the staking auth nonce in the
+// "<unixDeadline>:<random>" format that the node-side
+// rpc.ParseAuthNonceDeadline gate requires: a signed unix deadline
+// (5 minutes out) plus at least 16 random bytes as hex. A bare timestamp
+// would be rejected by the gate (GHSA-gfjj R1 review P2-1).
+func buildAuthNonce(now time.Time) (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", err
+	}
+	deadline := now.Add(5 * time.Minute)
+	return fmt.Sprintf("%d:%s", deadline.Unix(), hex.EncodeToString(random)), nil
 }

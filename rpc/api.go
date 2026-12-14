@@ -643,6 +643,14 @@ func (api *API) verifyStakeTxAuthorization(tx *encoding.Transaction, userAddr ty
 	if tx == nil {
 		return fmt.Errorf("stake authorization: nil transaction")
 	}
+	// Defensive binding check (GHSA-gfjj R1 review P3-1): the handlers
+	// construct the tx with From == the authenticated address, but this
+	// helper must not silently accept a drift if a future refactor
+	// decouples them — the authorization is only meaningful for the
+	// address that presented the (nonce, signature, publicKey) triple.
+	if tx.From != userAddr {
+		return fmt.Errorf("stake authorization: tx.From %s does not match the authenticated address %s", tx.From.ToHexAddress(), userAddr.ToHexAddress())
+	}
 	// The deadline is embedded in the staking nonce and therefore covered
 	// by the signature (the canonical digest binds the nonce
 	// byte-for-byte).
