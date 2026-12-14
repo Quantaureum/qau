@@ -280,6 +280,10 @@ func (w *MultiSigWallet) ProposeTransaction(proposerIndex int, to []byte, value 
 		Proposer:     proposerIndex,
 		CreatedAt:    time.Now().Unix(),
 		ExpiresAt:    expiresAt,
+		// Audit 2026-12-15: set ChainID from the wallet config so
+		// computeTxHash binds the chain; previously it was always 0 and
+		// approvals could be replayed across chains sharing a signer set.
+		ChainID: w.config.ChainID,
 		// AUDIT (2026) KEYS-R3-01: Bind tx to this wallet's address.
 		WalletAddr: w.address,
 	}
