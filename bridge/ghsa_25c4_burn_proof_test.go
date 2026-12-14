@@ -20,13 +20,15 @@ package bridge
 //     persisted through the bridge MessageStore when it implements the
 //     burnProofConsumptionStore extension (restart protection).
 //
-// Note on refund completion: the final refund message submission fails in
-// tests (and currently in production) because the refund BridgeMessage is
-// unsigned (QNT-04 / GHSA-gmm8, fixed on a separate branch) and
-// verifyQuantumSignature fails closed without trusted keys. "Gate opened"
-// in these tests therefore means: no GHSA-25c4 gate error, proof attached,
-// consumption recorded — exactly the assertion style the R38-P1-11 tests
-// use for the same reason.
+// Note on refund completion (updated for the GHSA-gmm8 internal lane — the
+// post-integration canonical behavior): lifecycle messages, including the
+// refund submission, travel on the bridge's internal lane and no longer
+// fail at the quantum-signature gate, so a refund whose GHSA-25c4 gates
+// open now COMPLETES: the lock transitions to Refunded. "Gate opened" in
+// these tests means: no GHSA-25c4 gate error, proof attached, consumption
+// recorded, lock Refunded. Rejections therefore come from the GHSA-25c4
+// gates themselves (or, for an already-refunded lock, the only-Failed-
+// locks guard), never from the submission step.
 
 import (
 	"context"
@@ -108,9 +110,9 @@ func (a *qnt06BurnAdapter) VerifyBurnTransaction(ctx context.Context, req *BurnV
 }
 
 // qnt06Setup builds a QuantumBridge + AssetLockManager whose target-chain
-// adapter is the supplied stub. The source adapter is a trackingAdapter so
-// the downstream refund submission is attempted (and fails closed without
-// trusted validator keys, as documented in the file header).
+// adapter is the supplied stub. The source adapter is a trackingAdapter.
+// The refund submission travels the internal lifecycle lane (GHSA-gmm8) and
+// completes without validator keys, as documented in the file header.
 func qnt06Setup(t *testing.T, target *qnt06BurnAdapter) (*QuantumBridge, *AssetLockManager) {
 	t.Helper()
 	cfg := DefaultBridgeConfig()
@@ -195,19 +197,24 @@ func TestGHSA25c4_OneBurnCannotRefundTwoLocks(t *testing.T) {
 
 	proof := qnt06Proof("0xqnt06-burn-tx")
 
-	// First refund: gates open (downstream submission may fail — tolerated).
+	// First refund: gates open, the proof is claimed and attached, and the
+	// refund message submits on the internal lifecycle lane (GHSA-gmm8) —
+	// the lock completes to Refunded. The consumption was recorded BEFORE
+	// the submission, so the completion cannot re-open the gate.
 	errA := alm.RefundFailedLockWithBurnProof(context.Background(), "qnt06-lock-a", op, proof)
 	qnt06AssertGateOpened(t, errA, "first refund")
 	lockA, ok := alm.GetLock("qnt06-lock-a")
 	if !ok || lockA.BurnProof == nil {
 		t.Fatal("GHSA-25c4: first refund must attach the burn proof after the gates opened")
 	}
-	if lockA.Status != LockStatusFailed {
-		t.Fatalf("lock A should stay Failed on downstream submit failure (QNT-04), got %d", lockA.Status)
+	if lockA.Status != LockStatusRefunded {
+		t.Fatalf("lock A must complete to Refunded when the internal-lane submission succeeds (QNT-04 lane is canonical), got %d", lockA.Status)
 	}
 
 	// Second refund, same burn tx, different lock: MUST be rejected as
-	// already consumed (one burn justifies exactly one refund).
+	// already consumed (one burn justifies exactly one refund) — the claim
+	// runs before any submission, so the lane's success on the first refund
+	// changes nothing here.
 	errB := alm.RefundFailedLockWithBurnProof(context.Background(), "qnt06-lock-b", op, proof)
 	if errB == nil {
 		t.Fatal("GHSA-25c4: second refund with the same burn tx must be rejected, but succeeded")
@@ -475,22 +482,55 @@ func TestGHSA25c4_ConcurrentRefundsElectExactlyOneWinner(t *testing.T) {
 	if owner, exists := alm.burnRegistry.consumedBy("target-chain", proof.TxHash); !exists || owner != winner {
 		t.Fatalf("GHSA-25c4: registry owner (%q, exists=%v) must match the proof-attached lock %q", owner, exists, winner)
 	}
-	// Every loser must be rejected with the already-consumed error.
+	// Exactly one refund may complete: the claim winner submits on the
+	// internal lifecycle lane (GHSA-gmm8) and its lock becomes Refunded;
+	// every loser is rejected with the already-consumed error and stays
+	// Failed with no proof attached (the claim runs before any submission).
+	completed := 0
 	rejected := 0
 	for i, err := range errs {
+		lock, _ := alm.GetLock(ids[i])
 		if err == nil {
-			t.Fatalf("GHSA-25c4: refund of %s returned nil (downstream submit failure expected at minimum)", ids[i])
+			completed++
+			if lock.Status != LockStatusRefunded {
+				t.Fatalf("GHSA-25c4: the winning refund of %s must leave the lock Refunded, got %d", ids[i], lock.Status)
+			}
+			if lock.BurnProof == nil {
+				t.Fatalf("GHSA-25c4: the winning refund of %s must attach the burn proof", ids[i])
+			}
+			continue
 		}
 		var consumed *BurnProofAlreadyConsumedError
-		if errors.As(err, &consumed) {
-			rejected++
-			if consumed.ConsumedByLockID != winner {
-				t.Fatalf("GHSA-25c4: loser rejection must name the winner %q, got %q", winner, consumed.ConsumedByLockID)
-			}
+		if !errors.As(err, &consumed) {
+			t.Fatalf("GHSA-25c4: losing refund of %s must fail with BurnProofAlreadyConsumedError, got: %v", ids[i], err)
 		}
+		rejected++
+		if consumed.ConsumedByLockID != winner {
+			t.Fatalf("GHSA-25c4: loser rejection must name the winner %q, got %q", winner, consumed.ConsumedByLockID)
+		}
+		if lock.Status != LockStatusFailed {
+			t.Fatalf("GHSA-25c4: rejected refund of %s must leave the lock Failed, got %d", ids[i], lock.Status)
+		}
+		if lock.BurnProof != nil {
+			t.Fatalf("GHSA-25c4: rejected refund of %s must not attach the burn proof", ids[i])
+		}
+	}
+	if completed != 1 {
+		t.Fatalf("GHSA-25c4: exactly one refund may complete (one burn justifies one refund), got %d", completed)
 	}
 	if rejected != numLocks-1 {
 		t.Fatalf("GHSA-25c4: expected %d already-consumed rejections, got %d", numLocks-1, rejected)
+	}
+	// Belt and braces over the whole set: exactly one lock Refunded.
+	refundedCount := 0
+	for _, id := range ids {
+		lock, _ := alm.GetLock(id)
+		if lock.Status == LockStatusRefunded {
+			refundedCount++
+		}
+	}
+	if refundedCount != 1 {
+		t.Fatalf("GHSA-25c4: exactly one lock may be Refunded, got %d", refundedCount)
 	}
 }
 
@@ -577,20 +617,36 @@ func TestGHSA25c4_SwappedProofNotClaimed(t *testing.T) {
 	qnt06InsertFailedLock(alm, "qnt06-swap", "source-chain", "target-chain")
 	first := qnt06Proof("0xqnt06-swap-burn-1")
 
+	// First refund: gates open, the proof is claimed and attached, and the
+	// refund completes on the internal lifecycle lane (GHSA-gmm8) — the
+	// lock transitions to Refunded.
 	err1 := alm.RefundFailedLockWithBurnProof(context.Background(), "qnt06-swap", op, first)
 	qnt06AssertGateOpened(t, err1, "first refund")
 
-	// Swapping attempt: DIFFERENT burn tx on a lock that already has one.
+	// Swapping attempt: DIFFERENT burn tx on the same lock. The lock is now
+	// Refunded, so the attempt is rejected by the only-Failed-locks guard —
+	// a strictly stronger bar than the attached-proof mismatch check (which
+	// still guards Failed locks carrying a proof from an earlier, submission-
+	// failed attempt; see TestBRIDGE_H06_DifferentBurnProofOnRetryRejected).
+	// Either way, the swapped proof must NOT be claimed.
 	swapped := qnt06Proof("0xqnt06-swap-burn-2")
 	err2 := alm.RefundFailedLockWithBurnProof(context.Background(), "qnt06-swap", op, swapped)
 	if err2 == nil {
-		t.Fatal("BRIDGE-H06: proof swapping must be rejected")
+		t.Fatal("BRIDGE-H06: refunding a lock that already completed must be rejected")
 	}
-	if !containsStr(err2.Error(), "no proof swapping") {
-		t.Fatalf("BRIDGE-H06: rejection must carry the no-proof-swapping marker, got: %v", err2)
+	if containsStr(err2.Error(), "GHSA-25c4") {
+		t.Fatalf("BRIDGE-H06: rejection must come from the lock-state guard before any gate claim, got: %v", err2)
 	}
 	if _, exists := alm.burnRegistry.consumedBy("target-chain", swapped.TxHash); exists {
 		t.Fatal("GHSA-25c4: a swap-rejected proof must NOT be recorded as consumed — it stays available for its rightful lock")
+	}
+	// The refunded lock keeps its original proof; no swap occurred.
+	lockSwapped, _ := alm.GetLock("qnt06-swap")
+	if lockSwapped.Status != LockStatusRefunded {
+		t.Fatalf("GHSA-25c4: the refunded lock must stay Refunded after the swap attempt, got %d", lockSwapped.Status)
+	}
+	if lockSwapped.BurnProof == nil || lockSwapped.BurnProof.TxHash != first.TxHash {
+		t.Fatal("GHSA-25c4: the refunded lock must keep its original burn proof (no swap)")
 	}
 
 	// The unclaimed swapped burn tx remains usable by another lock.
