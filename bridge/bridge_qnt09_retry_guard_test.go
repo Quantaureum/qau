@@ -492,10 +492,14 @@ func TestQNT09RetriableFailurePersistsDurableVerified(t *testing.T) {
 	// The durable VERIFIED record keeps the retry pipeline functional: a
 	// second dispatch is possible (the VERIFIED -> EXECUTING CAS succeeds)
 	// and, with the adapter failing only the first call, it completes.
-	b.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
+	// The batch call runs INSIDE the wait loop (same pattern as
+	// TestQNT09FailedExecutionRestoresVerifiedThenFailsAtMaxRetries): a
+	// single call can be skipped by the retry backoff gate (PollingInterval
+	// * 2^attempts), so keep passing until the second dispatch completes.
 	qnt09WaitFor(t, "second dispatch to complete after retriable failure", func() bool {
+		b.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
 		return adapter.CallCount() == 2 && qnt09LiveStatus(b, msg.ID) == MessageStatusExecuted
-	}, 2*time.Second)
+	}, 5*time.Second)
 	persisted, err = store.LoadMessage(ctx, msg.ID)
 	if err != nil {
 		t.Fatalf("LoadMessage after second dispatch failed: %v", err)
