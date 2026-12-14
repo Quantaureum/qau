@@ -264,6 +264,13 @@ func (n *Node) runTDilithium3DKGCeremony(ctx context.Context, activationEpoch ui
 	// effective through the existing epoch key registration path. The same-key
 	// fold (tryTDilithium3ReshareRemoveRotation) is retired from the epoch
 	// path; see its doc comment before ever re-wiring it.
+	//
+	// Delivery precision (audit H8 P3-1): the forgery capability this fix
+	// removes converges at the re-key registration point. Until the fresh key
+	// is registered for the activation epoch, the previous epoch's key is
+	// still the registered epoch key and the pre-rotation shares remain a
+	// live capability — that pre-registration window is equivalent to the
+	// pre-fix behavior and introduces no new attack surface.
 
 	// The runner owns the encrypted journal. Its session digest keys the journal
 	// directory, so a crash mid-ceremony resumes the same session with the same

@@ -16,9 +16,10 @@ package node
 //     runtime ceremony ends with) over the installed candidates, in a
 //     background goroutine — never inline in the block-production call chain,
 //     because a 60-second exchange would stall block production that long;
-//  4. later epochs reuse the persistent active share's group key. The key
-//     does not rotate per epoch on this path: membership changes are the only
-//     rekey trigger, via the R76/R77 reshare line.
+//  4. later epochs reuse the persistent active share's group key. Rekey
+//     trigger on this path = operator-issued new offline ceremony with
+//     re-armed activation; runtime membership changes do NOT rekey here
+//     (see GHSA-g4gm fix, dkg_ceremony.go).
 //
 // Fail-closed rules: a candidate whose activation epoch or committee does not
 // match the chain-derived session refuses the transition (the chamber keeps
