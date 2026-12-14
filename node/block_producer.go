@@ -3053,6 +3053,22 @@ func (bp *BlockProducer) buildBlock(
 	var collectedReceipts []*txpool.Receipt
 	stateDB := buildState.stateDB
 
+	// GHSA-4377 hardening (R1 review): fail closed on an unsupported
+	// configuration. Producing a transaction-carrying block requires an
+	// isolated build state; both production call sites guarantee a non-nil
+	// stateDB (they skip the slot when CopyForBuild fails). With a nil
+	// stateDB the transactions would never execute, so the block body could
+	// not equal the executed set the header commits receipts for — exactly
+	// the unreproducible-header shape the GHSA-4377 fix closes. Refuse to
+	// build instead of stamping an unverifiable header. Unreachability rests
+	// on initState guaranteeing a non-nil node stateDB (node.go:2203-2218);
+	// the CopyForBuild-failure skip at the call sites does not itself cover
+	// a stateDB==nil residue, so the guard closes that gap explicitly.
+	if len(txs) > 0 && stateDB == nil {
+		bpLog.Error("buildBlock for height %d holds %d transactions but no isolated build state — refusing to produce an unreproducible block (fail-closed, GHSA-4377 hardening; slot abandoned)", newHeight, len(txs))
+		return nil
+	}
+
 	if len(txs) > 0 && stateDB != nil {
 		// AUDIT (2026) R4-ZK-03: Use the shared persistent privacy store
 		// so nullifiers survive across executor instances and node restarts.
@@ -3132,6 +3148,13 @@ func (bp *BlockProducer) buildBlock(
 			// Cache actual gasUsed for receipt queries
 			txHash := tx.Hash()
 			bp.node.receiptCacheMu.Lock()
+			// GHSA-4377 hardening (R1 review): lazy-init mirrors the nil-map
+			// guard in Node.recordReceiptGasUsed (node.go), so a producer Node
+			// missing the constructor-initialized map cannot panic on the
+			// executed-tx cache write.
+			if bp.node.receiptCache == nil {
+				bp.node.receiptCache = make(map[types.Hash]uint64)
+			}
 			bp.node.receiptCache[txHash] = receipt.GasUsed
 			bp.node.receiptCacheMu.Unlock()
 

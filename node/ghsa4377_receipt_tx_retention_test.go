@@ -305,3 +305,68 @@ func TestGHSA4377_AllDroppedBlockSubjectToR136SelfCheck(t *testing.T) {
 		t.Fatal("the derivation-divergence flag was not raised for the discarded all-dropped block")
 	}
 }
+
+// TestGHSA4377_NilBuildStateWithTxsFailsClosed pins the R1-review
+// hardening: a transaction-carrying build with NO isolated build state is an
+// unsupported configuration (both production call sites guarantee a non-nil
+// stateDB — they skip the slot when CopyForBuild fails). Under it the
+// transactions could never execute and the body could not equal the executed
+// set the header commits receipts for, so the producer must refuse to build
+// (nil block, slot abandoned) instead of stamping an unverifiable header.
+func TestGHSA4377_NilBuildStateWithTxsFailsClosed(t *testing.T) {
+	sender := g4377NewActor(t, 0)
+	tx := g4377SignedTransfer(t, sender, 0, g4377Sink, 1_000)
+
+	bp := &BlockProducer{
+		node: &Node{
+			config:       &Config{Name: "g4377-producer", MaxGasLimit: g4377GasLimit},
+			chainID:      g4377ChainID,
+			receiptCache: make(map[types.Hash]uint64),
+		},
+		validatorAddr: types.Address{0xCC},
+	}
+	parent := &encoding.Block{Header: &encoding.BlockHeader{
+		Height:   g4377ParentHgt,
+		GasLimit: g4377GasLimit,
+	}}
+	blk := bp.buildBlock(g4377Slot, g4377ParentHgt, types.Hash{}, []*encoding.Transaction{tx}, &blockBuildState{stateDB: nil, parentBlock: parent})
+	if blk != nil {
+		t.Fatal("GHSA-4377 R1 hardening broken: a tx-carrying build with a nil build state " +
+			"must be refused (fail-closed), not produced with an unreproducible body")
+	}
+}
+
+// TestGHSA4377_ReceiptCacheLazyInitNoPanic pins the R1 receipt-cache
+// hardening: a producer Node WITHOUT the constructor-initialized receipt
+// cache executes a successful transfer without panicking — the lazy-init
+// guard creates the map on the write path and the executed transaction's
+// gas lands in it. (Production semantics mirror: Node.initState/NewNode
+// always initialize the cache; only fixtures may omit it.)
+func TestGHSA4377_ReceiptCacheLazyInitNoPanic(t *testing.T) {
+	sender := g4377NewActor(t, 0)
+	tx := g4377SignedTransfer(t, sender, 0, g4377Sink, 1_000)
+
+	bp := &BlockProducer{
+		node: &Node{ // deliberately no receiptCache map — the guard must create it
+			config:  &Config{Name: "g4377-producer", MaxGasLimit: g4377GasLimit},
+			chainID: g4377ChainID,
+		},
+		validatorAddr: types.Address{0xCC},
+	}
+	parent := &encoding.Block{Header: &encoding.BlockHeader{
+		Height:   g4377ParentHgt,
+		GasLimit: g4377GasLimit,
+	}}
+	prodState := state.NewStateDB(db.NewMemDB())
+	prodState.SetBalance(sender.addr, big.NewInt(100_000))
+	blk := bp.buildBlock(g4377Slot, g4377ParentHgt, types.Hash{}, []*encoding.Transaction{tx}, &blockBuildState{stateDB: prodState, parentBlock: parent})
+	if blk == nil {
+		t.Fatal("buildBlock returned nil for a healthy tx-carrying build")
+	}
+	bp.node.receiptCacheMu.Lock()
+	_, cached := bp.node.receiptCache[tx.Hash()]
+	bp.node.receiptCacheMu.Unlock()
+	if !cached {
+		t.Fatal("receipt-cache lazy-init did not populate the map with the executed tx gas")
+	}
+}
