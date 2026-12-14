@@ -94,8 +94,10 @@ function validateDerivationPath(path: string): void {
   const coinTypeStr = parts[2]!.replace(/'$/, '');
   // Digits-only pre-check before parseInt: Go's fmt.Sscanf("%d") into a
   // uint32 rejects signed inputs such as "+1668", so this gate must reject
-  // them too. Both sides stay lenient about trailing garbage, mirroring
-  // Sscanf's behavior.
+  // them too. This check is deliberately stricter than Go: Sscanf also
+  // accepts trailing garbage and whitespace ("1668abc", " 1668"), which TS
+  // rejects here — fail-closed by design. The cross-SDK fork is documented
+  // in sdks/DERIVATION.md.
   if (!/^[0-9]+$/.test(coinTypeStr)) {
     throw new Error(`Invalid coin type in derivation path: ${parts[2]}`);
   }

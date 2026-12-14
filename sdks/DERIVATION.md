@@ -34,6 +34,13 @@ Notes:
   `generateKeyPairFromMnemonicBytes`) do NOT trim: callers must pass the
   exact trimmed mnemonic bytes, or the derived key will differ from the
   string-level result.
+- Known cross-SDK parsing fork (deliberate, fail-closed): the TypeScript
+  coin-type gate accepts digits-only coin segments, so it rejects inputs
+  that Go's `fmt.Sscanf("%d")` happens to accept (trailing garbage such as
+  `1668abc`, whitespace such as ` 1668`, and sign prefixes such as
+  `+1668`). Keys derived through the Go SDK on such non-canonical paths
+  are therefore not recoverable through the TypeScript SDK. Canonical
+  paths (plain digits, coin type 1668) behave identically on both sides.
 - The 4-byte length prefixes are little-endian and domain-separate the
   mnemonic from the path.
 - When a password is used with the password-variant constructor, the
@@ -56,7 +63,7 @@ compliant implementation and is pinned to the same cross-SDK test vectors.
 |---|---|---|
 | Node offline tool | `cmd/mnemonic2key/main.go` | same HKDF construction, path validation, coin type 1668 |
 | Go SDK | `sdks/go-sdk/accounts/mnemonic.go` | path constant `:22`; raw-mnemonic HKDF `:119-143`, `:259-304` |
-| TypeScript SDK | `sdks/ts-sdk/src/quantum-crypto/dilithium3.ts` | path `:65`; coin-type 1668 gate (Go parity, incl. signed-coin rejection) `:68-112`, enforced `:159` and on the public HKDF primitive `:183`; real BIP-39 validation `:153`; HKDF seed `:175-209`; address `:254-263` |
+| TypeScript SDK | `sdks/ts-sdk/src/quantum-crypto/dilithium3.ts` | path `:65`; coin-type 1668 gate (Go parity, digits-only; deliberate strictness fork documented above) `:68-114`, enforced `:161` and on the public HKDF primitive `:185`; real BIP-39 validation `:155`; HKDF seed `:177-214`; address `:256-265` |
 | Cross-SDK vectors (Go) | `sdks/go-sdk/accounts/mnemonic_vectors_test.go` | 3 pinned vectors, public test mnemonic |
 | Cross-SDK vectors (TS) | `sdks/ts-sdk/src/quantum-crypto/dilithium3.vectors.test.ts` | asserts the same seeds and addresses |
 
