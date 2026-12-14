@@ -48,6 +48,11 @@ var (
 	msgBucket            = []byte("bridge_messages")
 	statusBucket         = []byte("bridge_status_index")
 	nonceHighwaterBucket = []byte("bridge_nonce_highwater") // R32-P1-04 FIX (2026-07-28): dedicated high-water-mark persistence
+	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: dedicated bucket for the one-time
+	// burn-proof consumption registry, so a burn tx consumed by one lock
+	// stays consumed across restarts and can never be reused to refund
+	// another lock.
+	burnProofConsumptionBucket = []byte("bridge_burn_proof_consumption")
 )
 
 // NewBoltMessageStore opens (or creates) a bbolt file for persisting bridge messages.
@@ -101,6 +106,11 @@ func NewBoltMessageStore(dbPath string) (*BoltMessageStore, error) {
 		// the message store in the future.
 		if _, err := tx.CreateBucketIfNotExists(nonceHighwaterBucket); err != nil {
 			return fmt.Errorf("create nonce_highwater bucket: %w", err)
+		}
+		// GHSA-25c4 (QNT-06) FIX: dedicated bucket for the burn-proof
+		// one-time-consumption registry.
+		if _, err := tx.CreateBucketIfNotExists(burnProofConsumptionBucket); err != nil {
+			return fmt.Errorf("create burn_proof_consumption bucket: %w", err)
 		}
 		return nil
 	}); err != nil {
@@ -444,6 +454,83 @@ func (s *BoltMessageStore) LoadAllHighestUsedNonces(ctx context.Context) (map[No
 			}
 			nk := NonceKey{Chain: string(parts[0]), Addr: string(parts[1])}
 			result[nk] = binary.BigEndian.Uint64(v)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// SaveConsumedBurnProof durably records a burn-proof consumption claim in the
+// dedicated burn_proof_consumption bucket.
+//
+// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: implements the optional
+// burnProofConsumptionStore extension so a burn tx consumed by one lock stays
+// consumed across restarts and can never be reused to refund another lock.
+//
+// Key format: chainID + "|" + txHash (same join convention as the
+// nonce_highwater bucket; chain IDs are operator-configured short names and
+// never contain the separator). Value: JSON-encoded burnProofConsumptionEntry.
+// The write happens in a synchronous Update transaction, so a nil error means
+// the claim is durable.
+func (s *BoltMessageStore) SaveConsumedBurnProof(key ConsumedBurnProofKey, entry burnProofConsumptionEntry) error {
+	if key.TxHash == "" || key.ChainID == "" {
+		return fmt.Errorf("message_store: SaveConsumedBurnProof empty chain ID or tx hash")
+	}
+	if entry.LockID == "" {
+		return fmt.Errorf("message_store: SaveConsumedBurnProof empty lock ID")
+	}
+	val, err := json.Marshal(entry)
+	if err != nil {
+		return fmt.Errorf("message_store: encode burn-proof consumption entry: %w", err)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(burnProofConsumptionBucket)
+		if b == nil {
+			return fmt.Errorf("message_store: bucket %q not found", burnProofConsumptionBucket)
+		}
+		return b.Put([]byte(string(key.ChainID)+statusKeySep+key.TxHash), val)
+	})
+}
+
+// LoadConsumedBurnProofs loads all persisted burn-proof consumption claims,
+// keyed by (chainID, txHash). A missing bucket (legacy db file created before
+// the GHSA-25c4 fix) yields an empty map, not an error.
+func (s *BoltMessageStore) LoadConsumedBurnProofs() (map[ConsumedBurnProofKey]burnProofConsumptionEntry, error) {
+	result := make(map[ConsumedBurnProofKey]burnProofConsumptionEntry)
+	err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(burnProofConsumptionBucket)
+		if b == nil {
+			// Bucket not created yet (legacy db file) — return empty map.
+			return nil
+		}
+		c := b.Cursor()
+		const maxIterations = 100000
+		iterCount := 0
+		for k, v := c.First(); k != nil; k, v = c.Next() {
+			if iterCount >= maxIterations {
+				pkgLogger.Warn("message_store LoadConsumedBurnProofs hit max iteration limit",
+					Field{"limit", maxIterations})
+				break
+			}
+			iterCount++
+			// Split key: chainID + "|" + txHash
+			parts := bytes.SplitN(k, []byte(statusKeySep), 2)
+			if len(parts) != 2 {
+				pkgLogger.Warn("message_store burn_proof_consumption malformed key",
+					Field{"key", string(k)})
+				continue
+			}
+			var entry burnProofConsumptionEntry
+			if err := json.Unmarshal(v, &entry); err != nil {
+				// Corrupted entry — skip with warning.
+				pkgLogger.Warn("message_store burn_proof_consumption corrupted entry",
+					Field{"key", string(k)})
+				continue
+			}
+			result[ConsumedBurnProofKey{ChainID: ChainID(parts[0]), TxHash: string(parts[1])}] = entry
 		}
 		return nil
 	})
