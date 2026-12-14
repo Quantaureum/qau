@@ -12,7 +12,7 @@ A Pythonic, type-safe SDK for interacting with the Quantaureum quantum-safe bloc
 
 - **Type-Safe**: Full type hints with mypy strict mode compatibility
 - **Async Support**: Native asyncio support with sync API fallback
-- **Wallet Management**: BIP-39 mnemonic support, message signing, transaction signing
+- **Wallet Management**: Private key import/export, message signing, transaction signing
 - **Smart Contracts**: ABI encoding/decoding, contract interaction, event querying
 - **Utilities**: Ether formatting, address validation, hashing functions
 
@@ -65,8 +65,10 @@ wallet = Wallet.create_random()
 print(f"Address: {wallet.address}")
 print(f"Mnemonic: {wallet.mnemonic}")
 
-# Import from mnemonic
-wallet = Wallet.from_mnemonic("your twelve word mnemonic phrase here ...")
+# Note: Wallet.from_mnemonic is fail-closed. The canonical Quantaureum
+# mnemonic derivation is Dilithium3-based (HKDF-SHA256 at m/44'/1668'/0'/0/0)
+# and cannot be reproduced by this SDK. Derive the key with the canonical Go
+# SDK or the node's mnemonic2key tool, then import it from the private key.
 
 # Import from private key
 wallet = Wallet.from_private_key("0x...")
@@ -225,7 +227,7 @@ asyncio.run(main())
 |--------|-------------|
 | `Wallet.create_random()` | Create new wallet with random key |
 | `Wallet.from_private_key(key)` | Import from private key |
-| `Wallet.from_mnemonic(phrase)` | Import from BIP-39 mnemonic |
+| `Wallet.from_mnemonic(phrase)` | Not supported: always raises `ValidationError` (canonical derivation is Dilithium3-based) |
 | `wallet.connect(provider)` | Connect to a provider |
 | `wallet.sign_message(message)` | Sign a message (EIP-191) |
 | `wallet.sign_transaction(tx)` | Sign a transaction |

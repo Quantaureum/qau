@@ -263,6 +263,33 @@ type Message struct {
 	// FIX: RequestID for end-to-end request tracing across P2P and RPC layers.
 	// Enables correlation of request/response pairs and debugging of message flows.
 	RequestID uint64
+
+	// GHSA-jc8f-99c9-mhvr FIX: marks a message that was unwrapped from a
+	// MsgTypeBatch by the peer that forwarded the batch. The sub-message's
+	// true origin is not verifiable by the receiving node (only the relay's
+	// transport-level identity is), so per-message rate-limit overflow
+	// penalties for batch-relayed messages are suppressed: the relay is
+	// charged at most once per batch instead of once per sub-message (see
+	// Host.handleBaseProtocol). This flag is internal routing metadata and
+	// is never serialized: EncodeMessage/DecodeMessage carry only the type
+	// and payload (plus the header's compression flag, length, and CRC32
+	// checksum) — Timestamp is stamped locally on decode, From is assigned
+	// by the transport layer (readLoop sets msg.From = peer.ID), and
+	// RequestID is never sent on the wire.
+	fromBatchRelay bool
+}
+
+// rateLimitKey returns the rate-limiter bucket key for this message.
+// Batch-relayed sub-messages (fromBatchRelay) are namespaced under a
+// "batch:" prefix so their aggregate ingress cannot drain the per-peer
+// bucket of direct traffic from the honest relay that delivered them
+// (GHSA-jc8f-99c9-mhvr R1-F1). Direct messages keep the plain peer key,
+// so direct-path rate limiting and escalation are unchanged.
+func (m *Message) rateLimitKey() PeerID {
+	if m.fromBatchRelay {
+		return PeerID("batch:" + string(m.From))
+	}
+	return m.From
 }
 
 // PeerInfo contains information about a peer

@@ -78,7 +78,12 @@ func (m *r38P1_11Adapter) HasSufficientConfirmations(ctx context.Context, blockN
 }
 
 func (m *r38P1_11Adapter) GetTransactionBlockNumber(ctx context.Context, txHash string) (uint64, error) {
-	return 0, nil
+	// GHSA-25c4 (QNT-06): the refund path now resolves the burn tx block and
+	// gates on confirmation depth before attaching the proof. Returning a
+	// non-zero block keeps this stub's semantics ("confirmed inclusion, no
+	// depth requirement") consistent with trackingAdapter; returning 0 would
+	// fail-closed the refund as an unknown-block burn.
+	return 1, nil
 }
 
 func (m *r38P1_11Adapter) GetMessageProof(ctx context.Context, msgID string) ([]byte, error) {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/quantaureum/qau/economics"
 	"github.com/quantaureum/qau/encoding"
+	"github.com/quantaureum/qau/qaudb/block"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -265,6 +266,33 @@ func TestR80_ChainTooYoungForProposerSchedule(t *testing.T) {
 	}
 }
 
+// storeBlockSuccessReceipts persists a successful execution receipt for every
+// transaction in the block, modeling what the producer and the syncing
+// validator paths do (R35-P0-09). The GHSA-j5w9 receipt gate consumes these
+// receipts, so a fixture block that was "executed" must carry them.
+func storeBlockSuccessReceipts(t *testing.T, n *Node, blk *encoding.Block) {
+	t.Helper()
+	if n.blockStore == nil || len(blk.Transactions) == 0 {
+		return
+	}
+	blkHash := block.ComputeBlockHash(blk)
+	stored := make([]*encoding.StoredReceipt, 0, len(blk.Transactions))
+	for i, tx := range blk.Transactions {
+		stored = append(stored, &encoding.StoredReceipt{
+			TxHash:      tx.Hash(),
+			BlockHash:   blkHash,
+			BlockNumber: blk.Header.Height,
+			TxIndex:     uint32(i), //nolint:gosec,G115
+			Status:      1,
+			GasUsed:     21000,
+			Logs:        make([]*encoding.StoredLog, 0),
+		})
+	}
+	if err := n.blockStore.StoreReceipts(stored); err != nil {
+		t.Fatalf("StoreReceipts: %v", err)
+	}
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // R81-STAKING-DEDUPE (2026-08-28): syncStakingFromBlock is reachable from three
 // call sites and StakingManager.AddStakeFromTx is cumulative, so the same block
@@ -294,6 +322,7 @@ func TestR81_SyncStakingFromBlockIsIdempotent(t *testing.T) {
 		}},
 	}
 
+	storeBlockSuccessReceipts(t, n, blk)
 	n.syncStakingFromBlock(blk)
 	info, err := n.stakingManager.GetStake(staker)
 	if err != nil {
@@ -337,8 +366,11 @@ func TestR81_DifferentBlockAtSameHeightStillApplies(t *testing.T) {
 
 	// Two DIFFERENT blocks at the same height (reorg): both must be applied,
 	// dedupe is by block hash and must not swallow the replacement.
-	n.syncStakingFromBlock(mk(9))
-	n.syncStakingFromBlock(mk(10))
+	blk9, blk10 := mk(9), mk(10)
+	storeBlockSuccessReceipts(t, n, blk9)
+	storeBlockSuccessReceipts(t, n, blk10)
+	n.syncStakingFromBlock(blk9)
+	n.syncStakingFromBlock(blk10)
 
 	info, err := n.stakingManager.GetStake(staker)
 	if err != nil {

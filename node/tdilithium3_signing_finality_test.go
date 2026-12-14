@@ -2,10 +2,12 @@
 package node
 
 // Tests of the executor's finality surface: the adapter verifies ordinary mode3
-// signatures with the epoch's group key and refuses every single-signer
-// operation, the explicit registration binds one activation epoch, and the
-// startup refresh picks up an installed share. The seal-side end-to-end path
-// (four real shares, four p2p hosts) is the development-network integration.
+// signatures with the registered epoch's group key — and only with that key,
+// never with a caller-supplied verification key (GHSA-g4gm-xw89-x8gf Root B) —
+// refuses every single-signer operation, the explicit registration binds one
+// activation epoch, and the startup refresh picks up an installed share. The
+// seal-side end-to-end path (four real shares, four p2p hosts) is the
+// development-network integration.
 
 import (
 	"bytes"
@@ -104,6 +106,55 @@ func tdilithium3SigningFinalityTestKeyForeign(t *testing.T) ([]byte, *mode3.Priv
 	copy(seed[:], "DEVNET ONLY finality signer foreign key")
 	publicKey, privateKey := mode3.NewKeyFromSeed(&seed)
 	return publicKey.Bytes(), privateKey
+}
+
+// TestTDilithium3SigningFinalitySignerRefusesForeignEpochKeySignature is the
+// GHSA-g4gm-xw89-x8gf Root B regression: block-seal verification must verify
+// only against the registered epoch key. A signature that is VALID under a
+// foreign group key — the shape an attacker holds after a member revocation
+// leaked the previous epoch's shares and the caller steers verification back
+// to the old key — must fail even when that foreign key is supplied as the
+// verification key. The pre-fix contract verified with the caller-supplied
+// key and returned true here.
+func TestTDilithium3SigningFinalitySignerRefusesForeignEpochKeySignature(t *testing.T) {
+	epochPublicKey, epochPrivateKey := tdilithium3SigningFinalityTestKey(t)
+	epochKey := epochPublicKey.Bytes()
+	foreignKey, foreignPrivateKey := tdilithium3SigningFinalityTestKeyForeign(t)
+	signer, err := newTDilithium3SigningFinalitySigner(epochKey, 4)
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+
+	message := []byte("QAU-TDILITHIUM3-V1-FOREIGN-EPOCH-SEAL")
+	foreignSignature := make([]byte, mode3.SignatureSize)
+	mode3.SignTo(foreignPrivateKey, message, foreignSignature)
+	foreignParsed, err := qcrypto.PublicKeyFromBytes(foreignKey)
+	if err != nil {
+		t.Fatalf("foreign key parse: %v", err)
+	}
+	if !qcrypto.Verify(foreignParsed, message, foreignSignature) {
+		t.Fatal("control failed: signature does not verify under the foreign key")
+	}
+	if signer.VerifyBlock(foreignKey, message, foreignSignature) {
+		t.Fatal("a signature valid under a foreign epoch key was accepted via the caller-supplied key")
+	}
+	if signer.VerifyBlock(nil, message, foreignSignature) {
+		t.Fatal("a foreign-key signature verified against the registered epoch key")
+	}
+	if signer.VerifyVote(foreignKey, message, foreignSignature) {
+		t.Fatal("vote verification accepted the caller-supplied foreign key")
+	}
+
+	// Control: a signature under the registered epoch key still verifies, both
+	// with no key named and with the registered key named explicitly.
+	epochSignature := make([]byte, mode3.SignatureSize)
+	mode3.SignTo(epochPrivateKey, message, epochSignature)
+	if !signer.VerifyBlock(nil, message, epochSignature) {
+		t.Fatal("registered epoch key refused its own signature")
+	}
+	if !signer.VerifyBlock(epochKey, message, epochSignature) {
+		t.Fatal("registered epoch key refused its own signature when named explicitly")
+	}
 }
 
 func TestRegisterTDilithium3SigningFinalitySigner(t *testing.T) {

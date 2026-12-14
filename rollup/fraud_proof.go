@@ -2,6 +2,7 @@
 package rollup
 
 import (
+	"crypto/sha256"
 	"crypto/sha3"
 	"encoding/binary"
 	"log"
@@ -14,6 +15,14 @@ import (
 // BatchLookup provides access to batch data for fraud proof verification.
 type BatchLookup interface {
 	GetBatch(index uint64) (*Batch, error)
+}
+
+// AnchorLookup provides read access to the L1 anchor commitments used by
+// fraud-proof verification (GHSA-r8g5-68x8-4fgq). Every L1Anchor
+// implementation satisfies it; RollupEngine.SetL1Anchor propagates the
+// engine's anchor into the prover via SetAnchorLookup.
+type AnchorLookup interface {
+	GetAnchor(batchHash types.Hash) (*AnchorRecord, bool)
 }
 
 // SignatureVerifier verifies challenger signatures against their addresses.
@@ -64,6 +73,12 @@ type FraudProver struct {
 	config       *RollupConfig
 	stateManager *StateManager
 	batchLookup  BatchLookup
+	// GHSA-r8g5-68x8-4fgq: read access to the L1 anchor commitments so
+	// verifyInvalidBatchFraud and verifyStateTransitionFraud can bind a
+	// challenged batch to its on-L1 commitment. Nil when no anchor is
+	// configured (legacy wall-clock mode: both routes then fall back to
+	// simulation-only).
+	anchorLookup AnchorLookup
 	sigVerifier  SignatureVerifier // ROLLUP-001: for challenger signature verification
 	// R6-RP-002 FIX: When true, fraud proofs are rejected if no SignatureVerifier
 	// is configured.
@@ -101,6 +116,18 @@ func (fp *FraudProver) SetBatchLookup(lookup BatchLookup) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
 	fp.batchLookup = lookup
+}
+
+// SetAnchorLookup injects L1 anchor access for fraud-proof verification
+// (GHSA-r8g5-68x8-4fgq). When set, both the invalid-batch and the
+// state-transition routes verify the challenged batch against its L1 anchor
+// commitment — recomputing the batch hash from the batch's own transaction
+// contents — and fail closed when the commitment is missing. Every L1Anchor
+// satisfies the interface.
+func (fp *FraudProver) SetAnchorLookup(lookup AnchorLookup) {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	fp.anchorLookup = lookup
 }
 
 // SetSignatureVerifier sets the signature verifier for challenger signature
@@ -331,6 +358,48 @@ func (fp *FraudProver) verifyStateTransitionFraud(proof *FraudProof) error {
 	if proof.PostStateRoot != batch.PostStateRoot {
 		return ErrFraudProofInvalid
 	}
+
+	// GHSA-r8g5-68x8-4fgq / R1-F2 FIX: Bind the batch's LOCAL data to its L1
+	// anchor commitment before trusting the stored transactions below. The
+	// InvalidTx lookup that follows matches by CONTENT HASH within the local
+	// stored batch, so a sequencer that tampers with a stored transaction
+	// after anchoring makes the lookup miss and this route wrongly rejected
+	// the challenge — letting the tampered batch finalize via the
+	// StateTransition path. Mirrors the triple validation of
+	// verifyInvalidBatchFraud:
+	//   1. missing anchor record → fail closed (challenge accepted, the
+	//      batch stays un-finalizable — nothing external vouches for it);
+	//   2. batch hash recomputed from the stored tx CONTENTS diverging from
+	//      the anchored BatchHash → the stored batch cannot be trusted →
+	//      challenge confirmed;
+	//   3. recorded PostStateRoot diverging from the anchored one →
+	//      challenge confirmed.
+	// With no anchor lookup wired (nil) these checks are skipped and the
+	// pre-anchor behavior is preserved unchanged.
+	if fp.anchorLookup != nil {
+		rec, ok := fp.anchorLookup.GetAnchor(batch.BatchHash)
+		if !ok {
+			// Fail closed: the batch has no L1 commitment, so nothing
+			// external vouches for its contents. Treat the challenge as
+			// valid (the batch becomes un-finalizable) rather than
+			// silently accepting a batch that was never anchored.
+			log.Printf("[rollup] SECURITY GHSA-r8g5-68x8-4fgq: state-transition proof on batch %d — no L1 anchor record for hash %x; failing closed (batch treated as fraudulent)",
+				proof.BatchIndex, batch.BatchHash[:8])
+			return nil // fraud confirmed — batch is unusable
+		}
+		recomputed := recomputeBatchContentHash(batch)
+		if recomputed != rec.BatchHash {
+			log.Printf("[rollup] SECURITY GHSA-r8g5-68x8-4fgq: state-transition proof on batch %d — recomputed hash %x != anchored hash %x; local batch data was tampered after anchoring",
+				proof.BatchIndex, recomputed[:8], rec.BatchHash[:8])
+			return nil // fraud confirmed
+		}
+		if rec.PostStateRoot != batch.PostStateRoot {
+			log.Printf("[rollup] SECURITY GHSA-r8g5-68x8-4fgq: state-transition proof on batch %d — recorded post-root %x != anchored post-root %x; local batch data was tampered after anchoring",
+				proof.BatchIndex, batch.PostStateRoot[:8], rec.PostStateRoot[:8])
+			return nil // fraud confirmed
+		}
+	}
+
 	// Identify the offending transaction by CONTENT HASH, not by pointer
 	// identity (run-4 node/rollup-fraudproof-pointer-identity, ported from
 	// node 8245a07). A proof that arrives over RPC carries a freshly decoded
@@ -391,6 +460,44 @@ func (fp *FraudProver) verifyInvalidBatchFraud(proof *FraudProof) error {
 		return ErrFraudProofInvalid
 	}
 
+	// GHSA-r8g5-68x8-4fgq FIX: Bind the batch's LOCAL data to its L1 anchor
+	// commitment before trusting the simulation below. The simulation runs
+	// against the very batch objects under challenge, so a sequencer that
+	// tampers with a transaction's Value (or any other hashed field) after
+	// AddTransaction/BuildBatch produces a self-consistent batch: the
+	// tampered txs replay exactly to the recorded PostStateRoot and the
+	// challenge is wrongly rejected, letting the tampered batch finalize.
+	//
+	// The anchor is the external commitment: AnchorBatch recorded the
+	// BatchHash that was computed at BuildBatch time from the ORIGINAL
+	// content. Recomputing per-tx content hashes (ComputeTxContentHash —
+	// the same encoding AddTransaction used, ignoring the stored tx.Hash)
+	// and the batch hash over them detects any post-anchoring tampering of
+	// transaction content, index, prev-root or timestamp.
+	if fp.anchorLookup != nil {
+		rec, ok := fp.anchorLookup.GetAnchor(batch.BatchHash)
+		if !ok {
+			// Fail closed: the batch has no L1 commitment, so nothing
+			// external vouches for its contents. Treat the challenge as
+			// valid (the batch becomes un-finalizable) rather than
+			// silently accepting a batch that was never anchored.
+			log.Printf("[rollup] SECURITY GHSA-r8g5-68x8-4fgq: invalid-batch proof on batch %d — no L1 anchor record for hash %x; failing closed (batch treated as fraudulent)",
+				proof.BatchIndex, batch.BatchHash[:8])
+			return nil // fraud confirmed — batch is unusable
+		}
+		recomputed := recomputeBatchContentHash(batch)
+		if recomputed != rec.BatchHash {
+			log.Printf("[rollup] SECURITY GHSA-r8g5-68x8-4fgq: invalid-batch proof on batch %d — recomputed hash %x != anchored hash %x; local batch data was tampered after anchoring",
+				proof.BatchIndex, recomputed[:8], rec.BatchHash[:8])
+			return nil // fraud confirmed
+		}
+		if rec.PostStateRoot != batch.PostStateRoot {
+			log.Printf("[rollup] SECURITY GHSA-r8g5-68x8-4fgq: invalid-batch proof on batch %d — recorded post-root %x != anchored post-root %x; local batch data was tampered after anchoring",
+				proof.BatchIndex, batch.PostStateRoot[:8], rec.PostStateRoot[:8])
+			return nil // fraud confirmed
+		}
+	}
+
 	expectedRoot, _, err := fp.stateManager.SimulateBatch(proof.PreStateRoot, batch.Transactions)
 	if err != nil {
 		return ErrFraudProofInvalid
@@ -402,6 +509,37 @@ func (fp *FraudProver) verifyInvalidBatchFraud(proof *FraudProof) error {
 		return nil // fraud confirmed
 	}
 	return ErrFraudProofInvalid
+}
+
+// recomputeBatchContentHash recomputes the batch commitment from the batch's
+// OWN transaction contents instead of the stored tx.Hash values. It mirrors
+// the byte layout of BatchManager.computeBatchHash
+// (Index(8) || PrevStateRoot(32) || Timestamp(8) || txHash...), substituting
+// ComputeTxContentHash(tx) for each stored tx.Hash. For an untampered batch
+// the result equals computeBatchHash's output, because AddTransaction sets
+// tx.Hash = sha256(encodeTxForHash(tx)) from the same content. Any hashed
+// field (From, To, Value, Data, Nonce, GasPrice, GasLimit, ChainID) edited
+// after AddTransaction — or a directly corrupted stored tx.Hash — yields a
+// different value here, which verifyInvalidBatchFraud compares against the
+// L1 anchor commitment to detect value-tampered batches
+// (GHSA-r8g5-68x8-4fgq).
+func recomputeBatchContentHash(batch *Batch) types.Hash {
+	h := sha256.New()
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, batch.Index)
+	h.Write(buf)
+	h.Write(batch.PrevStateRoot[:])
+	binary.BigEndian.PutUint64(buf, uint64(batch.Timestamp))
+	h.Write(buf)
+	for _, tx := range batch.Transactions {
+		// Content-derived hash, ignoring the stored tx.Hash a tamperer can
+		// leave stale or overwrite. ComputeTxContentHash is nil-safe.
+		contentHash := ComputeTxContentHash(tx)
+		h.Write(contentHash[:])
+	}
+	var hash types.Hash
+	copy(hash[:], h.Sum(nil))
+	return hash
 }
 
 func (fp *FraudProver) verifyDoubleSpendFraud(proof *FraudProof) error {

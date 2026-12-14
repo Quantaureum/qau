@@ -41,12 +41,12 @@ import java.util.Optional;
  * // Create from private key
  * Account account = Account.fromPrivateKeyHex("0x...");
  *
- * // Create from mnemonic
- * Account account = Account.fromMnemonic("word1 word2 ...");
- *
  * // Sign a message
  * Signature sig = account.signMessage("Hello".getBytes());
  * }</pre>
+ *
+ * <p>Note: mnemonic-based account creation is fail-closed (see
+ * {@link #fromMnemonic(String, String)}).</p>
  */
 public class Account {
 
@@ -58,6 +58,15 @@ public class Account {
         CURVE_PARAMS.getH()
     );
     private static final BigInteger HALF_CURVE_ORDER = CURVE_PARAMS.getN().shiftRight(1);
+
+    // Fail-closed message shared by all mnemonic-based entry points
+    // (GHSA-v5c2-h66v-2mw4).
+    private static final String MNEMONIC_UNSUPPORTED_MESSAGE =
+        "Mnemonic derivation is not supported: the canonical Quantaureum "
+            + "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
+            + "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
+            + "the key with the canonical Go SDK or the node's mnemonic2key tool, "
+            + "then import it with Account.fromPrivateKeyHex";
 
     private final byte[] privateKey;
     private final Address address;
@@ -139,34 +148,40 @@ public class Account {
     }
 
     /**
-     * Creates an account from a mnemonic phrase.
+     * Fail-closed: mnemonic-based account creation is not supported.
      *
-     * @param mnemonic the BIP-39 mnemonic phrase
-     * @return an Account instance
+     * <p>The canonical Quantaureum mnemonic derivation is post-quantum:
+     * Dilithium3 keys are derived via HKDF-SHA256 over the raw mnemonic bytes
+     * at path m/44'/1668'/0'/0/0, and the address is the last 20 bytes of
+     * SHA3-256 over the 1952-byte public key. This SDK is secp256k1-only and
+     * cannot reproduce that derivation, so it refuses to return an address the
+     * node cannot spend from. (Previously this method silently derived
+     * Ethereum-style secp256k1 keys, producing unspendable addresses.)</p>
+     *
+     * <p>To use a mnemonic with Quantaureum, derive the Dilithium3 key with the
+     * canonical Go implementation (the go-sdk accounts package or the node's
+     * mnemonic2key tool), then import the resulting key with
+     * {@link #fromPrivateKeyHex(String)}.</p>
+     *
+     * @param mnemonic accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
-    // audit-fix JAVA-CRIT-1: Changed default derivation path from Ethereum's
-    // m/44'/60'/0'/0/0 to Quantaureum's registered SLIP-44 path m/44'/1668'/0'/0/0.
-    // Using coin type 60 (Ethereum) meant all keys derived from mnemonics were
-    // identical to Ethereum wallets, creating a collision risk where the same
-    // mnemonic controls both ETH and QAU funds — a major replay/cross-chain attack.
     public static Account fromMnemonic(String mnemonic) {
-        return fromMnemonic(mnemonic, "m/44'/1668'/0'/0/0");
+        throw new UnsupportedOperationException(MNEMONIC_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Creates an account from a mnemonic phrase with a custom derivation path.
+     * Fail-closed: mnemonic-based account creation is not supported.
      *
-     * @param mnemonic the BIP-39 mnemonic phrase
-     * @param path the derivation path
-     * @return an Account instance
+     * @param mnemonic accepted for API compatibility; not used
+     * @param path accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
+     * @see #fromMnemonic(String)
      */
     public static Account fromMnemonic(String mnemonic, String path) {
-        if (mnemonic == null || mnemonic.trim().isEmpty()) {
-            throw new IllegalArgumentException("Mnemonic cannot be null or empty");
-        }
-
-        byte[] privateKey = MnemonicUtils.derivePrivateKey(mnemonic, path);
-        return new Account(privateKey, mnemonic);
+        throw new UnsupportedOperationException(MNEMONIC_UNSUPPORTED_MESSAGE);
     }
 
     /**

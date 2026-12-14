@@ -642,7 +642,7 @@ func (tx *QuantumTransaction) Verify() bool {
 	// of bool, this assignment fails to compile instead of silently
 	// reading wrong/garbage bytes.
 	var _ [1]struct{} = [unsafe.Sizeof(ok)]struct{}{}
-	result := int(subtle.ConstantTimeEq(int32(*(*byte)(unsafe.Pointer(&ok))), 1))
+	result := subtle.ConstantTimeEq(int32(*(*byte)(unsafe.Pointer(&ok))), 1)
 	finalValid := valid & result
 	return finalValid == 1
 }

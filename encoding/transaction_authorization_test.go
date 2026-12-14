@@ -29,7 +29,16 @@ func makeStakeAuthTx(t *testing.T, chainID uint64, from types.Address, recipient
 		t.Fatalf("test harness: provided from != priv-derived addr")
 	}
 
-	hash, err := types.ComputeStakeAuthorizationHash(chainID, from, recipient, types.StakeAuthTypeStake, value, commission, nonce)
+	// GHSA-gfjj-g22q-2rq8: the v3 digest binds the gas envelope, the
+	// account nonce and the exact Data payload; sign over exactly the
+	// fields the returned tx carries so the verify path is exercised
+	// end-to-end.
+	gasPrice := big.NewInt(1)
+	const (
+		gasLimit     = uint64(100000)
+		accountNonce = uint64(1)
+	)
+	hash, err := types.ComputeStakeAuthorizationHash(chainID, from, recipient, types.StakeAuthTypeStake, value, commission, nonce, gasPrice, gasLimit, accountNonce, txData)
 	if err != nil {
 		t.Fatalf("compute auth hash: %v", err)
 	}
@@ -40,14 +49,14 @@ func makeStakeAuthTx(t *testing.T, chainID uint64, from types.Address, recipient
 
 	return &Transaction{
 		Type:      TxTypeStake,
-		Nonce:     1,
+		Nonce:     accountNonce,
 		ChainID:   chainID,
 		From:      from,
 		To:        &recipient,
 		Value:     new(big.Int).Set(value),
 		Data:      txData,
-		GasLimit:  100000,
-		GasPrice:  big.NewInt(1),
+		GasLimit:  gasLimit,
+		GasPrice:  gasPrice,
 		PublicKey: pub.Bytes(),
 		Signature: signature,
 	}
@@ -161,6 +170,91 @@ func TestR38P002_VerifyTransactionAuthorization_StakeRejectsTamperedFields(t *te
 		tx.ChainID = 1669
 		if err := VerifyTransactionAuthorization(&tx); err == nil {
 			t.Error("R38-P0-02 invariant broken: ChainID tamper not rejected")
+		} else if err != ErrAuthInvalidSignature {
+			t.Errorf("want ErrAuthInvalidSignature, got %v", err)
+		}
+	})
+
+	// GHSA-gfjj-g22q-2rq8: the v3 rule binds the gas envelope, account
+	// nonce and exact Data bytes. Each subtest mutates exactly one of the
+	// newly bound fields post-signature; Verify MUST reject.
+	t.Run("tampered gas price (GHSA-gfjj)", func(t *testing.T) {
+		tx := *base
+		tx.GasPrice = big.NewInt(500) // relay fee-theft vector
+		if err := VerifyTransactionAuthorization(&tx); err == nil {
+			t.Error("GHSA-gfjj invariant broken: GasPrice tamper not rejected")
+		} else if err != ErrAuthInvalidSignature {
+			t.Errorf("want ErrAuthInvalidSignature, got %v", err)
+		}
+	})
+	t.Run("tampered gas limit (GHSA-gfjj)", func(t *testing.T) {
+		tx := *base
+		tx.GasLimit = base.GasLimit + 900000 // griefing vector
+		if err := VerifyTransactionAuthorization(&tx); err == nil {
+			t.Error("GHSA-gfjj invariant broken: GasLimit tamper not rejected")
+		} else if err != ErrAuthInvalidSignature {
+			t.Errorf("want ErrAuthInvalidSignature, got %v", err)
+		}
+	})
+	t.Run("tampered account nonce (GHSA-gfjj)", func(t *testing.T) {
+		tx := *base
+		tx.Nonce = base.Nonce + 1 // nonce-gap griefing vector
+		if err := VerifyTransactionAuthorization(&tx); err == nil {
+			t.Error("GHSA-gfjj invariant broken: account nonce tamper not rejected")
+		} else if err != ErrAuthInvalidSignature {
+			t.Errorf("want ErrAuthInvalidSignature, got %v", err)
+		}
+	})
+	t.Run("data trailing byte (GHSA-gfjj)", func(t *testing.T) {
+		tx := *base
+		tx.Data = append(append([]byte{}, base.Data...), 0x01)
+		// The exact-length decoder rejects the trailing byte before the
+		// digest is even computed.
+		if err := VerifyTransactionAuthorization(&tx); err == nil {
+			t.Error("GHSA-gfjj invariant broken: trailing Data byte not rejected")
+		} else if err != ErrAuthStakeBadData {
+			t.Errorf("want ErrAuthStakeBadData, got %v", err)
+		}
+	})
+	t.Run("legacy v2 digest signature (GHSA-gfjj)", func(t *testing.T) {
+		// Reconstruct the LEGACY v2 preimage (no version byte, no
+		// gas/nonce/data fields) and sign the tx fields with it. The v3
+		// verify path must reject — no silent mixed verification.
+		var buf []byte
+		domain := []byte(types.StakeV2Domain)
+		buf = append(buf, byte(len(domain)>>8), byte(len(domain)))
+		buf = append(buf, domain...)
+		var chainBuf [8]byte
+		cid := base.ChainID
+		for i := 0; i < 8; i++ {
+			chainBuf[i] = byte(cid >> (8 * (7 - i)))
+		}
+		buf = append(buf, chainBuf[:]...)
+		buf = append(buf, base.From[:]...)
+		buf = append(buf, (*base.To)[:]...)
+		buf = append(buf, byte(types.StakeAuthTypeStake))
+		var valBuf [32]byte
+		base.Value.FillBytes(valBuf[:])
+		buf = append(buf, valBuf[:]...)
+		var commBuf [4]byte
+		commission := uint32(1000)
+		commBuf[0] = byte(commission >> 24)
+		commBuf[1] = byte(commission >> 16)
+		commBuf[2] = byte(commission >> 8)
+		commBuf[3] = byte(commission)
+		buf = append(buf, commBuf[:]...)
+		nonceBytes := []byte("1700000000")
+		buf = append(buf, byte(len(nonceBytes)>>8), byte(len(nonceBytes)))
+		buf = append(buf, nonceBytes...)
+		legacyHash := types.Keccak256Hash(buf)
+		legacySig, sigErr := priv.Sign(legacyHash[:])
+		if sigErr != nil {
+			t.Fatalf("sign legacy digest: %v", sigErr)
+		}
+		tx := *base
+		tx.Signature = legacySig
+		if err := VerifyTransactionAuthorization(&tx); err == nil {
+			t.Error("GHSA-gfjj invariant broken: legacy v2 digest signature accepted under the v3 rule")
 		} else if err != ErrAuthInvalidSignature {
 			t.Errorf("want ErrAuthInvalidSignature, got %v", err)
 		}
@@ -328,5 +422,77 @@ func TestR38P002_VerifyTransactionAuthorization_OrdinaryTx(t *testing.T) {
 	tx.Value = big.NewInt(2_000_000)
 	if err := VerifyTransactionAuthorization(tx); err == nil {
 		t.Error("R38-P0-02 regression: ordinary tx value tamper not rejected")
+	}
+}
+
+// TestGHSAgfjj_VerifyStakeAuthorizationDigest pins the exported digest
+// helper (the offline-signer verification API) to the v3 rule: it accepts
+// a signature over the full v3 field set and rejects a tampered field and
+// a legacy v2 digest (fail-closed, no mixed verification).
+func TestGHSAgfjj_VerifyStakeAuthorizationDigest(t *testing.T) {
+	chainID := uint64(1668)
+	kp, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate keypair: %v", err)
+	}
+	priv := kp.Private
+	pub, err := priv.PublicKeySafe()
+	if err != nil {
+		t.Fatalf("pub key: %v", err)
+	}
+	from := pub.Address()
+	recipient := types.Address{18: 0x10, 19: 0x01}
+	value := big.NewInt(1_000_000)
+	commission := uint32(1000)
+	nonce := "1700000000"
+	gasPrice := big.NewInt(int64(types.StakeTxCanonicalGasPriceWei))
+	data := types.EncodeStakeAuthData(commission, nonce)
+
+	digest, err := types.ComputeStakeAuthorizationHash(chainID, from, recipient,
+		types.StakeAuthTypeStake, value, commission, nonce,
+		gasPrice, types.StakeTxCanonicalGasLimit, 7, data)
+	if err != nil {
+		t.Fatalf("compute digest: %v", err)
+	}
+	sig, err := priv.Sign(digest[:])
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+
+	// Happy path.
+	ok, err := VerifyStakeAuthorizationDigest(chainID, from, recipient,
+		types.StakeAuthTypeStake, value, commission, nonce,
+		gasPrice, types.StakeTxCanonicalGasLimit, 7, data,
+		pub.Bytes(), sig)
+	if err != nil || !ok {
+		t.Fatalf("GHSA-gfjj: valid v3 digest rejected: ok=%v err=%v", ok, err)
+	}
+
+	// Tampered gas price must fail.
+	ok, _ = VerifyStakeAuthorizationDigest(chainID, from, recipient,
+		types.StakeAuthTypeStake, value, commission, nonce,
+		big.NewInt(500), types.StakeTxCanonicalGasLimit, 7, data,
+		pub.Bytes(), sig)
+	if ok {
+		t.Fatal("GHSA-gfjj: tampered gas price accepted by digest helper")
+	}
+
+	// Tampered account nonce must fail.
+	ok, _ = VerifyStakeAuthorizationDigest(chainID, from, recipient,
+		types.StakeAuthTypeStake, value, commission, nonce,
+		gasPrice, types.StakeTxCanonicalGasLimit, 8, data,
+		pub.Bytes(), sig)
+	if ok {
+		t.Fatal("GHSA-gfjj: tampered account nonce accepted by digest helper")
+	}
+
+	// Tampered data payload must fail.
+	ok, _ = VerifyStakeAuthorizationDigest(chainID, from, recipient,
+		types.StakeAuthTypeStake, value, commission, nonce,
+		gasPrice, types.StakeTxCanonicalGasLimit, 7,
+		append(append([]byte{}, data...), 0x01),
+		pub.Bytes(), sig)
+	if ok {
+		t.Fatal("GHSA-gfjj: tampered data accepted by digest helper")
 	}
 }

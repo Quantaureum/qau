@@ -17,6 +17,7 @@ Mainnet is live and running publicly: the block explorer at https://quantaureum.
 - Signatures: CRYSTALS-Dilithium3 (round-3 parameter set, implemented with cloudflare/circl), a lattice-based signature scheme built on the Module-LWE and Module-SIS problems. The round-3 wire format is not the FIPS 204 ML-DSA-65 format and is not interoperable with it (3,293-byte vs 3,309-byte signatures)
 - Node-to-node channels use CRYSTALS-Kyber768 (round-3 CRYSTALS-Kyber, implemented with circl) — same wire sizes as FIPS 203 ML-KEM-768, but a different shared-secret derivation, and the two are not interoperable
 - Protocol-level authorization accepts no ECDSA, BLS or Ed25519 signature for transactions, blocks, votes or checkpoints. Classical cryptography is not absent from the codebase: the contract layer exposes secp256k1 ecrecover and bn256 precompiles, and RPC endpoints can be served over standard TLS
+- Account derivation from mnemonics has one canonical scheme: Dilithium3 keys from HKDF-SHA256 over the raw mnemonic at `m/44'/1668'/0'/0/0`, address = last 20 bytes of SHA3-256 over the 1952-byte public key. Addresses derived by Ethereum-style keccak schemes cannot be spent from on this chain. See sdks/DERIVATION.md for the normative specification and SDK compliance status
 - Contract path: QASM / QVM is the only supported contract path
 
 ## What is not usable yet
@@ -47,6 +48,7 @@ go test ./node ./consensus ./p2p
 
 - cmd/, node/, consensus/, p2p/, crypto/, rpc/, qvm/, qzkp/, params/: Go node, consensus, cryptography and chain logic
 - benchmark/: benchmark harness
+- sdks/: official SDKs. Go and TypeScript implement the canonical mnemonic derivation; Python, Rust, Java and C++ are fail-closed (they refuse to derive mnemonic keys). See sdks/DERIVATION.md
 - docs/: network and mechanism documentation; historical and draft semantics are preserved and marked as such
 
 ## Governance

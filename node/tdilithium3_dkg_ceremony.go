@@ -250,19 +250,27 @@ func (n *Node) runTDilithium3DKGCeremony(ctx context.Context, activationEpoch ui
 		return nil
 	}
 
-	// R77: if the epoch committee equals the active share's committee minus
-	// one member, run the same-key remove rotation instead of the fresh-key
-	// ceremony. Any other roster shape (growth by one, several-position churn)
-	// falls through to the fresh-key ceremony below; single-member removal is
-	// the only shape whose rotated shares respect the signer's pinning
-	// (spec R77c gates the add shape's signing acceptance).
-	rotated, rotatedKey, rotationErr := n.tryTDilithium3ReshareRemoveRotation(
-		ctx, activationEpoch, rosterEpoch, committee, position,
-		peerForValidator, sign, broadcast, sendPrivate,
-	)
-	if rotated || rotationErr != nil {
-		return rotatedKey, rotationErr
-	}
+	// GHSA-g4gm-xw89-x8gf (Root A): a revocation epoch (the active committee
+	// minus exactly one member) used to be served by the R77 same-key remove
+	// rotation, which folds the leaver's component groups into the survivors
+	// while preserving the family-wide key sum invariant — the group public
+	// key stayed UNCHANGED, so the departed member's old share together with
+	// t-1 other pre-rotation shares remained a live t-of-n signing capability
+	// against every later epoch's seals. A revocation must mint a FRESH group
+	// secret instead: every roster shape, including the single-member removal,
+	// now falls through to the fresh-key ceremony below. The fresh session
+	// binds the new roster digest, the old shares fail the signing engine's
+	// request-key and rho gates against the new key, and the new key becomes
+	// effective through the existing epoch key registration path. The same-key
+	// fold (tryTDilithium3ReshareRemoveRotation) is retired from the epoch
+	// path; see its doc comment before ever re-wiring it.
+	//
+	// Delivery precision (audit H8 P3-1): the forgery capability this fix
+	// removes converges at the re-key registration point. Until the fresh key
+	// is registered for the activation epoch, the previous epoch's key is
+	// still the registered epoch key and the pre-rotation shares remain a
+	// live capability — that pre-registration window is equivalent to the
+	// pre-fix behavior and introduces no new attack surface.
 
 	// The runner owns the encrypted journal. Its session digest keys the journal
 	// directory, so a crash mid-ceremony resumes the same session with the same
@@ -374,6 +382,15 @@ func (n *Node) runTDilithium3DKGCeremony(ctx context.Context, activationEpoch ui
 // rotation whose plan matches runs fully here and any rotation-internal
 // failure is returned as an error because burning a same-key epoch silently
 // into a fresh key would split the finality surface.
+//
+// RETIRED from the epoch path since GHSA-g4gm-xw89-x8gf: the same-key fold
+// preserves the group public key, so a removed member's old share stayed a
+// live t-of-n signing capability against the rotated epoch's seals. A
+// revocation epoch must mint a fresh group secret via the fresh-key ceremony
+// instead, and runTDilithium3DKGCeremony no longer calls this probe. The
+// function is kept only as the driver of the fold machinery exercised by the
+// reshare tests; do NOT re-wire it for member revocation without re-reading
+// that advisory.
 func (n *Node) tryTDilithium3ReshareRemoveRotation(
 	ctx context.Context,
 	activationEpoch uint64,

@@ -59,9 +59,21 @@ func buildSignedStakeTxForP2P(t *testing.T, chainID uint64, nonce int64, senderS
 	amount := new(big.Int).Mul(big.NewInt(40), big.NewInt(1e18)) // 40 QAU
 	stakeNonce := "p2p-stake-regress-1"
 
+	// Data layout = commission(4 BE) || nonceLen(2 BE) || nonce — mirrors
+	// the txData construction in rpc/api.go Stake.
+	nb := []byte(stakeNonce)
+	data := make([]byte, 4+2+len(nb))
+	data[4] = byte(len(nb) >> 8)
+	data[5] = byte(len(nb))
+	copy(data[6:], nb)
+
+	// GHSA-gfjj-g22q-2rq8: the v3 digest binds the gas envelope, the
+	// account nonce and the exact Data payload; sign over exactly the
+	// fields the returned tx carries.
 	digest, err := types.ComputeStakeAuthorizationHash(
 		chainID, from, stakingContract, types.StakeAuthTypeStake,
 		amount, 0, stakeNonce,
+		big.NewInt(1), 100000, senderStateNonce, data,
 	)
 	if err != nil {
 		t.Fatalf("ComputeStakeAuthorizationHash: %v", err)
@@ -70,14 +82,6 @@ func buildSignedStakeTxForP2P(t *testing.T, chainID uint64, nonce int64, senderS
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-
-	// Data layout = commission(4 BE) || nonceLen(2 BE) || nonce — mirrors
-	// the txData construction in rpc/api.go Stake.
-	nb := []byte(stakeNonce)
-	data := make([]byte, 4+2+len(nb))
-	data[4] = byte(len(nb) >> 8)
-	data[5] = byte(len(nb))
-	copy(data[6:], nb)
 
 	return &encoding.Transaction{
 		Type:      encoding.TxTypeStake,

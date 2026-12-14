@@ -3,7 +3,7 @@ package bridge
 
 import (
 	"context"
-	cryptoRand "crypto/rand"
+
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -42,6 +42,15 @@ const (
 // while preventing permanent fund-locking when an operator forgets to
 // retry a stuck lock.
 const defaultLockTimeout = 24 * time.Hour
+
+// maxCreatedAtSkew is how far in the future a caller-supplied lock.CreatedAt
+// may be relative to the server clock before LockAsset rejects it. A small
+// positive skew is tolerated for clock drift between the signer's machine
+// and the bridge server; anything beyond this bound would let the Pending
+// status-entry time (scanStaleLocks uses CreatedAt for Pending) sit
+// arbitrarily far in the future and stall the BRIDGE-R13-H02 24h auto-fail
+// indefinitely, permanently locking the funds in Pending.
+const maxCreatedAtSkew = 5 * time.Minute
 
 type AssetLock struct {
 	ID           string
@@ -100,16 +109,23 @@ type AssetLock struct {
 // it carries MUST derive `lock.Owner`. The signature covers the
 // canonical message:
 //
-//	"QAU-Lock-V1" || uint64(sourceChain) || uint64(targetChain) ||
-//	assetType(uint8) || tokenAddress([20]) || owner([20]) ||
-//	recipient([20]) || amount(32-byte BE) || lockID(var) ||
-//	int64(BE createdAt)
+//	"QAU-Lock-V1" ||
+//	lenStr(sourceChain) || lenStr(targetChain) || lenStr(assetType) ||
+//	tokenAddress([20]) || owner([20]) || recipient([20]) ||
+//	amount(32-byte BE) || lenStr(lockID) || uint64(BE createdAt)
+//
+// where lenStr(s) = uint32(BE len(s)) || s encodes a string field as a
+// length-prefixed UTF-8 byte string (ChainID, AssetType and the lock ID
+// are `type X string` aliases with no canonical numeric form; the length
+// prefix also prevents suffix-field merging). createdAt is the raw int64
+// Unix timestamp rendered as 8-byte big-endian two's complement.
 //
 // The leading constant domain string prevents cross-protocol signature
 // reuse; the remaining fields are all the LockAsset inputs that affect
-// on-chain state. Amount is encoded as a left-padded 32-byte big-endian
-// slice so that the signed message is byte-identical regardless of the
-// caller's big.Int width.
+// on-chain state, except lock.TokenID which is deliberately unsigned (see
+// canonicalLockMessage). Amount is encoded as a left-padded 32-byte
+// big-endian slice so that the signed message is byte-identical regardless
+// of the caller's big.Int width.
 type OwnerAuth struct {
 	PublicKey []byte // Dilithium3 mode3, 1952 bytes
 	Signature []byte // Dilithium3 mode3, 3293 bytes
@@ -213,6 +229,13 @@ type AssetLockManager struct {
 	// closed — admin MUST be bootstrapped first via SetOperatorAdmin.
 	// This mirrors the governanceAddress pattern in ethereum_adapter.go.
 	operatorAdmin types.Address
+	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: global one-time-consumption registry
+	// for burn proofs. A burn tx (chainID, txHash) may justify exactly one
+	// refund across all locks; claims are atomic under the registry's own
+	// mutex and are hydrated from / written through to the bridge's
+	// MessageStore when it implements burnProofConsumptionStore (restart
+	// protection). See burn_proof_registry.go.
+	burnRegistry *burnProofRegistry
 }
 
 // ErrUnauthorizedOperator is returned by RefundFailedLockAuthorized when
@@ -252,7 +275,37 @@ var ErrUnauthorizedOperator = errors.New("unauthorized operator for refund")
 // `types.Address{}` as `initialAdmin` to preserve the historical
 // fail-closed test semantics — see bridge/*_test.go.
 func NewAssetLockManager(bridge *QuantumBridge, initialAdmin types.Address) *AssetLockManager {
-	return &AssetLockManager{
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): arm the internal lifecycle lane on the
+	// bridge. NewAssetLockManager is the ONLY permitted caller of
+	// armInternalLifecycleLane (AST call-graph guard:
+	// TestGHSA_GMM8_InternalLaneCallGraphGuard); a bridge without an
+	// AssetLockManager stays disarmed and rejects every internal-lane
+	// submission (fail-closed).
+	if bridge != nil {
+		bridge.armInternalLifecycleLane()
+	}
+	// GHSA-25c4 (QNT-06) FIX: wire the burn-proof consumption registry to the
+	// bridge's persisted store when it implements the optional
+	// burnProofConsumptionStore extension (BoltMessageStore does). Memory-only
+	// bridges (store == nil, common in tests) run the registry in-memory only.
+	// Production wiring calls QuantumBridge.SetStore BEFORE
+	// NewAssetLockManager (node/node.go initBridge), so hydration below sees
+	// every claim persisted by a previous run.
+	var burnStore burnProofConsumptionStore
+	if bridge != nil && bridge.store != nil {
+		if cs, ok := bridge.store.(burnProofConsumptionStore); ok {
+			burnStore = cs
+		} else if bridge.logger != nil {
+			// R1 (GHSA-25c4) observability: a non-nil store that does not
+			// implement the extension means burn-proof consumption is
+			// in-memory only (lost on restart). Surface it with the same
+			// severity as the hydration-failure warning below.
+			bridge.logger.Warn("bridge message store does not implement the burn-proof consumption extension; burn-proof consumption registry is in-memory only (GHSA-25c4)", map[string]any{
+				"storeType": fmt.Sprintf("%T", bridge.store),
+			})
+		}
+	}
+	alm := &AssetLockManager{
 		bridge:              bridge,
 		locks:               make(map[string]*AssetLock),
 		locksByOwner:        make(map[types.Address][]string),
@@ -262,7 +315,21 @@ func NewAssetLockManager(bridge *QuantumBridge, initialAdmin types.Address) *Ass
 		// R41-BRIDGE-07: trust root injected at construction (fail-closed
 		// when zero). See the doc comment above for the rationale.
 		operatorAdmin: initialAdmin,
+		burnRegistry:  newBurnProofRegistry(burnStore),
 	}
+	// GHSA-25c4 (QNT-06): hydrate persisted claims so a burn tx consumed
+	// before a restart stays consumed after it. Hydration failure is
+	// infra-level (corrupt/unavailable store): log a warning and continue
+	// with the in-memory registry rather than bricking the manager — the
+	// registry still gates all claims for this process lifetime.
+	if burnStore != nil {
+		if err := alm.burnRegistry.hydrate(); err != nil && bridge.logger != nil {
+			bridge.logger.Warn("burn-proof consumption registry hydration failed; continuing in-memory only (GHSA-25c4)", map[string]any{
+				"error": err.Error(),
+			})
+		}
+	}
+	return alm
 }
 
 func (alm *AssetLockManager) IsStopped() bool {
@@ -416,19 +483,21 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 	alm.mu.Lock()
 	defer alm.mu.Unlock()
 
-	// BRIDGE-R15-M (2026-07-22): Generate a cryptographically random lock
-	// ID when the caller does not provide one. Predictable IDs (e.g.,
-	// sequential counters) allowed attackers to pre-compute derived
-	// message IDs ("<lockID>-mint", "<lockID>-burn") and front-run the
-	// bridge. The generated ID has 128 bits of entropy (16 random bytes,
-	// hex-encoded) prefixed with "lock-" for diagnostics. Caller-supplied
-	// IDs are preserved unchanged (backward compatibility).
+	// QNT-08 (GHSA-2g5j-q4cq-xr4j, 2026-12-13) FIX: require a caller-supplied
+	// lock ID. The OwnerAuth signature binds lock.ID and lock.CreatedAt (see
+	// canonicalLockMessage), so the server can no longer generate an ID after
+	// the owner has signed — an ID that does not exist at signing time cannot
+	// be part of the signed body, which is exactly the replay hole QNT-08
+	// closes. Callers MUST supply a non-empty ID and SHOULD use 128 bits of
+	// entropy (e.g. "lock-" + hex(crypto/rand 16B)) to preserve the
+	// BRIDGE-R15-M unpredictability property against derived message-ID
+	// front-running. This supersedes the BRIDGE-R15-M server-side generation
+	// path, which became dead code because the QNT-08 ID/CreatedAt signature
+	// binding (combined with the already-mandatory OwnerAuth gate) leaves no
+	// way for a server-generated ID to match the signed body — not because
+	// OwnerAuth alone obsoleted generation.
 	if lock.ID == "" {
-		var randBytes [16]byte
-		if _, err := cryptoRand.Read(randBytes[:]); err != nil {
-			return fmt.Errorf("failed to generate random lock ID: %w", err)
-		}
-		lock.ID = "lock-" + hex.EncodeToString(randBytes[:])
+		return fmt.Errorf("QNT-08: lock.ID is required — OwnerAuth binds the lock ID, so callers must supply a non-empty high-entropy ID (e.g. \"lock-\" + 16 random bytes)")
 	}
 
 	// R41-BRIDGE-02 (2026-08-03) FIX: Reject caller-supplied lock IDs whose
@@ -453,7 +522,9 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 	}
 
 	lock.Status = LockStatusPending
-	lock.CreatedAt = time.Now().Unix()
+	// QNT-08: lock.CreatedAt is supplied (and signed) by the caller; the
+	// server must not overwrite it or the OwnerAuth signature would no
+	// longer match the stored lock.
 
 	// R41-BRIDGE-03 (2026-08-03) FIX: enforce caller authorization for
 	// LockAsset. Without OwnerAuth any HTTP caller of bridge_api.createLock
@@ -561,9 +632,12 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 //  3. crypto.Verify(PublicKey, canonicalMessage, OwnerAuth.Signature) is
 //     true — i.e. the signature is actually over the canonical message
 //     containing all of source/target/assetType/tokenAddress/owner/
-//     recipient/amount. (lock.ID and lock.CreatedAt are NOT part of the
-//     signed message because LockAsset sets them after the caller has
-//     already prepared the authorization.)
+//     recipient/amount plus lock.ID and lock.CreatedAt. QNT-08
+//     (GHSA-2g5j-q4cq-xr4j): binding the ID and timestamp is what stops a
+//     single authorization from being replayed into unlimited distinct
+//     locks; consequently LockAsset rejects empty IDs (fail closed)
+//     instead of generating one, since the signer must know the ID before
+//     signing.
 //
 // The canonical message uses a fixed domain prefix "QAU-Lock-V1" so the
 // signed digest cannot be replayed against any other protocol surface.
@@ -585,6 +659,26 @@ func verifyLockOwnerAuth(lock *AssetLock) error {
 	if lock.Amount == nil || lock.Amount.Sign() <= 0 {
 		return errors.New("lock amount must be a positive *big.Int")
 	}
+	// QNT-08: the signed body binds lock.ID and lock.CreatedAt, so both must
+	// be present and sane before verification.
+	if lock.ID == "" {
+		return errors.New("lock ID must be non-empty (QNT-08: OwnerAuth signature binds the lock ID)")
+	}
+	if lock.CreatedAt <= 0 {
+		return errors.New("lock CreatedAt must be positive (QNT-08: OwnerAuth signature binds the creation timestamp)")
+	}
+	// Freshness upper bound (QNT-08 R1 audit follow-up): the caller-supplied
+	// CreatedAt is also the Pending status-entry time used by scanStaleLocks
+	// for the BRIDGE-R13-H02 24h auto-fail. A far-future timestamp makes
+	// (now - CreatedAt) deeply negative, so the lock would never be timed
+	// out and funds would stay Pending forever. Fail closed with a
+	// diagnostic message; server clock is authoritative.
+	now := time.Now().Unix()
+	if lock.CreatedAt > now+int64(maxCreatedAtSkew/time.Second) {
+		return fmt.Errorf(
+			"lock CreatedAt %d is too far in the future (server time %d, max allowed skew %s): a far-future timestamp would stall the Pending 24h timeout watcher (R13-H02); check the caller's clock",
+			lock.CreatedAt, now, maxCreatedAtSkew)
+	}
 	msg, err := canonicalLockMessage(lock)
 	if err != nil {
 		return fmt.Errorf("canonical message: %w", err)
@@ -598,13 +692,21 @@ func verifyLockOwnerAuth(lock *AssetLock) error {
 // canonicalLockMessage builds the deterministic byte sequence signed by the
 // lock Owner's Dilithium3 key. See verifyLockOwnerAuth for the scheme.
 //
-// Only fields that the caller fully controls and that are NOT set by
-// LockAsset itself are included. Specifically EXCLUDED:
-//   - lock.ID: the server may overwrite an empty caller-supplied ID with a
-//     128-bit random value (line 366-372), so it cannot be part of a
-//     pre-signed message.
-//   - lock.CreatedAt, lock.Status, lock.LockTxHash, etc.: set by LockAsset
-//     after submission; not part of the signer's intent.
+// Included: every field the caller fully controls — source/target chains,
+// asset type, token address, owner, recipient, amount — plus lock.ID and
+// lock.CreatedAt. The one exception is lock.TokenID: it is NOT part of the
+// signed body. As of QNT-08 the LockAsset / MintAsset BridgeMessage carries
+// only the token address (AssetID), never a TokenID, so TokenID has zero
+// effect on on-chain state today; folding it into the canonical message
+// remains an optional future hardening if TokenID ever becomes
+// state-affecting. QNT-08 (GHSA-2g5j-q4cq-xr4j): the ID and timestamp were
+// originally excluded because the server generated/overwrote them after
+// signing, which let one signature authorize unlimited identical locks;
+// they are now caller-supplied and signature-bound, and LockAsset rejects
+// empty IDs (fail closed) instead of generating them.
+//
+// Still EXCLUDED (set after signing, not part of the signer's intent):
+//   - lock.Status, lock.LockTxHash
 //   - lock.BurnProof, lock.RefundedAt: attached after mint/refund.
 //
 // String-typed fields (SourceChain, TargetChain, AssetType) are encoded
@@ -648,6 +750,15 @@ func canonicalLockMessage(lock *AssetLock) ([]byte, error) {
 	amountBuf := make([]byte, 32)
 	lock.Amount.FillBytes(amountBuf)
 	buf = append(buf, amountBuf...)
+
+	// QNT-08 (GHSA-2g5j-q4cq-xr4j): bind the signature to exactly one lock
+	// instance. lockID uses the same uint32 BE length-prefix encoding as the
+	// other string fields; createdAt is the signer-supplied Unix timestamp
+	// as 8-byte big-endian two's complement (documented OwnerAuth format).
+	appendLenStr(lock.ID)
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], uint64(lock.CreatedAt))
+	buf = append(buf, tsBuf[:]...)
 
 	return buf, nil
 }
@@ -808,9 +919,21 @@ func (alm *AssetLockManager) MintAsset(ctx context.Context, lockID string) error
 		Nonce: atomic.AddUint64(&alm.nonceCounter, 1),
 	}
 
-	// BRIDGE-R10-CRIT-002: route through bridge.SubmitMessage so
-	// validateMessage (including verifyQuantumSignature) is enforced.
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane.
+	// The message is UNSIGNED AT SUBMISSION — the lane's authorization
+	// derives from the lock state machine's pre-gates (status + confirmation
+	// depth + Merkle proof), not from a signature; the lane replaces
+	// verifyQuantumSignature with the strict invariant set (type/ID
+	// whitelist + lock-evidence binding) and full audit/metrics. External
+	// data cannot reach this unexported lane — see the design comment on
+	// submitInternalLifecycleMessage and the AST call-graph guard test.
+	// NOTE (downstream signing): after the lane accepts the message, the
+	// source-adapter submission step (quantaureum_adapter.go SubmitMessage)
+	// may attach the node's own validator-key signature to the stored
+	// message; on a node with no configured validator key that step fails
+	// and the lock is marked Failed — an availability limitation unchanged
+	// by this fix.
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "mint")); err != nil {
 		// BRIDGE-R13-H02: Mark the lock as Failed so RefundFailedLock
 		// can release the stuck source-chain funds. Previously the lock
 		// stayed in Locked status with no refund path — user funds were
@@ -895,7 +1018,9 @@ func (alm *AssetLockManager) BurnAsset(ctx context.Context, lockID string) error
 		Nonce:         atomic.AddUint64(&alm.nonceCounter, 1),
 	}
 
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane
+	// (see the mint call site for the trust-source rationale).
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "burn")); err != nil {
 		// BRIDGE-R13-H02: Mark as Failed with Minted hint so RefundFailedLock
 		// can warn about potential double-spend (wrapped asset still exists
 		// on target chain). Operator must burn the wrapped asset out-of-band
@@ -1030,7 +1155,9 @@ func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, bur
 		Nonce:         atomic.AddUint64(&alm.nonceCounter, 1),
 	}
 
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane
+	// (see the mint call site for the trust-source rationale).
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "unlock")); err != nil {
 		// BRIDGE-R13-H02: Mark as Failed so RefundFailedLock can release
 		// the source-chain funds. The user already burned their wrapped
 		// assets on the target chain (BurnAsset succeeded) — refunding
@@ -1342,8 +1469,11 @@ func (alm *AssetLockManager) markLockFailed(lock *AssetLock, reason string) {
 // the owner. It can ONLY be called on locks in LockStatusFailed.
 //
 // This is the legacy/internal entry point with NO authorization check.
-// It is used by the timeout watcher and unit tests. External callers
-// (RPC, governance) must use RefundFailedLockAuthorized instead.
+// It is used by the authorized wrapper RefundFailedLockAuthorized, by
+// RefundFailedLockWithBurnProof (after the burn-proof checks), and by
+// same-package tests. The timeout watcher does NOT call this method —
+// it only marks stale locks Failed (scanStaleLocks); refunds are
+// operator-driven through the authorized entry points.
 //
 // BRIDGE-R15-CRIT-001 (2026-07-22): renamed from RefundFailedLock to
 // refundFailedLockLegacy. The exported RefundFailedLock is now a wrapper
@@ -1401,10 +1531,12 @@ func (alm *AssetLockManager) refundFailedLockLegacy(ctx context.Context, lockID 
 	// Minted requires a verified BurnProof before the refund may proceed.
 	// Without a burn proof, refunding the source-chain lock would create a
 	// double-spend: the user keeps the wrapped asset on the target chain AND
-	// gets the original asset back on the source chain. The legacy/internal
-	// path (timeout watcher, HandlePendingMessageEviction) does NOT supply a
-	// burn proof, so it is fail-closed for Minted locks. Operators must use
-	// RefundFailedLockWithBurnProof to supply the on-chain burn evidence.
+	// gets the original asset back on the source chain. Neither the timeout
+	// watcher nor HandlePendingMessageEviction performs a refund at all —
+	// they only mark locks Failed — so every refund on this legacy path
+	// arrives via the authorized entry points; without a burn proof
+	// (RefundFailedLockWithBurnProof) the Minted-lock refund below is
+	// fail-closed.
 	// AUDIT N-17 (2026-11-06): the mint evidence must be structural. The old
 	// condition relied solely on the human-readable FailedReason, so any
 	// failure path that rendered the status numerically (notably the timeout
@@ -1429,7 +1561,11 @@ func (alm *AssetLockManager) refundFailedLockLegacy(ctx context.Context, lockID 
 	// trusted validator keys are configured).
 	msg := alm.buildRefundMessage(lock)
 
-	if err := alm.bridge.SubmitMessage(ctx, msg); err != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): submit via the internal lifecycle lane
+	// (see the mint call site for the trust-source rationale). The BRIDGE-H06
+	// burn-proof invariant was already enforced above; the lane re-asserts
+	// it from the evidence snapshot.
+	if err := alm.bridge.submitInternalLifecycleMessage(ctx, msg, lockEvidence(lock, "refund")); err != nil {
 		return fmt.Errorf("failed to submit refund transaction: %w", err)
 	}
 
@@ -1467,8 +1603,10 @@ func (alm *AssetLockManager) refundFailedLockLegacy(ctx context.Context, lockID 
 //   - External callers (RPC, governance) MUST use RefundFailedLockAuthorized,
 //     which enforces the authorizedOperators whitelist and fails closed
 //     when no operators are configured.
-//   - Internal callers (timeout watcher) and same-package tests use the
-//     unexported refundFailedLockLegacy directly.
+//   - The authorized wrappers (RefundFailedLockAuthorized,
+//     RefundFailedLockWithBurnProof) and same-package tests delegate to the
+//     unexported refundFailedLockLegacy; the timeout watcher never refunds —
+//     it only marks stale locks Failed.
 //
 // (Function body intentionally removed — see git history for the original
 // implementation if needed for forensic analysis.)
@@ -1603,6 +1741,16 @@ func (alm *AssetLockManager) IsAuthorizedOperator(addr types.Address) bool {
 // (no proof swapping).
 //
 // BRIDGE-H06 (R30, 2026-07-27): prevents double-spend on Minted locks.
+//
+// GHSA-25c4-j9gm-8pf8 (QNT-06) hardening on top of BRIDGE-H06:
+//   - the burn tx must sit at least the target adapter's configured
+//     confirmation depth below its current head (same
+//     HasSufficientConfirmations mechanism as UnlockAsset), so a burn that
+//     is later reorged out can never have released a refund; and
+//   - the burn tx (chainID, txHash) is consumed GLOBALLY for exactly one
+//     lock via the burn-proof registry (see burn_proof_registry.go): the
+//     same burn tx can never fund refunds for multiple Failed locks, and
+//     the consumption survives restarts when the bridge store is persisted.
 func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, lockID string, caller types.Address, proof *BurnProof) error {
 	// 1. Authorization check (fail-closed when no operators configured).
 	alm.mu.RLock()
@@ -1617,7 +1765,32 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	if proof == nil {
 		return fmt.Errorf("burn proof is required for Minted-status lock refund (BRIDGE-H06)")
 	}
-	if proof.TxHash == "" {
+	// GHSA-25c4 (QNT-06) R1 FIX: derive the canonical tx hash ONCE, before
+	// every downstream gate, so the proof-swapping check, on-chain burn
+	// verification, the confirmation-depth gate, the global consumption
+	// claim and the proof attachment all see the same canonical form. The
+	// adapters treat hex case-insensitively (strings.EqualFold), so without
+	// this a single burn presented as 0xAbC... and then as 0xabc... would
+	// produce two distinct registry keys — each claiming successfully — i.e.
+	// the one-burn-many-refunds double refund again. TrimSpace guards
+	// against whitespace-padded submissions aliasing the same tx under a
+	// third key.
+	//
+	// R2 FIX: the canonical form is kept in a LOCAL variable — the caller's
+	// proof object is NEVER written back. The same *BurnProof pointer may be
+	// shared by concurrent refund attempts (and concurrent reads of the
+	// field), so an in-place mutation here would be an unsynchronized data
+	// race under -race; it would also silently rewrite the caller's object
+	// even when a downstream gate rejects the refund.
+	//
+	// The 0x prefix is deliberately NOT made mandatory: the adapters' RPC
+	// layer already rejects malformed hashes fail-closed at
+	// VerifyBurnTransaction time, and existing callers/tests may present
+	// bare-hex hashes — a prefix requirement would add no security while
+	// breaking those callers. Lowercase is safe for hex hashes (digits and
+	// a-f) and for the non-hex sentinel strings used by test stubs.
+	canonicalTxHash := strings.ToLower(strings.TrimSpace(proof.TxHash))
+	if canonicalTxHash == "" {
 		return fmt.Errorf("burn proof TxHash is required (BRIDGE-H06)")
 	}
 	if proof.Amount == nil || proof.Amount.Sign() <= 0 {
@@ -1676,7 +1849,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// reproduced from BurnProof's struct so the request mirrors exactly
 	// what the caller of RefundFailedLockWithBurnProof attested to.
 	burnReq := &BurnVerificationRequest{
-		TxHash:        proof.TxHash,
+		TxHash:        canonicalTxHash,
 		ChainID:       proof.ChainID,
 		Amount:        proof.Amount,
 		ValidatorAddr: proof.ValidatorAddr,
@@ -1689,7 +1862,36 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		return fmt.Errorf("R38-P1-11: burn verification error: %w", err)
 	}
 	if !verified {
-		return fmt.Errorf("R38-P1-11: burn verification returned false (tx %s is not a valid burn)", proof.TxHash)
+		return fmt.Errorf("R38-P1-11: burn verification returned false (tx %s is not a valid burn)", canonicalTxHash)
+	}
+
+	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: confirmation-depth gate on the burn
+	// transaction, mirroring UnlockAsset in this file. VerifyBurnTransaction
+	// only requires a successful receipt (status=0x1, non-zero block) — a
+	// burn included a single block deep could be reorged out AFTER the
+	// source-chain refund released the locked funds, leaving the wrapped
+	// asset on the target chain AND the refund on the source chain
+	// (double-spend). The burn block must sit at least the target adapter's
+	// configured confirmation depth (confirmationsRequired — the SAME
+	// existing configuration consumed by UnlockAsset's
+	// HasSufficientConfirmations gate; no new constant) below the adapter's
+	// current head before any refund is released. confirmationsRequired <= 0
+	// keeps the existing "no depth required" semantics of
+	// HasSufficientConfirmations.
+	burnBlock, err := adapter.GetTransactionBlockNumber(ctx, canonicalTxHash)
+	if err != nil {
+		return fmt.Errorf("GHSA-25c4: cannot locate burn tx %s on chain %s (fail-closed): %w", canonicalTxHash, proof.ChainID, err)
+	}
+	if burnBlock == 0 {
+		// 0 means "unknown block" — same fail-closed treatment as UnlockAsset.
+		return fmt.Errorf("GHSA-25c4: burn tx %s on chain %s has unknown block number (fail-closed)", canonicalTxHash, proof.ChainID)
+	}
+	burnConfirmed, err := adapter.HasSufficientConfirmations(ctx, burnBlock)
+	if err != nil {
+		return fmt.Errorf("GHSA-25c4: failed to verify burn confirmations for tx %s at block %d on chain %s (fail-closed): %w", canonicalTxHash, burnBlock, proof.ChainID, err)
+	}
+	if !burnConfirmed {
+		return fmt.Errorf("GHSA-25c4: burn tx %s at block %d has insufficient confirmations on chain %s (fail-closed)", canonicalTxHash, burnBlock, proof.ChainID)
 	}
 
 	// 4. Acquire the write lock and validate the proof against the lock.
@@ -1721,8 +1923,11 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// Idempotent retry: if a burn proof is already attached, the new
 	// proof must match it EXACTLY. Any difference is rejected to prevent
 	// proof swapping (e.g., replacing a real burn with a forged one).
+	// GHSA-25c4 ordering note: this swap check MUST run before the global
+	// claim below, so a proof presented in a rejected swapping attempt is
+	// never recorded as consumed — it stays available for its rightful lock.
 	if lock.BurnProof != nil {
-		if lock.BurnProof.TxHash != proof.TxHash ||
+		if lock.BurnProof.TxHash != canonicalTxHash ||
 			lock.BurnProof.ChainID != proof.ChainID ||
 			lock.BurnProof.Amount.Cmp(proof.Amount) != 0 {
 			alm.mu.Unlock()
@@ -1731,12 +1936,32 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		// Same proof — fall through to retry the refund. The lock is
 		// still in Failed status (a previous attempt failed at
 		// SubmitMessage), so we proceed.
-	} else {
+	}
+	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: global one-time consumption of the
+	// burn proof, claimed BEFORE the proof is attached to the lock. The
+	// per-lock idempotency check above only prevents proof swapping on the
+	// SAME lock; without a global registry, one genuine burn tx of amount X
+	// could be attached to many distinct Failed locks of amount X on the
+	// same chain, draining bridge reserves one refund per lock. Claiming
+	// here guarantees: (a) a rejected refund attaches nothing, (b) a proof
+	// rejected by the swap check above is never claimed, and (c) concurrent
+	// refunds of different locks competing for the same burn tx serialize
+	// here (under alm.mu, atomic under the registry mutex) and elect exactly
+	// one winner — the loser is rejected with the consuming lock recorded.
+	// Same-lock retries stay idempotent: the claim belongs to this lock.
+	// Claims are never released — a burn tx presented for a lock stays bound
+	// to it even if the downstream refund submission fails (the operator
+	// retries the SAME lock).
+	if err := alm.burnRegistry.claim(proof.ChainID, canonicalTxHash, lockID, time.Now()); err != nil {
+		alm.mu.Unlock()
+		return err
+	}
+	if lock.BurnProof == nil {
 		// First valid proof — attach it to the lock as an audit trail.
 		// The proof is stored as a deep copy to prevent the caller from
 		// mutating it after attachment.
 		lock.BurnProof = &BurnProof{
-			TxHash:  proof.TxHash,
+			TxHash:  canonicalTxHash,
 			ChainID: proof.ChainID,
 			Amount:  new(big.Int).Set(proof.Amount),
 		}
@@ -1759,10 +1984,14 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 // message silently dropped it from memory while the user's locked assets
 // remained permanently stuck on the source chain — no refund path was
 // triggered. This hook bridges the gap: the bridge registers it via
-// SetPendingEvictionHook, and evictOldMessages invokes it before
-// deleting the PENDING message. The hook is a no-op for non-existent
-// locks (e.g., manual bridge messages without an associated lock) and
-// for locks in non-Pending statuses (the timeout watcher handles those).
+// SetPendingEvictionHook, and evictOldMessages invokes it AFTER deleting
+// the PENDING message (P2-2 deferred-invocation semantics, GHSA-gmm8-xh55-8xj8
+// R1: the hook fires post-unlock so it never runs while q.mu is held; it
+// only needs the ID against this manager's own lock state, so firing after
+// the bridge-side deletion is behaviorally equivalent). The hook is a no-op
+// for non-existent locks (e.g., manual bridge messages without an associated
+// lock) and for locks in non-Pending statuses (the timeout watcher handles
+// those).
 func (alm *AssetLockManager) HandlePendingMessageEviction(lockID string) {
 	if alm.IsStopped() {
 		return
@@ -1784,6 +2013,28 @@ func (alm *AssetLockManager) HandlePendingMessageEviction(lockID string) {
 	// (or RefundFailedLockWithBurnProof if it had reached Minted).
 	reason := fmt.Sprintf("pending message evicted from bridge memory at %s (was Pending)", time.Now().Format(time.RFC3339))
 	alm.markLockFailed(lock, reason)
+}
+
+// lockEvidence builds the plain-data lifecycleLockEvidence snapshot for the
+// given lock and lifecycle kind ("mint"|"burn"|"unlock"|"refund"). The
+// caller MUST hold alm.mu and have validated the lock state already — the
+// evidence attests to exactly the state the message was derived from, and
+// the bridge re-verifies the message against it at submission
+// (GHSA-gmm8-xh55-8xj8 / QNT-04).
+func lockEvidence(lock *AssetLock, kind string) *lifecycleLockEvidence {
+	return &lifecycleLockEvidence{
+		LockID:       lock.ID,
+		Kind:         kind,
+		SourceChain:  lock.SourceChain,
+		TargetChain:  lock.TargetChain,
+		Owner:        lock.Owner,
+		Recipient:    lock.Recipient,
+		Token:        lock.TokenAddress,
+		AssetType:    lock.AssetType,
+		Amount:       lock.Amount,
+		WasMinted:    lock.wasMinted(),
+		HasBurnProof: lock.BurnProof != nil,
+	}
 }
 
 // buildRefundMessage constructs the BridgeMessage that RefundFailedLock

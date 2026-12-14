@@ -58,6 +58,7 @@ The deployed cryptography is lattice-based, using the round-3 formats of the two
 - **CRYSTALS-Dilithium3** (round-3 parameter set, implemented with cloudflare/circl) — digital signatures; the round-3 wire format differs from FIPS 204 ML-DSA-65 (3,293-byte vs 3,309-byte signatures) and the two do not interoperate. The protocol accepts no ECDSA, BLS or Ed25519 signature for transactions, blocks, votes or checkpoints
 - **CRYSTALS-Kyber768** (round-3 CRYSTALS-Kyber, implemented with circl) — key encapsulation for encrypted P2P channels; same wire sizes as FIPS 203 ML-KEM-768 but a different shared-secret derivation, and not interoperable with it
 - **GM-QTD** (Gaussian-masked Quantaureum Threshold Dilithium) — an opt-in, experimental seal path that can add a single Dilithium3 signature under a threshold group key, produced by an in-house multi-party protocol that has not been independently audited
+- **Account derivation is single-scheme**: mnemonic-derived accounts use Dilithium3 keys from HKDF-SHA256 over the raw mnemonic at `m/44'/1668'/0'/0/0`, and the address is the last 20 bytes of SHA3-256 over the 1952-byte public key (normative spec: `sdks/DERIVATION.md`). Addresses produced by Ethereum-style keccak derivation have no Dilithium3 key behind them and can never be spent from; the secp256k1-based SDKs therefore fail closed instead of deriving mnemonic keys
 
 ### Threshold Signatures (TSS)
 

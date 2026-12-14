@@ -2,7 +2,12 @@
 // sign_stake signs the canonical stake/unstake authorization digest using a
 // validator keystore key.
 //
-// Usage: sign_stake <key_file> <password_file> <address> <amount_wei> [method] [chain_id] [commission]
+// Usage: sign_stake <key_file> <password_file> <address> <amount_wei> <account_nonce> [method] [chain_id] [commission]
+//
+// account_nonce is the sender's committed account nonce (the value
+// returned by eth_getTransactionCount <address> latest); the v3
+// authorization hash binds it, so it must match the nonce the node will
+// put in the transaction.
 //
 // method defaults to "stake"; use "unstake" for qau_unstake signatures.
 // chain_id defaults to 1668 (mainnet); commission defaults to 0 and is
@@ -13,9 +18,15 @@
 // (R38-P0-02), and the nonce embeds a deadline in the
 // "<unixDeadline>:<random>" format ParseAuthNonceDeadline requires.
 //
+// GHSA-gfjj-g22q-2rq8: the v3 digest additionally binds the canonical gas
+// envelope (types.StakeTxCanonicalGasPriceWei / StakeTxCanonicalGasLimit —
+// the exact values the RPC producer puts in the tx) and the exact
+// canonical Data payload (types.EncodeStakeAuthData).
+//
 // Outputs JSON: {"nonce":"...","signature":"...","pubkey":"...",
 // "address":"...","amount":"...","method":"...","chainId":...,
-// "commission":...,"recipient":"...","deadline":...}
+// "commission":...,"recipient":"...","deadline":...,
+// "accountNonce":...}
 package main
 
 import (
@@ -39,8 +50,8 @@ const (
 )
 
 func main() {
-	if len(os.Args) < 5 {
-		fmt.Fprintf(os.Stderr, "Usage: sign_stake <key_file> <password_file> <address> <amount_wei> [method] [chain_id] [commission]\n")
+	if len(os.Args) < 6 {
+		fmt.Fprintf(os.Stderr, "Usage: sign_stake <key_file> <password_file> <address> <amount_wei> <account_nonce> [method] [chain_id] [commission]\n")
 		os.Exit(1)
 	}
 
@@ -48,28 +59,34 @@ func main() {
 	pwdFile := os.Args[2]
 	address := os.Args[3]
 	amountStr := os.Args[4]
+	// GHSA-gfjj-g22q-2rq8: the account nonce is bound into the v3 digest.
+	accountNonce, err := strconv.ParseUint(os.Args[5], 10, 64)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid account_nonce: %q\n", os.Args[5])
+		os.Exit(1)
+	}
 	method := "stake"
-	if len(os.Args) >= 6 {
-		method = os.Args[5]
+	if len(os.Args) >= 7 {
+		method = os.Args[6]
 		if method != "stake" && method != "unstake" {
 			fmt.Fprintf(os.Stderr, "invalid method: %s (must be stake or unstake)\n", method)
 			os.Exit(1)
 		}
 	}
 	chainID := uint64(defaultChainID)
-	if len(os.Args) >= 7 {
-		id, err := strconv.ParseUint(os.Args[6], 10, 64)
+	if len(os.Args) >= 8 {
+		id, err := strconv.ParseUint(os.Args[7], 10, 64)
 		if err != nil || id == 0 {
-			fmt.Fprintf(os.Stderr, "invalid chain_id: %q\n", os.Args[6])
+			fmt.Fprintf(os.Stderr, "invalid chain_id: %q\n", os.Args[7])
 			os.Exit(1)
 		}
 		chainID = id
 	}
 	var commission uint32
-	if len(os.Args) >= 8 {
-		c, err := strconv.ParseUint(os.Args[7], 10, 32)
+	if len(os.Args) >= 9 {
+		c, err := strconv.ParseUint(os.Args[8], 10, 32)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "invalid commission: %q\n", os.Args[7])
+			fmt.Fprintf(os.Stderr, "invalid commission: %q\n", os.Args[8])
 			os.Exit(1)
 		}
 		commission = uint32(c)
@@ -139,8 +156,14 @@ func main() {
 		commission = 0
 	}
 
+	// GHSA-gfjj-g22q-2rq8: bind the canonical gas envelope, the caller
+	// supplied account nonce and the canonical Data payload into the v3
+	// digest.
+	gasPrice := big.NewInt(int64(types.StakeTxCanonicalGasPriceWei))
+	authData := types.EncodeStakeAuthData(commission, nonce)
 	canonical, err := types.ComputeStakeAuthorizationHash(
 		chainID, from, recipient, authType, amount, commission, nonce,
+		gasPrice, types.StakeTxCanonicalGasLimit, accountNonce, authData,
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to compute canonical stake digest: %v\n", err)
@@ -154,16 +177,17 @@ func main() {
 	}
 
 	result := map[string]any{
-		"nonce":      nonce,
-		"signature":  hex.EncodeToString(signature),
-		"pubkey":     hex.EncodeToString(privateKey.PublicKeyBytes()),
-		"address":    from.ToHexAddress(),
-		"amount":     amount.String(),
-		"method":     method,
-		"chainId":    chainID,
-		"commission": commission,
-		"recipient":  recipient.ToHexAddress(),
-		"deadline":   deadline.Unix(),
+		"nonce":        nonce,
+		"signature":    hex.EncodeToString(signature),
+		"pubkey":       hex.EncodeToString(privateKey.PublicKeyBytes()),
+		"address":      from.ToHexAddress(),
+		"amount":       amount.String(),
+		"method":       method,
+		"chainId":      chainID,
+		"commission":   commission,
+		"recipient":    recipient.ToHexAddress(),
+		"deadline":     deadline.Unix(),
+		"accountNonce": accountNonce,
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to write output: %v\n", err)

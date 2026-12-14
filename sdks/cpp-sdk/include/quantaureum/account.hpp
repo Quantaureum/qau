@@ -63,12 +63,18 @@ public:
     static Account fromPrivateKeyHex(const std::string& hex);
 
     /**
-     * @brief Create account from BIP-39 mnemonic phrase
-     * @param mnemonic Space-separated mnemonic words
-     * @param path Derivation path (default: m/44'/60'/0'/0/0)
+     * @brief Fail-closed: mnemonic-based account creation is not supported
+     *
+     * The canonical Quantaureum mnemonic derivation is Dilithium3-based
+     * (HKDF-SHA256 over the raw mnemonic at m/44'/1668'/0'/0/0), which this
+     * secp256k1 SDK cannot reproduce. This method always throws.
+     *
+     * @param mnemonic Accepted for API compatibility; not used
+     * @param path Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static Account fromMnemonic(const std::string& mnemonic,
-                                const std::string& path = "m/44'/60'/0'/0/0");
+                                const std::string& path = "m/44'/1668'/0'/0/0");
 
     /**
      * @brief Generate a new BIP-39 mnemonic phrase
@@ -100,6 +106,8 @@ public:
 
     /**
      * @brief Get the mnemonic if account was created from one
+     *
+     * Always returns std::nullopt while mnemonic derivation is fail-closed.
      */
     std::optional<std::string> getMnemonic() const;
 
