@@ -155,6 +155,21 @@ const (
 	MessageStatusPending BridgeMessageStatus = "PENDING"
 	// MessageStatusVerified indicates the message has been verified
 	MessageStatusVerified BridgeMessageStatus = "VERIFIED"
+	// MessageStatusExecuting indicates the message execution has been
+	// dispatched to the target adapter and is in flight. GHSA-w3wp-c3p7-qvpj
+	// (QNT-09) FIX: the VERIFIED retry path previously dispatched
+	// adapter.ExecuteMessage while the message stayed VERIFIED, so two
+	// overlapping retry passes (poll tick + unpause wakeup) could each pass
+	// the status re-check and execute the same message concurrently. An
+	// in-flight message now leaves VERIFIED before dispatch; any concurrent
+	// pass observes the non-VERIFIED status and skips. EXECUTING is a
+	// non-terminal in-flight state: it resolves to EXECUTED on success,
+	// FAILED on terminal failure (attempts >= MaxRetries), or back to
+	// VERIFIED on a retriable failure (preserving the existing retry
+	// semantics). It is never swept/evicted (non-terminal) and on restart
+	// it is reverted to VERIFIED (see the restore path), matching the
+	// pre-existing crash window of the main path.
+	MessageStatusExecuting BridgeMessageStatus = "EXECUTING"
 	// MessageStatusExecuted indicates the message has been executed
 	MessageStatusExecuted BridgeMessageStatus = "EXECUTED"
 	// MessageStatusFailed indicates the message execution failed
@@ -1556,6 +1571,7 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 	for _, status := range []BridgeMessageStatus{
 		MessageStatusPending,
 		MessageStatusVerified,
+		MessageStatusExecuting,
 		MessageStatusExecuted,
 		MessageStatusFailed,
 		MessageStatusExpired,
@@ -1602,6 +1618,7 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 		nonTerminalStatuses := []BridgeMessageStatus{
 			MessageStatusPending,
 			MessageStatusVerified,
+			MessageStatusExecuting,
 			MessageStatusExecuted,
 			MessageStatusFailed,
 			MessageStatusExpired,
@@ -1638,16 +1655,40 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 					q.highestUsedNonce[nk] = msg.Nonce
 				}
 
+				// GHSA-w3wp-c3p7-qvpj (QNT-09) FIX: a persisted EXECUTING record
+				// means execution was dispatched but the process died before the
+				// outcome (EXECUTED / FAILED / VERIFIED) was durably recorded.
+				// Revert it to VERIFIED so the message re-enters the normal retry
+				// pipeline. This deliberately matches the pre-existing crash
+				// window of the main path: ProcessMessage persists VERIFIED
+				// before calling adapter.ExecuteMessage, so a crash mid-execution
+				// already restored as VERIFIED and re-dispatched. Reverting keeps
+				// liveness (MaxRetries bounds the loop) without widening the
+				// baseline exposure. If the durable revert fails (store I/O
+				// error), the retry path's VERIFIED→EXECUTING CAS will keep
+				// failing against the stale EXECUTING record and the message
+				// will NOT execute (fail-closed, diagnosable via the log below).
+				restoreStatus := status
+				if status == MessageStatusExecuting {
+					msg.Status = MessageStatusVerified
+					restoreStatus = MessageStatusVerified
+					if err := q.store.UpdateMessageStatus(ctx, msg.ID, MessageStatusExecuting, MessageStatusVerified); err != nil {
+						q.logger.Warn("bridge: failed to revert EXECUTING message to VERIFIED on restore; message stays durable-EXECUTING and will not be re-executed (fail-closed)",
+							map[string]any{"message_id": msg.ID, "error": err.Error()})
+					}
+				}
+
 				// BRIDGE-H02 FIX (R30, 2026-07-27): restore PENDING, VERIFIED,
 				// and FAILED messages to the in-memory cache so processMessagesLoop
 				// and processPendingBatch can find them after restart. Previously
 				// only VERIFIED was restored, leaving PENDING and FAILED messages
 				// permanently stuck (nonces consumed but in no processing queue).
 				// Terminal statuses (EXECUTED, EXPIRED) are NOT restored — they
-				// require no further processing.
-				if status == MessageStatusPending || status == MessageStatusVerified || status == MessageStatusFailed {
+				// require no further processing. EXECUTING is restored as
+				// VERIFIED via the revert above (GHSA-w3wp-c3p7-qvpj).
+				if restoreStatus == MessageStatusPending || restoreStatus == MessageStatusVerified || restoreStatus == MessageStatusFailed {
 					q.messages[msg.ID] = msg
-					q.ensureStatusMap(status)[msg.ID] = true
+					q.ensureStatusMap(restoreStatus)[msg.ID] = true
 					// R10-BR-002 FIX: Lazy-init inner per-chain maps, matching
 					// the pattern in SubmitMessage (lines 627-634). Without this,
 					// writing to a nil inner map panics on bridge restart.
@@ -2592,7 +2633,7 @@ func (q *QuantumBridge) sweepMessages() {
 	}
 	// Collect terminal messages first, then sort by timestamp ascending so
 	// we evict the oldest terminal messages first. In-progress messages
-	// (PENDING / VERIFIED) are kept regardless of count.
+	// (PENDING / VERIFIED / EXECUTING) are kept regardless of count.
 	type termEntry struct {
 		id        string
 		timestamp int64
@@ -3477,17 +3518,24 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			q.mu.Unlock()
 
 			msgMu.Lock()
-			q.mu.RLock()
-			if msg.Status != MessageStatusVerified {
-				q.mu.RUnlock()
+
+			// GHSA-w3wp-c3p7-qvpj (QNT-09) FIX: re-check the LIVE message
+			// status instead of the loop's snapshot copy. GetMessagesByStatus
+			// returns deep copies, so the copy can still read VERIFIED while
+			// the internal message has moved on; reading q.messages under
+			// msgMu + q.mu makes the check authoritative.
+			q.mu.Lock()
+			liveMsg, liveExists := q.messages[msg.ID]
+			if !liveExists || liveMsg.Status != MessageStatusVerified {
+				q.mu.Unlock()
 				msgMu.Unlock()
 				continue
 			}
-			q.mu.RUnlock()
+			q.mu.Unlock()
 
 			adapter, adapterExists := q.adapters[msg.TargetChain]
-			msgMu.Unlock()
 			if !adapterExists {
+				msgMu.Unlock()
 				continue
 			}
 
@@ -3505,6 +3553,12 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			// signatures were cleared or never met threshold. Skip (don't
 			// execute) if the count no longer holds; the retry loop will
 			// keep retrying until the count is met or MaxRetries is hit.
+			// GHSA-w3wp-c3p7-qvpj (QNT-09): the check now runs under msgMu so
+			// the quorum decision, the VERIFIED→EXECUTING transition and the
+			// dispatch form one serialized step per message. The call into
+			// the signature aggregator still happens WITHOUT q.mu held (the
+			// aggregator owns its own locking; never call into
+			// validatorNetwork while holding q.mu).
 			q.mu.RLock()
 			vnRetry := q.validatorNetwork
 			q.mu.RUnlock()
@@ -3518,19 +3572,34 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 					q.retryAttempts[msg.ID]++
 					q.lastRetryTime[msg.ID] = time.Now()
 					if q.retryAttempts[msg.ID] >= q.config.MaxRetries {
-						oldStatus := msg.Status
+						oldStatus := liveMsg.Status
+						liveMsg.Status = MessageStatusFailed
 						msg.Status = MessageStatusFailed
 						if internalMsg, ok := q.messages[msg.ID]; ok {
 							internalMsg.Status = MessageStatusFailed
 						}
 						delete(q.messagesByStatus[oldStatus], msg.ID)
 						q.ensureStatusMap(MessageStatusFailed)[msg.ID] = true
+						// GHSA-w3wp-c3p7-qvpj (QNT-09): persist the terminal
+						// transition. This branch previously updated memory
+						// only, leaving the durable record VERIFIED (after a
+						// restart the message would re-enter the retry
+						// pipeline instead of staying FAILED).
+						if q.store != nil {
+							if err := q.store.UpdateMessageStatus(q.ctx, msg.ID, oldStatus, MessageStatusFailed); err != nil {
+								q.logger.Error("failed to persist message status to FAILED (quorum lost)", map[string]any{
+									"message_id": msg.ID,
+									"error":      err.Error(),
+								})
+							}
+						}
 						// R43-BRIDGE-MSG-01 FIX (2026-08-03): a terminal
 						// transition (FAILED) just occurred; sweep terminal
 						// messages if over the cap. We hold q.mu (write lock).
 						q.sweepMessages()
 					}
 					q.mu.Unlock()
+					msgMu.Unlock()
 					q.logger.Warn("VERIFIED message retry skipped: quorum no longer holds", map[string]any{
 						"messageID":   msg.ID,
 						"targetChain": string(msg.TargetChain),
@@ -3539,11 +3608,68 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 				}
 			}
 
+			// Acquire the concurrency slot BEFORE the EXECUTING transition so
+			// a ctx cancellation at this select leaves the message VERIFIED
+			// (same shutdown posture as before the QNT-09 fix).
 			select {
 			case sem <- struct{}{}:
 			case <-q.ctx.Done():
+				msgMu.Unlock()
 				return
 			}
+
+			// GHSA-w3wp-c3p7-qvpj (QNT-09) FIX: atomically move the message
+			// out of VERIFIED (VERIFIED → EXECUTING) BEFORE dispatching the
+			// execution goroutine. Previously the status stayed VERIFIED
+			// until the goroutine completed, so the next retry pass (poll
+			// tick or unpause wakeup) re-snapshot the same message, passed
+			// the same status re-check and dispatched a SECOND concurrent
+			// adapter.ExecuteMessage. With the transition performed under
+			// msgMu + q.mu, any concurrent pass observes the non-VERIFIED
+			// status and skips — the retry path is exactly-once per message.
+			//
+			// The store write below is a CAS (UpdateMessageStatus matches
+			// oldStatus) and runs BEFORE dispatch: if it fails, the in-memory
+			// transition is rolled back and the message is NOT executed
+			// (fail-closed) but stays VERIFIED and retryable — no dead zone.
+			q.mu.Lock()
+			if liveMsg.Status != MessageStatusVerified {
+				// Defensive re-check. Nothing else can move an in-progress
+				// message while msgMu is held (the only other dispatch paths
+				// serialize on the same msgMu), but fail closed on surprise.
+				q.mu.Unlock()
+				msgMu.Unlock()
+				<-sem
+				continue
+			}
+			liveMsg.Status = MessageStatusExecuting
+			msg.Status = MessageStatusExecuting
+			delete(q.messagesByStatus[MessageStatusVerified], msg.ID)
+			q.ensureStatusMap(MessageStatusExecuting)[msg.ID] = true
+			q.mu.Unlock()
+
+			if q.store != nil {
+				if err := q.store.UpdateMessageStatus(q.ctx, msg.ID, MessageStatusVerified, MessageStatusExecuting); err != nil {
+					// Roll back the in-memory transition and skip dispatch.
+					q.mu.Lock()
+					if internalMsg, ok := q.messages[msg.ID]; ok && internalMsg.Status == MessageStatusExecuting {
+						internalMsg.Status = MessageStatusVerified
+						delete(q.messagesByStatus[MessageStatusExecuting], msg.ID)
+						q.ensureStatusMap(MessageStatusVerified)[msg.ID] = true
+					}
+					msg.Status = MessageStatusVerified
+					q.mu.Unlock()
+					msgMu.Unlock()
+					<-sem
+					q.logger.Error("VERIFIED message retry skipped: failed to persist EXECUTING transition (fail-closed; message stays VERIFIED and retryable)", map[string]any{
+						"message_id": msg.ID,
+						"error":      err.Error(),
+					})
+					continue
+				}
+			}
+
+			msgMu.Unlock()
 			go func(msg *BridgeMessage) {
 				defer func() {
 					<-sem
@@ -3563,9 +3689,14 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 				if execErr != nil || !success {
 					q.retryAttempts[msg.ID]++
 					q.lastRetryTime[msg.ID] = time.Now()
+					// GHSA-w3wp-c3p7-qvpj (QNT-09): the message was moved to
+					// EXECUTING before dispatch; resolve the in-flight state
+					// here on BOTH terminal and retriable failures. Before the
+					// fix the message simply stayed VERIFIED on a retriable
+					// failure, so restoring VERIFIED preserves that semantics.
+					oldStatus := msg.Status
 					if q.retryAttempts[msg.ID] >= q.config.MaxRetries {
 						// Transition to FAILED
-						oldStatus := msg.Status
 						msg.Status = MessageStatusFailed
 						if internalMsg, ok := q.messages[msg.ID]; ok {
 							internalMsg.Status = MessageStatusFailed
@@ -3577,6 +3708,23 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 							// P3-3 (2026-07-15): structured log replaces log.Printf.
 							if err := q.store.UpdateMessageStatus(q.ctx, msg.ID, oldStatus, MessageStatusFailed); err != nil {
 								q.logger.Error("failed to update message status to FAILED", map[string]any{
+									"message_id": msg.ID,
+									"error":      err.Error(),
+								})
+							}
+						}
+					} else {
+						// Retriable failure: EXECUTING → VERIFIED so the next
+						// retry pass (backoff-gated) can pick the message up.
+						msg.Status = MessageStatusVerified
+						if internalMsg, ok := q.messages[msg.ID]; ok {
+							internalMsg.Status = MessageStatusVerified
+						}
+						delete(q.messagesByStatus[oldStatus], msg.ID)
+						q.ensureStatusMap(MessageStatusVerified)[msg.ID] = true
+						if q.store != nil {
+							if err := q.store.UpdateMessageStatus(q.ctx, msg.ID, oldStatus, MessageStatusVerified); err != nil {
+								q.logger.Error("failed to restore message status to VERIFIED after failed execution", map[string]any{
 									"message_id": msg.ID,
 									"error":      err.Error(),
 								})
