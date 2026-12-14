@@ -2278,6 +2278,16 @@ func (bp *BlockProducer) processEpochBoundary(slot uint64) {
 			if vs != nil {
 				census, proposers = consensus.CanonicalizeCensusIndices(epoch, vs.Validators(), census, proposers)
 			}
+			// GHSA-vgrq-2x72-7m5h (QNT-01): the settlement verifier (syncer +
+			// boot replay) rejects any census entry whose Dilithium3 signature
+			// does not verify against the chain-reconstructed signed payload.
+			// Run the SAME predicate here (FilterVerifiableCensus shares the
+			// per-entry constructor with VerifyAttestationCensus) so an honest
+			// proposer only embeds entries the whole network will accept;
+			// unverifiable entries are dropped at build time instead of
+			// poisoning the boundary block. Below the CENSUS-VERIFY activation
+			// epoch this is a no-op.
+			census, proposers = bp.qpos.FilterVerifiableCensus(epoch, census, proposers)
 			bp.mu.Lock()
 			if bp.epochCensus == nil {
 				bp.epochCensus = make(map[uint64][]byte)
@@ -3194,7 +3204,22 @@ func (bp *BlockProducer) buildBlock(
 			var rewards *consensus.EpochRewards
 			if len(epochCensusBytes) > 0 {
 				if atts, prop, err := consensus.DeserializeAttestationCensus(epochCensusBytes); err == nil {
-					rewards = bp.qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
+					// GHSA-vgrq-2x72-7m5h (QNT-01): the proposer must settle
+					// its own boundary block from a census the whole network
+					// will verify. If the cached census fails the settlement
+					// verifier (e.g. a validator-registry change inside the
+					// boundary block's own transactions altered key
+					// resolution), embed NO census and apply ZERO rewards —
+					// verifiers reproduce that verdict exactly (empty census
+					// frame → zero rewards), so the block stays consistent.
+					// Fail-closed: an unverifiable census never pays.
+					if err := bp.qpos.VerifyAttestationCensus(prevEpoch, atts, prop); err != nil {
+						bpLog.Error("Epoch %d census failed self-verification — embedding no census and applying zero rewards: %v",
+							prevEpoch, err)
+						epochCensusBytes = nil
+					} else {
+						rewards = bp.qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
+					}
 				} else {
 					bpLog.Warn("Failed to deserialize epoch %d census for reward computation: %v (applying zero rewards)",
 						prevEpoch, err)

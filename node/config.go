@@ -235,6 +235,31 @@ type Config struct {
 	// forks the chain at the activation epoch. See
 	// consensus/epoch_rewards_census.go.
 	EpochRewardsCensusPropStrictActivationEpoch uint64 `json:"epochRewardsCensusPropStrictActivationEpoch,omitempty"`
+	// EpochRewardsCensusVerifyActivationEpoch is the first epoch whose
+	// epoch-boundary attestation census is signature-verified before
+	// settlement (GHSA-vgrq-2x72-7m5h fix, CENSUS-VERIFY): every census entry
+	// must carry a Dilithium3 signature that verifies against the
+	// chain-reconstructed signed payload (Source.Root / Target.Root /
+	// KeyVersion are rebuilt from consensus state; see
+	// consensus/epoch_rewards_census.go). At or after the activation epoch a
+	// census that fails verification rejects the block (syncer + boot replay)
+	// and the producer drops unverifiable entries at build time. 0 / unset =
+	// disabled for EVERY epoch — required so that from-zero replay of chain
+	// history reproduces the canonical state roots (historical censuses embed
+	// attestations signed under retired signing formats this verifier cannot
+	// re-check). Arm it only at a coordinated network upgrade: set it to a
+	// FUTURE epoch (above the current tip) and use the SAME value on every
+	// node — a divergent value changes block validity at the activation
+	// boundary and forks the chain.
+	//
+	// Arming precondition: epochRewardsCanonicalOrderActivationEpoch must be
+	// armed at an epoch <= this value. Below the canonical-order activation
+	// the verifier resolves census indices through the node-local live
+	// insertion order (M4-F4 divergence), so verification verdicts could
+	// differ across honest nodes; Config.Validate rejects a census-verify
+	// epoch that is armed but strictly earlier than the canonical-order
+	// epoch.
+	EpochRewardsCensusVerifyActivationEpoch uint64 `json:"epochRewardsCensusVerifyActivationEpoch,omitempty"`
 	// ProposerRootSelfCheckActivationEpoch is the first epoch in which the
 	// block producer refuses to sign an empty non-boundary block whose
 	// computed state root differs from the parent header's root: an identity
@@ -1309,6 +1334,36 @@ func (c *Config) Validate() error {
 		*v != 0 && *v != 1 && *v != qtdLocalAllSharesActivationPermanentOff {
 		return fmt.Errorf("qtdLocalAllSharesActivation must be 0 (rollback), 1 (armed), or %d (permanent off), got %d",
 			qtdLocalAllSharesActivationPermanentOff, *v)
+	}
+
+	// CENSUS-VERIFY (GHSA-vgrq-2x72-7m5h) activation cross-check: census
+	// signature verification resolves census indices through
+	// CanonicalRewardValidators, which uses the ADDRESS-SORTED canonical
+	// validator order only for epochs at or after
+	// EpochRewardsCanonicalOrderActivationEpoch and falls back to the LIVE
+	// insertion order below it. The live insertion order is node-local
+	// history (M4-F4): two honest nodes with divergent staking-event
+	// histories resolve the same census index to DIFFERENT validators, so a
+	// census-verify activation that lands BEFORE the canonical-order
+	// activation would verify signatures against node-local key domains and
+	// split the network exactly at the verification boundary. Fail config
+	// validation when the census-verify epoch is armed but strictly earlier
+	// than the canonical-order epoch. Arming census verification while the
+	// canonical-order gate stays 0 (permanently disabled) is not rejected
+	// here — the ordering constraint is vacuous — but operators MUST
+	// understand that verification then resolves through the live insertion
+	// order and inherits the M4-F4 divergence risk; the canonical-order gate
+	// should be armed at or before the census-verify epoch.
+	if c.EpochRewardsCensusVerifyActivationEpoch != 0 &&
+		c.EpochRewardsCanonicalOrderActivationEpoch != 0 &&
+		c.EpochRewardsCensusVerifyActivationEpoch < c.EpochRewardsCanonicalOrderActivationEpoch {
+		return fmt.Errorf(
+			"epochRewardsCensusVerifyActivationEpoch (%d) must not be earlier than "+
+				"epochRewardsCanonicalOrderActivationEpoch (%d): below the canonical-order "+
+				"activation the census verifier resolves validator indices through the node-local "+
+				"live insertion order (M4-F4 divergence), so verification verdicts would differ "+
+				"across honest nodes and fork the chain at the verification boundary",
+			c.EpochRewardsCensusVerifyActivationEpoch, c.EpochRewardsCanonicalOrderActivationEpoch)
 	}
 
 	if c.DataDir == "" {
