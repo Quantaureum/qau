@@ -71,8 +71,14 @@
 .CODE
 code_start:
     // ===== function dispatcher =====
-    CALLDATASIZE
+    // QVM LT pops a=top, b=second and returns a < b, so push 4 BEFORE
+    // CALLDATASIZE to compute calldatasize < 4 (same pattern as the other
+    // QASM contracts). The previous CALLDATASIZE-first order computed
+    // 4 < calldatasize and sent every call longer than 4 bytes (all
+    // non-trivial calldata: recordFinalizedBatch, processWithdrawal) straight
+    // to STOP without executing the handler.
     PUSH1 0x04
+    CALLDATASIZE
     LT
     ISZERO
     JUMPI @dispatch
@@ -244,7 +250,18 @@ fn_processWithdrawal:
     PUSH1 0xa0              // [batchIndex, 160]
     SHL                     // SHL(shift=160, value=batchIndex) = batchIndex << 160
     PUSH1 0x04              // [batchIndex<<160, offset=4]
-    CALLDATALOAD            // [batchIndex<<160, withdrawer]
+    CALLDATALOAD            // [batchIndex<<160, withdrawer word]
+    // The withdrawer calldata word must be canonical (upper 12 bytes zero).
+    // The leaf hash and the CALL recipient use only the low 20 bytes, while
+    // the dsKey below is OR-ed with the full 32-byte word: a non-canonical
+    // high prefix yields a different dsKey for the same leaf/address and
+    // lets the same Merkle proof be replayed to drain the bridge liquidity.
+    DUP1                    // [batchIndex<<160, withdrawer, withdrawer]
+    PUSH1 0xa0              // [batchIndex<<160, withdrawer, withdrawer, 160]
+    SHR                     // SHR(shift=160, value=withdrawer) = withdrawer >> 160
+    ISZERO                  // high 12 bytes zero?
+    ISZERO                  // high 12 bytes non-zero?
+    JUMPI @withdrawer_not_canonical
     OR                      // OR(a=withdrawer, b=batchIndex<<160) = dsKey
 
     //   check whether dsKey is already marked
@@ -310,7 +327,9 @@ fn_processWithdrawal:
     STATICCALL              // [dsKey, success]
     ISZERO                  // [dsKey, failed]
     JUMPI @leaf_hash_failed
-    POP                     // [dsKey]
+    // JUMPI consumes both the destination and the ISZERO flag, so the stack
+    // already holds [dsKey] here. (The former trailing POP popped dsKey
+    // itself and drove every later Merkle iteration into stack underflow.)
     //   mem[0x00:0x20] = leafHash (= initial currentHash, entering the Merkle loop)
     // Stack: [dsKey]
 
@@ -467,7 +486,9 @@ merkle_hash:
     //   check whether STATICCALL succeeded
     ISZERO                  // [dsKey, failed]
     JUMPI @hash_failed
-    POP                     // [dsKey] (drop success=1)
+    // JUMPI consumed the ISZERO flag together with the destination; the
+    // stack already holds [dsKey] (the old POP dropped dsKey and caused
+    // the next iteration's STATICCALL/ISZERO to underflow).
 
     //   copy the result to mem[0x00] (the new currentHash)
     PUSH1 0x80
@@ -576,6 +597,10 @@ batch_not_finalized:
     REVERT
 
 already_processed:
+    JUMPDEST
+    REVERT
+
+withdrawer_not_canonical:
     JUMPDEST
     REVERT
 

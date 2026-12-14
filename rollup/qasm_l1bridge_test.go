@@ -13,6 +13,9 @@ import (
 // W-P1-6 Phase 4 (2026-07-14)
 // BRDG-R5-02 (2026-07-16): Updated bytecode length from 436 to 472 after
 // adding in-contract leafHash computation (SHA256(withdrawer||amount||txIndex)).
+// 2026-12-15 audit: 482 bytes after fixing the dispatcher operand order,
+// removing the two stray POPs after JUMPI, and adding the canonical
+// withdrawer-word check (contracts/L1Bridge.qasm).
 func TestL1BridgeBytecodeValid(t *testing.T) {
 	// R8-OBS-3 (2026-07-18): L1BridgeBytecode now returns ([]byte, error).
 	code, err := L1BridgeBytecode()
@@ -22,9 +25,9 @@ func TestL1BridgeBytecodeValid(t *testing.T) {
 	if len(code) == 0 {
 		t.Fatal("L1BridgeBytecode() returned empty slice")
 	}
-	// The assembled bytecode should be 472 bytes (from assembler output).
-	if len(code) != 472 {
-		t.Errorf("bytecode length: got %d, want 472", len(code))
+	// The assembled bytecode should be 482 bytes (from assembler output).
+	if len(code) != 482 {
+		t.Errorf("bytecode length: got %d, want 482", len(code))
 	}
 	// Constructor starts with PUSH2 (0x73) for the runtime code size.
 	if code[0] != 0x73 {
