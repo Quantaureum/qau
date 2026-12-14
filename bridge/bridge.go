@@ -2438,11 +2438,23 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 		q.mu.Unlock()
 		return fmt.Errorf("message %s status changed during processing (expected PENDING, got %s)", msg.ID, msg.Status)
 	}
+	// QNT-09 F-2: guard the live object too. The check above reads the
+	// caller's (possibly stale) snapshot; in memory mode there is no durable
+	// CAS backstop, so a caller holding an outdated PENDING copy could
+	// clobber a message whose live state has already moved on (e.g. a
+	// retry-dispatched EXECUTING message would be forced back to VERIFIED
+	// here and executed concurrently). Require the live object to still be
+	// PENDING and reject otherwise.
+	internalMsg, hasInternal := q.messages[msg.ID]
+	if hasInternal && internalMsg.Status != MessageStatusPending {
+		q.mu.Unlock()
+		return fmt.Errorf("message %s live status changed during processing (expected PENDING, got %s)", msg.ID, internalMsg.Status)
+	}
 	oldStatus := msg.Status
 	msg.Status = MessageStatusVerified
 	// audit-fix NEW-15: also update the internal message so that
 	// GetMessage(id).Status stays consistent with the status indexes.
-	if internalMsg, ok := q.messages[msg.ID]; ok {
+	if hasInternal {
 		internalMsg.Status = MessageStatusVerified
 	}
 	delete(q.messagesByStatus[oldStatus], msg.ID)
@@ -3679,6 +3691,33 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 							"message_id": msg.ID,
 							"panic":      fmt.Sprintf("%v", r),
 						})
+						// QNT-09 F-6: resolve the in-flight state on panic.
+						// Before this fix the message stayed EXECUTING until
+						// restart — an in-process dead zone the pre-QNT-09
+						// code did not have (it never left VERIFIED, so the
+						// next pass self-healed). Best-effort EXECUTING ->
+						// VERIFIED (memory + index + durable CAS) so the next
+						// retry pass can re-dispatch; if any step fails, the
+						// message is left for the restart revert and the
+						// failure is logged.
+						restored := false
+						q.mu.Lock()
+						if live, ok := q.messages[msg.ID]; ok && live.Status == MessageStatusExecuting {
+							live.Status = MessageStatusVerified
+							delete(q.messagesByStatus[MessageStatusExecuting], msg.ID)
+							q.ensureStatusMap(MessageStatusVerified)[msg.ID] = true
+							restored = true
+						}
+						if msg.Status == MessageStatusExecuting {
+							msg.Status = MessageStatusVerified
+						}
+						q.mu.Unlock()
+						if restored && q.store != nil {
+							if err := q.store.UpdateMessageStatus(q.ctx, msg.ID, MessageStatusExecuting, MessageStatusVerified); err != nil {
+								q.logger.Warn("failed to restore EXECUTING message to VERIFIED after adapter panic (message stays durable-EXECUTING; restart revert applies)",
+									map[string]any{"message_id": msg.ID, "error": err.Error()})
+							}
+						}
 					}
 				}()
 

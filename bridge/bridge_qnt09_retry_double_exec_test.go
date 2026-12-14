@@ -39,6 +39,15 @@ type qnt09GatedAdapter struct {
 	mu       sync.Mutex
 	calls    []string
 	failMode bool
+	// failFirstN makes the first N ExecuteMessage calls report a silent
+	// execution failure (false, nil); later calls succeed. Used by the F-5
+	// regression test to prove the retry pipeline stays functional after a
+	// retriable failure (second dispatch completes to EXECUTED).
+	failFirstN int
+	// panicMode makes the FIRST ExecuteMessage call panic (simulating an
+	// adapter crash mid-execution); later calls succeed. Used by the F-6
+	// regression test to prove the retry path re-dispatches after a panic.
+	panicMode bool
 }
 
 func (a *qnt09GatedAdapter) ChainID() ChainID { return a.chainID }
@@ -54,11 +63,15 @@ func (a *qnt09GatedAdapter) VerifyMessage(ctx context.Context, msg *BridgeMessag
 func (a *qnt09GatedAdapter) ExecuteMessage(ctx context.Context, msg *BridgeMessage) (bool, error) {
 	a.mu.Lock()
 	a.calls = append(a.calls, msg.ID)
+	firstCall := len(a.calls) == 1
 	a.mu.Unlock()
+	if a.panicMode && firstCall {
+		panic("qnt09 simulated adapter panic mid-execution")
+	}
 	if a.gate != nil {
 		a.gateOnce.Do(func() { <-a.gate })
 	}
-	if a.failMode {
+	if a.failMode || (a.failFirstN > 0 && len(a.calls) <= a.failFirstN) {
 		return false, nil
 	}
 	return true, nil

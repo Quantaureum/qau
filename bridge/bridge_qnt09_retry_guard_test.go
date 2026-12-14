@@ -299,3 +299,208 @@ func TestQNT09RestartRevertFailureStaysFailClosed(t *testing.T) {
 		t.Fatalf("message with failed durable revert was executed (calls=%d, want 0)", got)
 	}
 }
+
+// TestQNT09AdapterPanicResolvesExecutingAndRedispatches is the F-6
+// regression test: when adapter.ExecuteMessage panics mid-flight, the
+// goroutine's recover path must resolve the in-flight EXECUTING state back
+// to VERIFIED (in-process self-heal, restoring the pre-QNT-09 behavior
+// where a crashed execution simply left the message VERIFIED), so the next
+// retry pass can re-dispatch and complete.
+func TestQNT09AdapterPanicResolvesExecutingAndRedispatches(t *testing.T) {
+	cfg := DefaultBridgeConfig()
+	cfg.MaxRetries = 3
+	b := NewQuantumBridge(cfg).(*QuantumBridge)
+
+	adapter := &qnt09GatedAdapter{chainID: "qnt09-dst", panicMode: true}
+	b.adapters["qnt09-dst"] = adapter
+
+	insertQNT09Message(b, "qnt09-panic-1", MessageStatusVerified, "qnt09-dst")
+
+	// Pass 1: execution panics; the recover path resolves EXECUTING ->
+	// VERIFIED (memory + index; durable CAS runs when a store is present).
+	b.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
+	qnt09WaitFor(t, "message restored to VERIFIED after adapter panic", func() bool {
+		return qnt09LiveStatus(b, "qnt09-panic-1") == MessageStatusVerified && adapter.CallCount() == 1
+	}, 2*time.Second)
+
+	// Pass 2: the message must be re-dispatchable (the panic happens only
+	// on the adapter's first call) and complete to EXECUTED.
+	b.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
+	qnt09WaitFor(t, "re-dispatched execution to complete", func() bool {
+		return qnt09LiveStatus(b, "qnt09-panic-1") == MessageStatusExecuted && adapter.CallCount() == 2
+	}, 2*time.Second)
+}
+
+// TestQNT09StalePendingSnapshotRejectedByLiveGuard is the F-2 regression
+// test: ProcessMessage's PENDING -> VERIFIED transition must also verify
+// the LIVE object, so a caller holding a stale PENDING snapshot cannot
+// corrupt a message whose in-memory state has already moved on (in memory
+// mode there is no durable CAS backstop). Negative case: the call is
+// rejected and nothing is executed.
+func TestQNT09StalePendingSnapshotRejectedByLiveGuard(t *testing.T) {
+	cfg := DefaultBridgeConfig()
+	b := NewQuantumBridge(cfg).(*QuantumBridge)
+
+	adapter := &qnt09GatedAdapter{chainID: "qnt09-dst"}
+	b.adapters["qnt09-src"] = adapter
+	b.adapters["qnt09-dst"] = adapter
+
+	live := insertQNT09Message(b, "qnt09-stale-1", MessageStatusVerified, "qnt09-dst")
+
+	// A stale caller-side snapshot that still claims PENDING for a message
+	// whose live state is already VERIFIED.
+	stale := *live
+	stale.Status = MessageStatusPending
+
+	err := b.ProcessMessage(context.Background(), &stale)
+	if err == nil {
+		t.Fatal("ProcessMessage with a stale PENDING snapshot must be rejected by the live-object guard")
+	}
+	if got := qnt09LiveStatus(b, live.ID); got != MessageStatusVerified {
+		t.Fatalf("live status corrupted by stale snapshot: %s, want VERIFIED (unchanged)", got)
+	}
+	if got := adapter.CallCount(); got != 0 {
+		t.Fatalf("stale-snapshot ProcessMessage executed the message (calls=%d, want 0)", got)
+	}
+}
+
+// TestQNT09QuorumLostPersistsDurableFailed is the F-4 regression test: when
+// the retry-time quorum re-check fails and MaxRetries is exhausted, the
+// FAILED transition must be persisted (durable FAILED, not VERIFIED), so
+// the message does not silently re-enter the VERIFIED retry pipeline after
+// a restart.
+func TestQNT09QuorumLostPersistsDurableFailed(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "qnt09-quorum.db")
+
+	store, err := NewBoltMessageStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewBoltMessageStore failed: %v", err)
+	}
+	defer store.Close()
+
+	cfg := DefaultBridgeConfig()
+	cfg.MaxRetries = 1
+	b := NewQuantumBridge(cfg).(*QuantumBridge)
+	b.SetStore(store)
+	if err := b.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	// Validator network with an empty aggregator: no signatures recorded,
+	// so HasQuorumForHash is always false and the retry pass takes the
+	// quorum-lost branch immediately.
+	agg, err := NewSignatureAggregator(1, nil, nil)
+	if err != nil {
+		t.Fatalf("NewSignatureAggregator failed: %v", err)
+	}
+	b.SetValidatorNetwork(&ValidatorNetwork{aggregator: agg})
+
+	// The retry path needs a registered target adapter before it reaches
+	// the quorum re-check, so the quorum-lost branch actually runs.
+	adapter := &qnt09GatedAdapter{chainID: "qnt09-dst"}
+	b.adapters["qnt09-dst"] = adapter
+
+	msg := insertQNT09Message(b, "qnt09-quorum-1", MessageStatusVerified, "qnt09-dst")
+	if err := store.SaveMessage(ctx, msg); err != nil {
+		t.Fatalf("SaveMessage failed: %v", err)
+	}
+
+	// One retry pass: quorum lost, attempts (1) reaches MaxRetries (1) ->
+	// FAILED with durable persist.
+	b.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
+	qnt09WaitFor(t, "message to reach FAILED on quorum loss", func() bool {
+		return qnt09LiveStatus(b, msg.ID) == MessageStatusFailed
+	}, 2*time.Second)
+
+	persisted, err := store.LoadMessage(ctx, msg.ID)
+	if err != nil {
+		t.Fatalf("LoadMessage failed: %v", err)
+	}
+	if persisted.Status != MessageStatusFailed {
+		t.Fatalf("durable status after quorum loss = %s, want FAILED", persisted.Status)
+	}
+
+	// Restart over the same store: the message must be restored as FAILED
+	// (not silently revived as VERIFIED) and must not be executed by the
+	// VERIFIED retry path.
+	b2 := NewQuantumBridge(DefaultBridgeConfig()).(*QuantumBridge)
+	b2.SetStore(store)
+	if err := b2.Initialize(ctx); err != nil {
+		t.Fatalf("restart Initialize failed: %v", err)
+	}
+	if got := qnt09LiveStatus(b2, msg.ID); got != MessageStatusFailed {
+		t.Fatalf("in-memory status after restart = %s, want FAILED (not revived)", got)
+	}
+	adapter2 := &qnt09GatedAdapter{chainID: "qnt09-dst"}
+	b2.adapters["qnt09-dst"] = adapter2
+	b2.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
+	time.Sleep(100 * time.Millisecond)
+	if got := adapter2.CallCount(); got != 0 {
+		t.Fatalf("revived-as-FAILED message was executed after restart (calls=%d, want 0)", got)
+	}
+}
+
+// TestQNT09RetriableFailurePersistsDurableVerified is the F-5 regression
+// test: a retriable execution failure resolves the in-flight EXECUTING
+// state back to VERIFIED durably (the store record returns to VERIFIED so
+// the next retry pass's VERIFIED -> EXECUTING CAS can succeed).
+func TestQNT09RetriableFailurePersistsDurableVerified(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "qnt09-retry-ver.db")
+
+	store, err := NewBoltMessageStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewBoltMessageStore failed: %v", err)
+	}
+	defer store.Close()
+
+	cfg := DefaultBridgeConfig()
+	cfg.MaxRetries = 5
+	// Tiny polling interval so the post-failure retry backoff (base *
+	// 2^attempts) does not gate the second dispatch assertion below.
+	cfg.PollingInterval = 1 * time.Millisecond
+	b := NewQuantumBridge(cfg).(*QuantumBridge)
+	b.SetStore(store)
+	if err := b.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+
+	adapter := &qnt09GatedAdapter{chainID: "qnt09-dst", failFirstN: 1}
+	b.adapters["qnt09-dst"] = adapter
+
+	msg := insertQNT09Message(b, "qnt09-retry-ver-1", MessageStatusVerified, "qnt09-dst")
+	if err := store.SaveMessage(ctx, msg); err != nil {
+		t.Fatalf("SaveMessage failed: %v", err)
+	}
+
+	// One pass: dispatch (durable EXECUTING) -> silent failure -> resolve
+	// EXECUTING -> VERIFIED in memory AND in the store.
+	b.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
+	qnt09WaitFor(t, "message to be restored to VERIFIED after failed execution", func() bool {
+		return qnt09LiveStatus(b, msg.ID) == MessageStatusVerified && adapter.CallCount() == 1
+	}, 2*time.Second)
+
+	persisted, err := store.LoadMessage(ctx, msg.ID)
+	if err != nil {
+		t.Fatalf("LoadMessage failed: %v", err)
+	}
+	if persisted.Status != MessageStatusVerified {
+		t.Fatalf("durable status after retriable failure = %s, want VERIFIED", persisted.Status)
+	}
+
+	// The durable VERIFIED record keeps the retry pipeline functional: a
+	// second dispatch is possible (the VERIFIED -> EXECUTING CAS succeeds)
+	// and, with the adapter failing only the first call, it completes.
+	b.processPendingBatch(make(chan struct{}, MaxConcurrentProcessing))
+	qnt09WaitFor(t, "second dispatch to complete after retriable failure", func() bool {
+		return adapter.CallCount() == 2 && qnt09LiveStatus(b, msg.ID) == MessageStatusExecuted
+	}, 2*time.Second)
+	persisted, err = store.LoadMessage(ctx, msg.ID)
+	if err != nil {
+		t.Fatalf("LoadMessage after second dispatch failed: %v", err)
+	}
+	if persisted.Status != MessageStatusExecuted {
+		t.Fatalf("durable status after second execution = %s, want EXECUTED", persisted.Status)
+	}
+}
