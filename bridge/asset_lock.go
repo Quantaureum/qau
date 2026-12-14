@@ -3,7 +3,7 @@ package bridge
 
 import (
 	"context"
-	cryptoRand "crypto/rand"
+
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -416,19 +416,18 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 	alm.mu.Lock()
 	defer alm.mu.Unlock()
 
-	// BRIDGE-R15-M (2026-07-22): Generate a cryptographically random lock
-	// ID when the caller does not provide one. Predictable IDs (e.g.,
-	// sequential counters) allowed attackers to pre-compute derived
-	// message IDs ("<lockID>-mint", "<lockID>-burn") and front-run the
-	// bridge. The generated ID has 128 bits of entropy (16 random bytes,
-	// hex-encoded) prefixed with "lock-" for diagnostics. Caller-supplied
-	// IDs are preserved unchanged (backward compatibility).
+	// QNT-08 (GHSA-2g5j-q4cq-xr4j, 2026-12-13) FIX: require a caller-supplied
+	// lock ID. The OwnerAuth signature binds lock.ID and lock.CreatedAt (see
+	// canonicalLockMessage), so the server can no longer generate an ID after
+	// the owner has signed — an ID that does not exist at signing time cannot
+	// be part of the signed body, which is exactly the replay hole QNT-08
+	// closes. Callers MUST supply a non-empty ID and SHOULD use 128 bits of
+	// entropy (e.g. "lock-" + hex(crypto/rand 16B)) to preserve the
+	// BRIDGE-R15-M unpredictability property against derived message-ID
+	// front-running. This supersedes the BRIDGE-R15-M server-side generation
+	// path, which became dead code once OwnerAuth was made mandatory.
 	if lock.ID == "" {
-		var randBytes [16]byte
-		if _, err := cryptoRand.Read(randBytes[:]); err != nil {
-			return fmt.Errorf("failed to generate random lock ID: %w", err)
-		}
-		lock.ID = "lock-" + hex.EncodeToString(randBytes[:])
+		return fmt.Errorf("QNT-08: lock.ID is required — OwnerAuth binds the lock ID, so callers must supply a non-empty high-entropy ID (e.g. \"lock-\" + 16 random bytes)")
 	}
 
 	// R41-BRIDGE-02 (2026-08-03) FIX: Reject caller-supplied lock IDs whose
@@ -453,7 +452,9 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 	}
 
 	lock.Status = LockStatusPending
-	lock.CreatedAt = time.Now().Unix()
+	// QNT-08: lock.CreatedAt is supplied (and signed) by the caller; the
+	// server must not overwrite it or the OwnerAuth signature would no
+	// longer match the stored lock.
 
 	// R41-BRIDGE-03 (2026-08-03) FIX: enforce caller authorization for
 	// LockAsset. Without OwnerAuth any HTTP caller of bridge_api.createLock
@@ -561,9 +562,12 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 //  3. crypto.Verify(PublicKey, canonicalMessage, OwnerAuth.Signature) is
 //     true — i.e. the signature is actually over the canonical message
 //     containing all of source/target/assetType/tokenAddress/owner/
-//     recipient/amount. (lock.ID and lock.CreatedAt are NOT part of the
-//     signed message because LockAsset sets them after the caller has
-//     already prepared the authorization.)
+//     recipient/amount plus lock.ID and lock.CreatedAt. QNT-08
+//     (GHSA-2g5j-q4cq-xr4j): binding the ID and timestamp is what stops a
+//     single authorization from being replayed into unlimited distinct
+//     locks; consequently LockAsset rejects empty IDs (fail closed)
+//     instead of generating one, since the signer must know the ID before
+//     signing.
 //
 // The canonical message uses a fixed domain prefix "QAU-Lock-V1" so the
 // signed digest cannot be replayed against any other protocol surface.
@@ -585,6 +589,14 @@ func verifyLockOwnerAuth(lock *AssetLock) error {
 	if lock.Amount == nil || lock.Amount.Sign() <= 0 {
 		return errors.New("lock amount must be a positive *big.Int")
 	}
+	// QNT-08: the signed body binds lock.ID and lock.CreatedAt, so both must
+	// be present and sane before verification.
+	if lock.ID == "" {
+		return errors.New("lock ID must be non-empty (QNT-08: OwnerAuth signature binds the lock ID)")
+	}
+	if lock.CreatedAt <= 0 {
+		return errors.New("lock CreatedAt must be positive (QNT-08: OwnerAuth signature binds the creation timestamp)")
+	}
 	msg, err := canonicalLockMessage(lock)
 	if err != nil {
 		return fmt.Errorf("canonical message: %w", err)
@@ -598,13 +610,16 @@ func verifyLockOwnerAuth(lock *AssetLock) error {
 // canonicalLockMessage builds the deterministic byte sequence signed by the
 // lock Owner's Dilithium3 key. See verifyLockOwnerAuth for the scheme.
 //
-// Only fields that the caller fully controls and that are NOT set by
-// LockAsset itself are included. Specifically EXCLUDED:
-//   - lock.ID: the server may overwrite an empty caller-supplied ID with a
-//     128-bit random value (line 366-372), so it cannot be part of a
-//     pre-signed message.
-//   - lock.CreatedAt, lock.Status, lock.LockTxHash, etc.: set by LockAsset
-//     after submission; not part of the signer's intent.
+// Included: every field the caller fully controls — source/target chains,
+// asset type, token address, owner, recipient, amount — plus lock.ID and
+// lock.CreatedAt. QNT-08 (GHSA-2g5j-q4cq-xr4j): the ID and timestamp were
+// originally excluded because the server generated/overwrote them after
+// signing, which let one signature authorize unlimited identical locks;
+// they are now caller-supplied and signature-bound, and LockAsset rejects
+// empty IDs (fail closed) instead of generating them.
+//
+// Still EXCLUDED (set after signing, not part of the signer's intent):
+//   - lock.Status, lock.LockTxHash
 //   - lock.BurnProof, lock.RefundedAt: attached after mint/refund.
 //
 // String-typed fields (SourceChain, TargetChain, AssetType) are encoded
@@ -648,6 +663,15 @@ func canonicalLockMessage(lock *AssetLock) ([]byte, error) {
 	amountBuf := make([]byte, 32)
 	lock.Amount.FillBytes(amountBuf)
 	buf = append(buf, amountBuf...)
+
+	// QNT-08 (GHSA-2g5j-q4cq-xr4j): bind the signature to exactly one lock
+	// instance. lockID uses the same uint32 BE length-prefix encoding as the
+	// other string fields; createdAt is the signer-supplied Unix timestamp
+	// as 8-byte big-endian two's complement (documented OwnerAuth format).
+	appendLenStr(lock.ID)
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], uint64(lock.CreatedAt))
+	buf = append(buf, tsBuf[:]...)
 
 	return buf, nil
 }

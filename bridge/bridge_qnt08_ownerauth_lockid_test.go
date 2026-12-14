@@ -1,0 +1,123 @@
+// Quantaureum Node source, version 1.0.0.
+// Package bridge — QNT-08 (GHSA-2g5j-q4cq-xr4j) regression tests for
+// OwnerAuth signature binding to lock.ID and lock.CreatedAt.
+//
+// AUDIT (2026-12-13 Voxy/GitHub security advisory triage) QNT-08: the
+// canonical lock message did not include lock.ID or lock.CreatedAt, so a
+// single OwnerAuth signature could be replayed to authorize an unbounded
+// number of distinct AssetLocks with identical fields (one authorization
+// => unlimited locks). The fix binds both fields into the signed body,
+// matching the format already documented on the OwnerAuth struct, and
+// makes the empty-ID server-generation path fail closed.
+package bridge
+
+import (
+	"context"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/quantaureum/qau/types"
+)
+
+// TestQNT08_SignatureReplayToDistinctLockRejected is the GHSA-2g5j
+// regression: a valid OwnerAuth signature for lock A must NOT authorize
+// lock B (same fields, different ID). Before the fix the canonical message
+// excluded lock.ID, so replaying A's signature on B succeeded and every
+// replay created another lock.
+func TestQNT08_SignatureReplayToDistinctLockRejected(t *testing.T) {
+	alm := setupAssetLockManagerForR15M(t)
+
+	recipient := types.BytesToAddress([]byte{0x02})
+	tokenAddr := types.BytesToAddress([]byte{0x03})
+
+	// Lock A: signed legitimately by its owner.
+	lockA := &AssetLock{
+		ID:           "qnt08-lock-a",
+		Recipient:    recipient,
+		TokenAddress: tokenAddr,
+		Amount:       big.NewInt(100),
+		SourceChain:  "source-chain",
+		TargetChain:  "target-chain",
+		AssetType:    AssetTypeQRC20,
+		CreatedAt:    time.Now().Unix(),
+	}
+	signLockForOwnerAuth(t, lockA)
+	if err := alm.LockAsset(context.Background(), lockA); err != nil {
+		t.Fatalf("LockAsset (lock A) failed: %v", err)
+	}
+
+	// Lock B: attacker replays A's OwnerAuth with a different ID. The
+	// signature must not verify because the signed body binds the ID.
+	lockB := &AssetLock{
+		ID:           "qnt08-lock-b",
+		Recipient:    recipient,
+		TokenAddress: tokenAddr,
+		Amount:       big.NewInt(100),
+		SourceChain:  "source-chain",
+		TargetChain:  "target-chain",
+		AssetType:    AssetTypeQRC20,
+		CreatedAt:    lockA.CreatedAt,
+		OwnerAuth:    lockA.OwnerAuth,
+		Owner:        lockA.Owner,
+	}
+	err := alm.LockAsset(context.Background(), lockB)
+	if err == nil {
+		t.Fatal("QNT-08: replayed OwnerAuth signature authorized a second lock with a different ID — signature must bind lock.ID")
+	}
+	if !strings.Contains(err.Error(), "R41-BRIDGE-03") {
+		t.Errorf("expected R41-BRIDGE-03 verification failure, got: %v", err)
+	}
+	if _, exists := alm.GetLock("qnt08-lock-b"); exists {
+		t.Error("replayed lock B must not be registered")
+	}
+}
+
+// TestQNT08_EmptyIDRejected verifies fail-closed handling of empty lock
+// IDs: the signature cannot cover an ID that does not exist at signing
+// time, so the server no longer generates one. Callers MUST supply a
+// non-empty (preferably high-entropy) lock ID.
+func TestQNT08_EmptyIDRejected(t *testing.T) {
+	alm := setupAssetLockManagerForR15M(t)
+
+	lock := &AssetLock{
+		// ID intentionally empty — must be rejected, not server-generated.
+		Recipient:    types.BytesToAddress([]byte{0x02}),
+		TokenAddress: types.BytesToAddress([]byte{0x03}),
+		Amount:       big.NewInt(100),
+		SourceChain:  "source-chain",
+		TargetChain:  "target-chain",
+		AssetType:    AssetTypeQRC20,
+		CreatedAt:    time.Now().Unix(),
+	}
+	signLockForOwnerAuth(t, lock)
+	if err := alm.LockAsset(context.Background(), lock); err == nil {
+		t.Fatal("QNT-08: empty lock ID with OwnerAuth must be rejected (fail-closed)")
+	}
+	if strings.HasPrefix(lock.ID, "lock-") {
+		t.Errorf("server must not generate a lock ID anymore, got %q", lock.ID)
+	}
+}
+
+// TestQNT08_ZeroCreatedAtRejected verifies that a lock with a zero
+// CreatedAt is rejected: the timestamp is part of the signed body per the
+// documented OwnerAuth format and must be set by the signer, not the server.
+func TestQNT08_ZeroCreatedAtRejected(t *testing.T) {
+	alm := setupAssetLockManagerForR15M(t)
+
+	lock := &AssetLock{
+		ID:           "qnt08-lock-zero-ts",
+		Recipient:    types.BytesToAddress([]byte{0x02}),
+		TokenAddress: types.BytesToAddress([]byte{0x03}),
+		Amount:       big.NewInt(100),
+		SourceChain:  "source-chain",
+		TargetChain:  "target-chain",
+		AssetType:    AssetTypeQRC20,
+		// CreatedAt intentionally zero.
+	}
+	signLockForOwnerAuth(t, lock)
+	if err := alm.LockAsset(context.Background(), lock); err == nil {
+		t.Fatal("QNT-08: zero CreatedAt with OwnerAuth must be rejected (fail-closed)")
+	}
+}
