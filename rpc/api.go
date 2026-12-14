@@ -517,10 +517,19 @@ func (api *API) requireAuthorizedUser(addr types.Address) error {
 	return nil
 }
 
-// verifyStakingSignature verifies a Dilithium3 signature for a staking operation.
-// audit-fix NEW-18: all state-mutating staking RPC calls must include a signature
-// proving ownership of the address being operated on.
-// The signature should be over: method || userAddress || nonce || params...
+// verifyStakingSignature verifies a Dilithium3 signature for a LEGACY
+// string-domain staking operation (claimRewards, compoundRewards,
+// updateCommission). audit-fix NEW-18: all state-mutating staking RPC
+// calls must include a signature proving ownership of the address being
+// operated on. The signature should be over:
+// method || userAddress || nonce || params...
+//
+// GHSA-gfjj-g22q-2rq8: stake/unstake no longer route through this helper.
+// They are verified transaction-first via verifyStakeTxAuthorization,
+// which runs the exact same encoding.VerifyTransactionAuthorization the
+// L1 block validator runs on the submitted tx — the v3 authorization hash
+// binds the gas envelope, the account nonce and the exact Data bytes, so
+// a relay or proposer cannot alter them post-signature.
 func (api *API) verifyStakingSignature(method string, userAddr types.Address, nonce, params string, signature, pubKeyHex string) error {
 	// FIX: enforce admin allowlist when configured for state-mutating staking operations.
 	if err := api.requireAuthorizedUser(userAddr); err != nil {
@@ -582,107 +591,17 @@ func (api *API) verifyStakingSignature(method string, userAddr types.Address, no
 		chainID = api.chainInfo.ChainID()
 	}
 
-	// R38-P0-02 (2026-08-01) FIX: route stake/unstake through the
-	// canonical ComputeStakeAuthorizationHash domain. The legacy string
-	// domain ("method|chainID|addr|nonce|params") did not cover tx.To,
-	// tx.Value (in encoded form), or txType as a typed byte — so a relay
-	// could tamper with tx.To (pointing funds at an attacker address)
-	// while keeping the legacy string signature valid. The canonical
-	// hash binds every consensus-affecting field, and the block
-	// validator (VerifyTransactionAuthorization) re-derives the same
-	// hash to verify. RPC is now just a relay that PRE-parses the
-	// fields to the same format the block validator will use.
-	if method == "stake" || method == "unstake" {
-		// Parse the amount / commission out of params.
-		// stake params layout: "amount|commission" (commission is uint32)
-		// unstake params layout: "amount"
-		var amountStr, commissionStr string
-		parts := strings.Split(params, "|")
-		amountStr = parts[0]
-		if method == "stake" {
-			if len(parts) < 2 {
-				return fmt.Errorf("stake canonical verify: missing commission in params")
-			}
-			commissionStr = parts[1]
-		}
+	// GHSA-gfjj-g22q-2rq8: the stake/unstake canonical branch was removed.
+	// Those methods are verified transaction-first via
+	// verifyStakeTxAuthorization (see its doc comment); this helper now
+	// exclusively serves the legacy string-domain methods.
 
-		amount, ok := new(big.Int).SetString(amountStr, 10)
-		if !ok {
-			// fall back to hex (consistent with RPC entry parsing)
-			amount, ok = new(big.Int).SetString(strings.TrimPrefix(strings.TrimPrefix(amountStr, "0x"), "0X"), 16)
-			if !ok {
-				return fmt.Errorf("stake canonical verify: cannot parse amount %q", amountStr)
-			}
-		}
-		var commission uint64
-		if method == "stake" {
-			c, err2 := strconv.ParseUint(commissionStr, 10, 32)
-			if err2 != nil {
-				return fmt.Errorf("stake canonical verify: invalid commission %q: %w", commissionStr, err2)
-			}
-			commission = c
-		}
-
-		// Recipient + txType per method.
-		var recipient types.Address
-		var authType types.StakeAuthTxType
-		if method == "stake" {
-			recipient[18] = 0x10
-			recipient[19] = 0x01
-			authType = types.StakeAuthTypeStake
-		} else {
-			recipient[18] = 0x10
-			recipient[19] = 0x02
-			authType = types.StakeAuthTypeUnstake
-			commission = 0 // unstake has no commission; canonical hash treats it as 0
-		}
-
-		canonical, err := types.ComputeStakeAuthorizationHash(
-			chainID, userAddr, recipient, authType,
-			amount, uint32(commission), nonce,
-		)
-		if err != nil {
-			return fmt.Errorf("stake canonical verify: %w", err)
-		}
-		// R43-RPC-LEGACY-01 (2026-08-03): route through the canonical
-		// encoding.VerifyStakeAuthorizationDigest helper rather than
-		// hand-rolled `crypto.Verify(pubKey, canonical[:], sigBytes)`.
-		// The helper applies the SAME pubkey/from address-binding check
-		// (R38-P0-02) + canonical-hash computation + signature verify
-		// that the L1 block validator's encoding.VerifyTransactionAuthorization
-		// TxTypeStake branch performs, eliminating duplicate logic that
-		// could drift from canonical. We keep the canonical-hash call
-		// above for back-compat with the caller-provided error message
-		// (helper returns false/nil on binding mismatch with no err
-		// string — but the err path here is the hash computation). The
-		// pre-computed canonical variable is also kept for the legacy
-		// call sites that compare against it; this keeps the diff
-		// minimal so we don't ship a behavior change beyond signature
-		// verification path unification. On any binding mismatch /
-		// verify-failure we return the same `"signature verification
-		// failed (canonical)"` message; a future PR can split that
-		// into distinct messages now that we know it's the canonical
-		// entry point we'd be re-checking.
-		_ = canonical // computed earlier; helper re-computes for verify
-		verified, _ := encoding.VerifyStakeAuthorizationDigest(
-			chainID, userAddr, recipient, authType, amount,
-			uint32(commission), nonce, pubKeyBytes, sigBytes,
-		)
-		if !verified {
-			return fmt.Errorf("signature verification failed (canonical)")
-		}
-		// R2-03 FIX: reserve only after the signature checks out, so
-		// unauthenticated traffic cannot drive persistent write transactions.
-		// A concurrent duplicate still loses the race here, so a nonce is
-		// consumed at most once.
-		return api.stakingReplay.reserve(userAddr, nonce, deadline)
-	}
-
-	// Legacy string-domain path — still used by claimRewards, which has
-	// no canonical stake-authorization semantics (it targets the rewards
-	// contract, not the staking/unstaking contract). Will be migrated in
-	// a separate batch once the rewards RPC API is unified with the
-	// canonical auth helper.
+	// Legacy string-domain path — still used by claimRewards,
+	// compoundRewards and updateCommission, which have no canonical
+	// stake-authorization semantics (they target the rewards /
+	// commission-update contracts, not the staking/unstaking contract).
+	// Will be migrated in a separate batch once the rewards RPC API is
+	// unified with the canonical auth helper.
 	message := []byte(method + "|" + strconv.FormatUint(chainID, 10) + "|" + userAddr.ToHexAddress() + "|" + nonce + "|" + params)
 
 	// Verify Dilithium3 signature
@@ -694,6 +613,52 @@ func (api *API) verifyStakingSignature(method string, userAddr types.Address, no
 	// unauthenticated traffic cannot drive persistent write transactions. A
 	// concurrent duplicate still loses the race here, so a nonce is consumed
 	// at most once.
+	return api.stakingReplay.reserve(userAddr, nonce, deadline)
+}
+
+// verifyStakeTxAuthorization verifies a fully-constructed stake/unstake
+// transaction against its Dilithium3 authorization signature.
+//
+// GHSA-gfjj-g22q-2rq8: the RPC gate used to re-derive the authorization
+// hash from a HAND-PICKED subset of fields (chainID/from/recipient/
+// value/commission/staking nonce) while the node then built the
+// transaction with a gas envelope and account nonce the signature never
+// covered — a relay or proposer could inflate GasPrice/GasLimit or
+// corrupt the nonce/Data tail after signing. The fix verifies the EXACT
+// transaction object that will be submitted, through the SAME canonical
+// helper (encoding.VerifyTransactionAuthorization) the L1 block
+// validator runs: the v3 authorization hash binds the gas price, gas
+// limit, account nonce and the exact Data bytes in addition to the v2
+// field set, so any post-signature mutation fails closed.
+//
+// Callers MUST construct the tx first (canonical gas envelope, account
+// nonce from committed state, canonical commission+staking-nonce Data)
+// and submit the SAME object to the txpool afterwards.
+func (api *API) verifyStakeTxAuthorization(tx *encoding.Transaction, userAddr types.Address, nonce string) error {
+	// Enforce the staking allowlist before any crypto work (same ordering
+	// as the legacy verifyStakingSignature gate).
+	if err := api.requireAuthorizedUser(userAddr); err != nil {
+		return err
+	}
+	if tx == nil {
+		return fmt.Errorf("stake authorization: nil transaction")
+	}
+	// The deadline is embedded in the staking nonce and therefore covered
+	// by the signature (the canonical digest binds the nonce
+	// byte-for-byte).
+	deadline, err := ParseAuthNonceDeadline(nonce, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := encoding.VerifyTransactionAuthorization(tx); err != nil {
+		// Keep the failure diagnosable: name the rule version and the
+		// fields it binds so a stale/migrating signer knows what to fix.
+		return fmt.Errorf("stake authorization verification failed (v3 hash binds gas price, gas limit, account nonce and data): %w", err)
+	}
+	// R2-03 FIX: reserve only after the signature checks out, so
+	// unauthenticated traffic cannot drive persistent write transactions.
+	// A concurrent duplicate still loses the race here, so a nonce is
+	// consumed at most once.
 	return api.stakingReplay.reserve(userAddr, nonce, deadline)
 }
 
@@ -2461,16 +2426,10 @@ func (api *API) Stake(ctx context.Context, params json.RawMessage) (any, *Error)
 		}
 	}
 
-	// audit-fix NEW-18: verify Dilithium3 signature proves caller owns the address
-	// AUDIT (2026) KEYS-08: Include commission in the signed params to
-	// prevent a relay from tampering with the commission value after signing.
-	// Previously commission was outside the signed message, so an attacker
-	// could intercept a valid staking request and change the commission
-	// without invalidating the signature.
-	if verifyErr := api.verifyStakingSignature("stake", addr, nonce, amountStr+"|"+strconv.FormatUint(uint64(commission), 10), sig, pubKeyHex); verifyErr != nil {
-		return nil, NewError(ErrCodeUnauthorized, verifyErr.Error())
-	}
-
+	// GHSA-gfjj-g22q-2rq8: the authorization signature is verified on the
+	// fully-constructed transaction further below (verifyStakeTxAuthorization),
+	// so the cheap validations below run before the expensive Dilithium3
+	// verification.
 	if err := api.requireStakingManager(); err != nil {
 		return nil, err
 	}
@@ -2482,7 +2441,12 @@ func (api *API) Stake(ctx context.Context, params json.RawMessage) (any, *Error)
 	// updates stakingManager + QPOS + ValidatorManager on ALL nodes through
 	// block synchronization — exactly like Ethereum's deposit contract.
 
-	// Get nonce from state
+	// Get nonce from state. GHSA-gfjj-g22q-2rq8: the v3 authorization hash
+	// BINDS the account nonce, so this value is fetched once and used both
+	// for signature verification and as tx.Nonce — the verified
+	// authorization is exactly the submitted transaction. Clients obtain
+	// the same value via eth_getTransactionCount(addr, "latest") before
+	// signing.
 	txNonce := uint64(0)
 	if api.stateReader != nil {
 		txNonce = api.stateReader.GetNonce(addr)
@@ -2515,13 +2479,6 @@ func (api *API) Stake(ctx context.Context, params json.RawMessage) (any, *Error)
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid signature", err.Error())
 	}
 
-	// Encode commission into 4 bytes big-endian (same as types.NewQuantumStake)
-	commissionData := make([]byte, 4)
-	commissionData[0] = byte(commission >> 24)
-	commissionData[1] = byte(commission >> 16)
-	commissionData[2] = byte(commission >> 8)
-	commissionData[3] = byte(commission)
-
 	// R38-P0-02 (2026-08-01) FIX: Append the staking nonce to tx.Data so
 	// the block validator can reconstruct the staking signature message
 	// and verify it. Format: commission(4) + nonceLen(2) + nonce(nonceLen).
@@ -2529,12 +2486,11 @@ func (api *API) Stake(ctx context.Context, params json.RawMessage) (any, *Error)
 	// is the on-chain account nonce). Without this, the block validator
 	// cannot verify the staking signature and must skip signature verification
 	// entirely — allowing a malicious proposer to forge stake/unstake txs.
-	nonceBytes := []byte(nonce)
-	stakingNonceData := make([]byte, 2+len(nonceBytes))
-	stakingNonceData[0] = byte(len(nonceBytes) >> 8)
-	stakingNonceData[1] = byte(len(nonceBytes))
-	copy(stakingNonceData[2:], nonceBytes)
-	txData := append(commissionData, stakingNonceData...)
+	//
+	// GHSA-gfjj-g22q-2rq8: the payload now comes from the single canonical
+	// encoder shared with the offline signer tools; the v3 hash binds
+	// these bytes as-is, so signer and producer must be byte-identical.
+	txData := types.EncodeStakeAuthData(commission, nonce)
 
 	// Staking contract address: 0x0000000000000000000000000000000000001001
 	// (same as economics.StakingContractAddress)
@@ -2542,7 +2498,12 @@ func (api *API) Stake(ctx context.Context, params json.RawMessage) (any, *Error)
 	stakingContract[18] = 0x10
 	stakingContract[19] = 0x01
 
-	// Create on-chain TxTypeStake transaction
+	// Create on-chain TxTypeStake transaction.
+	// The gas envelope uses the canonical constants (types package) that
+	// every v3 signer authorizes; the account nonce is the committed state
+	// nonce fetched above. All of these fields are bound into the v3
+	// authorization hash, so the values here MUST be identical on both
+	// the signer and this producer side.
 	stakeTx := &encoding.Transaction{
 		Type:      encoding.TxTypeStake,
 		Nonce:     txNonce,
@@ -2551,10 +2512,21 @@ func (api *API) Stake(ctx context.Context, params json.RawMessage) (any, *Error)
 		To:        &stakingContract,
 		Value:     amount,
 		Data:      txData, // R38-P0-02: commission + staking nonce for validator verification
-		GasLimit:  100000,
-		GasPrice:  big.NewInt(1),
+		GasLimit:  types.StakeTxCanonicalGasLimit,
+		GasPrice:  big.NewInt(int64(types.StakeTxCanonicalGasPriceWei)),
 		PublicKey: pubKeyBytes,
-		Signature: sigBytes, // staking signature (authorization proven by verifyStakingSignature above)
+		Signature: sigBytes, // staking signature (authorization verified below)
+	}
+
+	// GHSA-gfjj-g22q-2rq8: verify the authorization on the EXACT
+	// transaction object that will be submitted, via the same canonical
+	// helper the L1 block validator uses. The v3 hash binds chainID,
+	// from, recipient, txType, value, commission, the staking nonce, the
+	// gas price, the gas limit, the account nonce and the exact Data
+	// bytes — a relay can no longer raise the fee or corrupt any other
+	// field after the user signed.
+	if verifyErr := api.verifyStakeTxAuthorization(stakeTx, addr, nonce); verifyErr != nil {
+		return nil, NewError(ErrCodeUnauthorized, verifyErr.Error())
 	}
 
 	// Add to transaction pool (skips Dilithium3 tx-signature verification since
@@ -2629,11 +2601,8 @@ func (api *API) Unstake(ctx context.Context, params json.RawMessage) (any, *Erro
 		}
 	}
 
-	// audit-fix NEW-18: verify Dilithium3 signature proves caller owns the address
-	if verifyErr := api.verifyStakingSignature("unstake", addr, nonce, amountStr, sig, pubKeyHex); verifyErr != nil {
-		return nil, NewError(ErrCodeUnauthorized, verifyErr.Error())
-	}
-
+	// GHSA-gfjj-g22q-2rq8: the authorization signature is verified on the
+	// fully-constructed transaction further below (verifyStakeTxAuthorization).
 	if err := api.requireStakingManager(); err != nil {
 		return nil, err
 	}
@@ -2649,7 +2618,9 @@ func (api *API) Unstake(ctx context.Context, params json.RawMessage) (any, *Erro
 	// The block processing pipeline (syncStakingFromBlock) handles the actual
 	// unstake on ALL nodes through block synchronization.
 
-	// Get nonce from state
+	// Get nonce from state. GHSA-gfjj-g22q-2rq8: the v3 authorization hash
+	// BINDS the account nonce; fetched once and used for both signature
+	// verification and tx.Nonce (see the Stake handler).
 	txNonce := uint64(0)
 	if api.stateReader != nil {
 		txNonce = api.stateReader.GetNonce(addr)
@@ -2690,17 +2661,17 @@ func (api *API) Unstake(ctx context.Context, params json.RawMessage) (any, *Erro
 	// boundary), so the proposer packed the tx while every other
 	// validator rejected the whole block and followers stalled at the
 	// parent height.
-	// Unstake carries no commission, so the canonical hash uses 0 (see
-	// verifyStakingSignature, unstake branch) and the 4 leading bytes
-	// stay zero here too.
-	nonceBytes := []byte(nonce)
-	unstakeTxData := make([]byte, 4+2+len(nonceBytes))
-	// unstakeTxData[0:4] left zero = commission 0.
-	unstakeTxData[4] = byte(len(nonceBytes) >> 8)
-	unstakeTxData[5] = byte(len(nonceBytes))
-	copy(unstakeTxData[6:], nonceBytes)
+	// Unstake carries no commission, so the canonical payload uses 0 (the
+	// 4 leading bytes stay zero).
+	//
+	// GHSA-gfjj-g22q-2rq8: single canonical encoder shared with the
+	// signer tools (see the Stake handler).
+	unstakeTxData := types.EncodeStakeAuthData(0, nonce)
 
-	// Create on-chain TxTypeUnstake transaction
+	// Create on-chain TxTypeUnstake transaction.
+	// Gas envelope / account nonce come from the canonical constants and
+	// committed state, exactly as bound into the v3 authorization hash
+	// (GHSA-gfjj-g22q-2rq8) — see the Stake handler for the full rationale.
 	unstakeTx := &encoding.Transaction{
 		Type:      encoding.TxTypeUnstake,
 		Nonce:     txNonce,
@@ -2709,10 +2680,17 @@ func (api *API) Unstake(ctx context.Context, params json.RawMessage) (any, *Erro
 		To:        &unstakeContract,
 		Value:     amount,
 		Data:      unstakeTxData, // R38-P0-02: staking nonce for validator verification
-		GasLimit:  100000,
-		GasPrice:  big.NewInt(1),
+		GasLimit:  types.StakeTxCanonicalGasLimit,
+		GasPrice:  big.NewInt(int64(types.StakeTxCanonicalGasPriceWei)),
 		PublicKey: pubKeyBytes,
 		Signature: sigBytes,
+	}
+
+	// GHSA-gfjj-g22q-2rq8: verify the authorization on the EXACT
+	// transaction object that will be submitted (same canonical helper the
+	// L1 block validator uses); see the Stake handler.
+	if verifyErr := api.verifyStakeTxAuthorization(unstakeTx, addr, nonce); verifyErr != nil {
+		return nil, NewError(ErrCodeUnauthorized, verifyErr.Error())
 	}
 
 	// Add to transaction pool

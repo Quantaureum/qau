@@ -19,19 +19,25 @@ import (
 // StakeAll reads a validator key file, decrypts it, and signs staking messages
 // using the canonical ComputeStakeAuthorizationHash domain (R38-P0-02).
 //
-// Usage: stakeall <keyfile> <password> <amount_qau> <chainID> [commission]
+// Usage: stakeall <keyfile> <password> <amount_qau> <chainID> <accountNonce> [commission]
 // Output: JSON with address, amount(wei), commission, nonce, signature, publicKey
 //
 // The amount_qau parameter accepts both integer ("6000") and decimal ("0.5")
 // QAU representations. It is converted to wei internally.
+//
+// accountNonce is the sender's committed account nonce (the value returned
+// by eth_getTransactionCount <address> latest); the v3 authorization hash
+// binds it, so it must match the nonce the node will put in the
+// transaction (GHSA-gfjj-g22q-2rq8: the v3 digest also binds the canonical
+// gas envelope and the exact canonical Data payload).
 //
 // Key file can be either:
 //  1. JSON keystore (encrypted, requires password)
 //  2. Raw dilithium3:hex format (plaintext, password ignored)
 
 func main() {
-	if len(os.Args) < 5 {
-		fmt.Fprintln(os.Stderr, "Usage: stakeall <keyfile> <password> <amount_qau> <chainID> [commission]")
+	if len(os.Args) < 6 {
+		fmt.Fprintln(os.Stderr, "Usage: stakeall <keyfile> <password> <amount_qau> <chainID> <accountNonce> [commission]")
 		os.Exit(1)
 	}
 
@@ -43,9 +49,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "invalid chainID: %v\n", err)
 		os.Exit(1)
 	}
+	accountNonce, err := strconv.ParseUint(os.Args[5], 10, 64)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid accountNonce: %v\n", err)
+		os.Exit(1)
+	}
 	commission := uint32(100)
-	if len(os.Args) > 5 {
-		c, err := strconv.ParseUint(os.Args[5], 10, 32)
+	if len(os.Args) > 6 {
+		c, err := strconv.ParseUint(os.Args[6], 10, 32)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid commission: %v\n", err)
 			os.Exit(1)
@@ -108,9 +119,15 @@ func main() {
 
 	nonce := strconv.FormatInt(time.Now().Unix(), 10)
 
+	// GHSA-gfjj-g22q-2rq8: bind the canonical gas envelope, the caller
+	// supplied account nonce and the canonical Data payload into the v3
+	// digest.
+	gasPrice := big.NewInt(int64(types.StakeTxCanonicalGasPriceWei))
+	authData := types.EncodeStakeAuthData(commission, nonce)
 	authHash, err := types.ComputeStakeAuthorizationHash(
 		chainID, addr, recipient, types.StakeAuthTypeStake,
 		amountWei, commission, nonce,
+		gasPrice, types.StakeTxCanonicalGasLimit, accountNonce, authData,
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "compute stake auth hash: %v\n", err)

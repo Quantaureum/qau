@@ -99,10 +99,14 @@ func r39P0_03_makeCanonicalStakeTx(t *testing.T, chainID uint64) *encoding.Trans
 	copy(txData[6:], nonceBytes)
 
 	// Sign over the canonical ComputeStakeAuthorizationHash.
+	// GHSA-gfjj-g22q-2rq8: the v3 digest binds the gas envelope, the
+	// account nonce and the exact Data payload; sign over exactly the
+	// fields the returned tx carries.
 	authHash, err := types.ComputeStakeAuthorizationHash(
 		chainID, from, recipient,
 		types.StakeAuthTypeStake,
 		value, commission, nonce,
+		big.NewInt(1), 100000, 1, txData,
 	)
 	if err != nil {
 		t.Fatalf("compute canonical stake auth hash: %v", err)

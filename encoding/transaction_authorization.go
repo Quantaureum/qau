@@ -170,9 +170,26 @@ func VerifyTransactionAuthorization(tx *Transaction) error {
 
 		// 3) Re-derive the canonical auth hash from the canonical
 		// fields and verify.
+		//
+		// GHSA-gfjj-g22q-2rq8: the hash MUST additionally bind
+		// tx.GasPrice, tx.GasLimit, tx.Nonce (the account nonce) and the
+		// EXACT tx.Data bytes. The v2 rule omitted them, so a relay or
+		// proposer could raise the gas price (the executor credits the
+		// proposer gasUsed x effectiveGasPrice), inflate the gas limit,
+		// corrupt the account nonce within the txpool nonce gap, or
+		// append a Data tail after the user signed. Any mutation now
+		// changes the hash and invalidates the signature.
+		//
+		// Nil GasPrice is normalized to the explicit zero form (same
+		// convention as SigningHash's R14-MED normalization) so a nil and
+		// a zero gas price produce identical hashes.
 		value := tx.Value
 		if value == nil {
 			value = new(big.Int)
+		}
+		gasPrice := tx.GasPrice
+		if gasPrice == nil {
+			gasPrice = new(big.Int)
 		}
 		hash, err := types.ComputeStakeAuthorizationHash(
 			tx.ChainID,
@@ -182,6 +199,10 @@ func VerifyTransactionAuthorization(tx *Transaction) error {
 			value,
 			commission,
 			nonce,
+			gasPrice,
+			tx.GasLimit,
+			tx.Nonce,
+			tx.Data,
 		)
 		if err != nil {
 			return fmt.Errorf("%w: canonical hash: %v", ErrAuthInvalidSignature, err)
@@ -391,8 +412,15 @@ func VerifySingleSigBinding(from types.Address, pubKey, msg, signature []byte) e
 // decodeStakeAuthData parses the canonical stake authorization payload
 // stored in tx.Data: commission(4 bytes BE) + nonceLen(2 bytes BE) +
 // nonce(nonceLen bytes). Returns (commission, nonce, ok). ok is false on
-// any truncation; this is how the caller distinguishes "tx.Data does not
-// look like a canonical stake auth payload" from any other error.
+// any truncation OR on trailing bytes after the nonce; this is how the
+// caller distinguishes "tx.Data does not look like a canonical stake auth
+// payload" from any other error.
+//
+// GHSA-gfjj-g22q-2rq8: trailing bytes used to be silently ignored, which
+// let a relay/proposer append a Data tail after the user signed (it
+// perturbs intrinsic gas and any future executor semantics that read
+// Data). The canonical layout is now exact-length; anything after the
+// nonce makes the payload non-canonical and the tx is rejected.
 func decodeStakeAuthData(data []byte) (uint32, string, bool) {
 	if len(data) < 4 {
 		return 0, "", false
@@ -404,7 +432,7 @@ func decodeStakeAuthData(data []byte) (uint32, string, bool) {
 	}
 	nonceLen := int(data[0])<<8 | int(data[1])
 	data = data[2:]
-	if len(data) < nonceLen {
+	if len(data) != nonceLen {
 		return 0, "", false
 	}
 	if nonceLen > types.StakeV2NonceMaxLen {
@@ -459,6 +487,14 @@ func decodeStakeAuthData(data []byte) (uint32, string, bool) {
 //   - (false, err) when canonical-hash computation failed (with err)
 //   - (false, nil) when pubkey/from binding mismatch OR signature verify
 //     returned false (no err — caller treats as "permission denied")
+//
+// GHSA-gfjj-g22q-2rq8: the digest now additionally binds gasPrice,
+// gasLimit, accountNonce and the exact data payload — the same fields the
+// L1 block validator's VerifyTransactionAuthorization TxTypeStake branch
+// binds from the proposed tx. Callers MUST supply the exact values the
+// produced transaction will carry (for the RPC producer: the canonical
+// gas envelope, the committed account nonce and the canonical
+// commission+staking-nonce Data bytes); a mismatch fails closed.
 func VerifyStakeAuthorizationDigest(
 	chainID uint64,
 	from, recipient types.Address,
@@ -466,6 +502,10 @@ func VerifyStakeAuthorizationDigest(
 	value *big.Int,
 	commission uint32,
 	nonce string,
+	gasPrice *big.Int,
+	gasLimit uint64,
+	accountNonce uint64,
+	data []byte,
 	pubKeyBytes, sigBytes []byte,
 ) (bool, error) {
 	if pubKeyBytes == nil || sigBytes == nil {
@@ -485,6 +525,7 @@ func VerifyStakeAuthorizationDigest(
 	}
 	hash, err := types.ComputeStakeAuthorizationHash(
 		chainID, from, recipient, txType, value, commission, nonce,
+		gasPrice, gasLimit, accountNonce, data,
 	)
 	if err != nil {
 		return false, err

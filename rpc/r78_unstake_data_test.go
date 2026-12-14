@@ -72,6 +72,10 @@ func newUnstakeAPI(pool *captureTxPool) *API {
 
 // signStakeAuth produces the canonical Dilithium3 authorization signature the
 // wallets send with qau_stake / qau_unstake.
+//
+// GHSA-gfjj-g22q-2rq8: the v3 digest binds the canonical gas envelope, the
+// account nonce and the exact canonical Data payload, matching what the RPC
+// producer puts into the transaction.
 func signStakeAuth(
 	t *testing.T,
 	kp *crypto.KeyPair,
@@ -81,10 +85,14 @@ func signStakeAuth(
 	amount *big.Int,
 	commission uint32,
 	nonce string,
+	accountNonce uint64,
 ) string {
 	t.Helper()
 	digest, err := types.ComputeStakeAuthorizationHash(
-		chainID, kp.Public.Address(), to, authType, amount, commission, nonce)
+		chainID, kp.Public.Address(), to, authType, amount, commission, nonce,
+		big.NewInt(int64(types.StakeTxCanonicalGasPriceWei)),
+		types.StakeTxCanonicalGasLimit, accountNonce,
+		types.EncodeStakeAuthData(commission, nonce))
 	if err != nil {
 		t.Fatalf("ComputeStakeAuthorizationHash: %v", err)
 	}
@@ -114,7 +122,7 @@ func TestR78_UnstakeTxPassesCanonicalBlockValidator(t *testing.T) {
 	unstakeContract := stakingSystemContract(0x02)
 
 	sig := signStakeAuth(t, kp, chainID, unstakeContract,
-		types.StakeAuthTypeUnstake, amount, 0, nonce)
+		types.StakeAuthTypeUnstake, amount, 0, nonce, 0)
 
 	params, _ := json.Marshal([]any{
 		kp.Public.Address().ToHexAddress(),
@@ -173,7 +181,10 @@ func TestR78_LegacyUnstakeLayoutIsRejected(t *testing.T) {
 
 	digest, err := types.ComputeStakeAuthorizationHash(
 		chainID, kp.Public.Address(), unstakeContract,
-		types.StakeAuthTypeUnstake, amount, 0, nonce)
+		types.StakeAuthTypeUnstake, amount, 0, nonce,
+		big.NewInt(int64(types.StakeTxCanonicalGasPriceWei)),
+		types.StakeTxCanonicalGasLimit, 0,
+		types.EncodeStakeAuthData(0, nonce))
 	if err != nil {
 		t.Fatalf("ComputeStakeAuthorizationHash: %v", err)
 	}
