@@ -213,6 +213,13 @@ type AssetLockManager struct {
 	// closed — admin MUST be bootstrapped first via SetOperatorAdmin.
 	// This mirrors the governanceAddress pattern in ethereum_adapter.go.
 	operatorAdmin types.Address
+	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: global one-time-consumption registry
+	// for burn proofs. A burn tx (chainID, txHash) may justify exactly one
+	// refund across all locks; claims are atomic under the registry's own
+	// mutex and are hydrated from / written through to the bridge's
+	// MessageStore when it implements burnProofConsumptionStore (restart
+	// protection). See burn_proof_registry.go.
+	burnRegistry *burnProofRegistry
 }
 
 // ErrUnauthorizedOperator is returned by RefundFailedLockAuthorized when
@@ -261,7 +268,28 @@ func NewAssetLockManager(bridge *QuantumBridge, initialAdmin types.Address) *Ass
 	if bridge != nil {
 		bridge.armInternalLifecycleLane()
 	}
-	return &AssetLockManager{
+	// GHSA-25c4 (QNT-06) FIX: wire the burn-proof consumption registry to the
+	// bridge's persisted store when it implements the optional
+	// burnProofConsumptionStore extension (BoltMessageStore does). Memory-only
+	// bridges (store == nil, common in tests) run the registry in-memory only.
+	// Production wiring calls QuantumBridge.SetStore BEFORE
+	// NewAssetLockManager (node/node.go initBridge), so hydration below sees
+	// every claim persisted by a previous run.
+	var burnStore burnProofConsumptionStore
+	if bridge != nil && bridge.store != nil {
+		if cs, ok := bridge.store.(burnProofConsumptionStore); ok {
+			burnStore = cs
+		} else if bridge.logger != nil {
+			// R1 (GHSA-25c4) observability: a non-nil store that does not
+			// implement the extension means burn-proof consumption is
+			// in-memory only (lost on restart). Surface it with the same
+			// severity as the hydration-failure warning below.
+			bridge.logger.Warn("bridge message store does not implement the burn-proof consumption extension; burn-proof consumption registry is in-memory only (GHSA-25c4)", map[string]any{
+				"storeType": fmt.Sprintf("%T", bridge.store),
+			})
+		}
+	}
+	alm := &AssetLockManager{
 		bridge:              bridge,
 		locks:               make(map[string]*AssetLock),
 		locksByOwner:        make(map[types.Address][]string),
@@ -271,7 +299,21 @@ func NewAssetLockManager(bridge *QuantumBridge, initialAdmin types.Address) *Ass
 		// R41-BRIDGE-07: trust root injected at construction (fail-closed
 		// when zero). See the doc comment above for the rationale.
 		operatorAdmin: initialAdmin,
+		burnRegistry:  newBurnProofRegistry(burnStore),
 	}
+	// GHSA-25c4 (QNT-06): hydrate persisted claims so a burn tx consumed
+	// before a restart stays consumed after it. Hydration failure is
+	// infra-level (corrupt/unavailable store): log a warning and continue
+	// with the in-memory registry rather than bricking the manager — the
+	// registry still gates all claims for this process lifetime.
+	if burnStore != nil {
+		if err := alm.burnRegistry.hydrate(); err != nil && bridge.logger != nil {
+			bridge.logger.Warn("burn-proof consumption registry hydration failed; continuing in-memory only (GHSA-25c4)", map[string]any{
+				"error": err.Error(),
+			})
+		}
+	}
+	return alm
 }
 
 func (alm *AssetLockManager) IsStopped() bool {
@@ -1639,6 +1681,16 @@ func (alm *AssetLockManager) IsAuthorizedOperator(addr types.Address) bool {
 // (no proof swapping).
 //
 // BRIDGE-H06 (R30, 2026-07-27): prevents double-spend on Minted locks.
+//
+// GHSA-25c4-j9gm-8pf8 (QNT-06) hardening on top of BRIDGE-H06:
+//   - the burn tx must sit at least the target adapter's configured
+//     confirmation depth below its current head (same
+//     HasSufficientConfirmations mechanism as UnlockAsset), so a burn that
+//     is later reorged out can never have released a refund; and
+//   - the burn tx (chainID, txHash) is consumed GLOBALLY for exactly one
+//     lock via the burn-proof registry (see burn_proof_registry.go): the
+//     same burn tx can never fund refunds for multiple Failed locks, and
+//     the consumption survives restarts when the bridge store is persisted.
 func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, lockID string, caller types.Address, proof *BurnProof) error {
 	// 1. Authorization check (fail-closed when no operators configured).
 	alm.mu.RLock()
@@ -1653,7 +1705,32 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	if proof == nil {
 		return fmt.Errorf("burn proof is required for Minted-status lock refund (BRIDGE-H06)")
 	}
-	if proof.TxHash == "" {
+	// GHSA-25c4 (QNT-06) R1 FIX: derive the canonical tx hash ONCE, before
+	// every downstream gate, so the proof-swapping check, on-chain burn
+	// verification, the confirmation-depth gate, the global consumption
+	// claim and the proof attachment all see the same canonical form. The
+	// adapters treat hex case-insensitively (strings.EqualFold), so without
+	// this a single burn presented as 0xAbC... and then as 0xabc... would
+	// produce two distinct registry keys — each claiming successfully — i.e.
+	// the one-burn-many-refunds double refund again. TrimSpace guards
+	// against whitespace-padded submissions aliasing the same tx under a
+	// third key.
+	//
+	// R2 FIX: the canonical form is kept in a LOCAL variable — the caller's
+	// proof object is NEVER written back. The same *BurnProof pointer may be
+	// shared by concurrent refund attempts (and concurrent reads of the
+	// field), so an in-place mutation here would be an unsynchronized data
+	// race under -race; it would also silently rewrite the caller's object
+	// even when a downstream gate rejects the refund.
+	//
+	// The 0x prefix is deliberately NOT made mandatory: the adapters' RPC
+	// layer already rejects malformed hashes fail-closed at
+	// VerifyBurnTransaction time, and existing callers/tests may present
+	// bare-hex hashes — a prefix requirement would add no security while
+	// breaking those callers. Lowercase is safe for hex hashes (digits and
+	// a-f) and for the non-hex sentinel strings used by test stubs.
+	canonicalTxHash := strings.ToLower(strings.TrimSpace(proof.TxHash))
+	if canonicalTxHash == "" {
 		return fmt.Errorf("burn proof TxHash is required (BRIDGE-H06)")
 	}
 	if proof.Amount == nil || proof.Amount.Sign() <= 0 {
@@ -1712,7 +1789,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// reproduced from BurnProof's struct so the request mirrors exactly
 	// what the caller of RefundFailedLockWithBurnProof attested to.
 	burnReq := &BurnVerificationRequest{
-		TxHash:        proof.TxHash,
+		TxHash:        canonicalTxHash,
 		ChainID:       proof.ChainID,
 		Amount:        proof.Amount,
 		ValidatorAddr: proof.ValidatorAddr,
@@ -1725,7 +1802,36 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		return fmt.Errorf("R38-P1-11: burn verification error: %w", err)
 	}
 	if !verified {
-		return fmt.Errorf("R38-P1-11: burn verification returned false (tx %s is not a valid burn)", proof.TxHash)
+		return fmt.Errorf("R38-P1-11: burn verification returned false (tx %s is not a valid burn)", canonicalTxHash)
+	}
+
+	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: confirmation-depth gate on the burn
+	// transaction, mirroring UnlockAsset in this file. VerifyBurnTransaction
+	// only requires a successful receipt (status=0x1, non-zero block) — a
+	// burn included a single block deep could be reorged out AFTER the
+	// source-chain refund released the locked funds, leaving the wrapped
+	// asset on the target chain AND the refund on the source chain
+	// (double-spend). The burn block must sit at least the target adapter's
+	// configured confirmation depth (confirmationsRequired — the SAME
+	// existing configuration consumed by UnlockAsset's
+	// HasSufficientConfirmations gate; no new constant) below the adapter's
+	// current head before any refund is released. confirmationsRequired <= 0
+	// keeps the existing "no depth required" semantics of
+	// HasSufficientConfirmations.
+	burnBlock, err := adapter.GetTransactionBlockNumber(ctx, canonicalTxHash)
+	if err != nil {
+		return fmt.Errorf("GHSA-25c4: cannot locate burn tx %s on chain %s (fail-closed): %w", canonicalTxHash, proof.ChainID, err)
+	}
+	if burnBlock == 0 {
+		// 0 means "unknown block" — same fail-closed treatment as UnlockAsset.
+		return fmt.Errorf("GHSA-25c4: burn tx %s on chain %s has unknown block number (fail-closed)", canonicalTxHash, proof.ChainID)
+	}
+	burnConfirmed, err := adapter.HasSufficientConfirmations(ctx, burnBlock)
+	if err != nil {
+		return fmt.Errorf("GHSA-25c4: failed to verify burn confirmations for tx %s at block %d on chain %s (fail-closed): %w", canonicalTxHash, burnBlock, proof.ChainID, err)
+	}
+	if !burnConfirmed {
+		return fmt.Errorf("GHSA-25c4: burn tx %s at block %d has insufficient confirmations on chain %s (fail-closed)", canonicalTxHash, burnBlock, proof.ChainID)
 	}
 
 	// 4. Acquire the write lock and validate the proof against the lock.
@@ -1757,8 +1863,11 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// Idempotent retry: if a burn proof is already attached, the new
 	// proof must match it EXACTLY. Any difference is rejected to prevent
 	// proof swapping (e.g., replacing a real burn with a forged one).
+	// GHSA-25c4 ordering note: this swap check MUST run before the global
+	// claim below, so a proof presented in a rejected swapping attempt is
+	// never recorded as consumed — it stays available for its rightful lock.
 	if lock.BurnProof != nil {
-		if lock.BurnProof.TxHash != proof.TxHash ||
+		if lock.BurnProof.TxHash != canonicalTxHash ||
 			lock.BurnProof.ChainID != proof.ChainID ||
 			lock.BurnProof.Amount.Cmp(proof.Amount) != 0 {
 			alm.mu.Unlock()
@@ -1767,12 +1876,32 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		// Same proof — fall through to retry the refund. The lock is
 		// still in Failed status (a previous attempt failed at
 		// SubmitMessage), so we proceed.
-	} else {
+	}
+	// GHSA-25c4-j9gm-8pf8 (QNT-06) FIX: global one-time consumption of the
+	// burn proof, claimed BEFORE the proof is attached to the lock. The
+	// per-lock idempotency check above only prevents proof swapping on the
+	// SAME lock; without a global registry, one genuine burn tx of amount X
+	// could be attached to many distinct Failed locks of amount X on the
+	// same chain, draining bridge reserves one refund per lock. Claiming
+	// here guarantees: (a) a rejected refund attaches nothing, (b) a proof
+	// rejected by the swap check above is never claimed, and (c) concurrent
+	// refunds of different locks competing for the same burn tx serialize
+	// here (under alm.mu, atomic under the registry mutex) and elect exactly
+	// one winner — the loser is rejected with the consuming lock recorded.
+	// Same-lock retries stay idempotent: the claim belongs to this lock.
+	// Claims are never released — a burn tx presented for a lock stays bound
+	// to it even if the downstream refund submission fails (the operator
+	// retries the SAME lock).
+	if err := alm.burnRegistry.claim(proof.ChainID, canonicalTxHash, lockID, time.Now()); err != nil {
+		alm.mu.Unlock()
+		return err
+	}
+	if lock.BurnProof == nil {
 		// First valid proof — attach it to the lock as an audit trail.
 		// The proof is stored as a deep copy to prevent the caller from
 		// mutating it after attachment.
 		lock.BurnProof = &BurnProof{
-			TxHash:  proof.TxHash,
+			TxHash:  canonicalTxHash,
 			ChainID: proof.ChainID,
 			Amount:  new(big.Int).Set(proof.Amount),
 		}
