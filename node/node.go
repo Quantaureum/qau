@@ -691,6 +691,10 @@ type Node struct {
 	// syncStakingFromChain rescan (guarded by stakingResyncRunning).
 	stakingResyncPending atomic.Bool
 	stakingResyncRunning atomic.Bool
+	// GHSA-j5w9: unix timestamp of the last rescan attempt. A node whose
+	// receipt frontier is still behind re-queues the rescan on every block;
+	// the truncated scan is cheap but must not run per-block.
+	stakingResyncLastAttempt atomic.Int64
 
 	// R81-STAKING-DEDUPE (2026-08-28): block hashes whose staking side effects
 	// were already applied. syncStakingFromBlock is reachable from three call
@@ -1058,8 +1062,17 @@ func (n *Node) Start() error {
 	// Sync staking data from chain
 	nodeLog.Info("About to sync staking data, blockStore=%v, stakingManager=%v", n.blockStore != nil, n.stakingManager != nil)
 	if err := n.syncStakingFromChain(); err != nil {
-		nodeLog.Warn("failed to sync staking data: %v", err)
-		// Continue anyway, staking will be empty but node can still run
+		if errors.Is(err, errStakingReceiptsPending) {
+			// GHSA-j5w9: the scan stopped at the receipt frontier (blocks
+			// staged by fast sync but not yet re-executed locally). Coverage
+			// up to the frontier is applied; queue the R79 rescan so the tail
+			// completes once the state rebuild has persisted the receipts.
+			n.stakingResyncPending.Store(true)
+			nodeLog.Info("staking rescan deferred at boot: execution receipts pending (R79 rescan will complete it)")
+		} else {
+			nodeLog.Warn("failed to sync staking data: %v", err)
+			// Continue anyway, staking will be empty but node can still run
+		}
 	}
 
 	// Load staking data from file backup (for qau_stake RPC-based staking that
@@ -6296,12 +6309,25 @@ func (n *Node) syncStakingFromChain() error {
 	// Process in order: stakes first, then unstakes, then rewards
 	// This ensures correct state calculation
 	if err := n.applyStakingScanResults(stakes, unstakes, rewards); err != nil {
+		// GHSA-j5w9: the replay re-derives the execution-receipt gate for
+		// every record; a record that no longer verifies against the store
+		// means the checkpoint cache cannot be trusted — discard it so the
+		// next pass re-derives everything from the blocks themselves.
+		n.removeStakingScanCheckpoint()
 		return err
 	}
 
 	// R86: persist the checkpoint only after the pipeline succeeded, so a
 	// checkpoint never advertises a range the node has not fully applied.
+	// GHSA-j5w9: when the scan stopped at the receipt frontier, the saved
+	// checkpoint covers [1..frontier] — the fully gated, fully applied range —
+	// and the tail above it is replayed by a later pass.
 	n.maybeSaveStakingScanCheckpoint(base, scan)
+
+	if scan.receiptsIncomplete {
+		return fmt.Errorf("%w: scan stopped at height %d of %d",
+			errStakingReceiptsPending, scan.contiguousThrough, latestHeight)
+	}
 
 	nodeLog.Info("Synced staking data, total staked: %s, contract balance: %s",
 		n.stakingManager.GetTotalStaked().String(),
@@ -6316,7 +6342,28 @@ func (n *Node) syncStakingFromChain() error {
 // reward claims — in that order, exactly as the original single-pass full scan
 // did. Both the full scan and the checkpoint resume path go through here, so
 // their results are identical for the same transaction set.
+//
+// GHSA-j5w9-9p4p-64p2: every record is first re-derived through the
+// execution-receipt gate (stakingRecordGate), the same rule the live mirror
+// applies. This is the single choke point that keeps the rescan ledger
+// identical to the live mirror: only successfully executed transactions are
+// replayed, a record whose receipt reports failure is dropped, and a record
+// whose receipt cannot be verified fails the rescan (fail-closed) so a stale
+// or corrupted checkpoint can never mint or drop weight on its own.
 func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRecord) error {
+	stakes, err := n.filterReceiptGatedRecords(stakes, "stake")
+	if err != nil {
+		return err
+	}
+	unstakes, err = n.filterReceiptGatedRecords(unstakes, "unstake")
+	if err != nil {
+		return err
+	}
+	rewards, err = n.filterReceiptGatedRecords(rewards, "reward")
+	if err != nil {
+		return err
+	}
+
 	// Register validators from stake transactions (in block order) so
 	// BlockValidator can verify blocks produced by them. This mirrors the
 	// inline registration the original scan performed while collecting.
@@ -6416,6 +6463,29 @@ func (n *Node) registerStakingValidatorFromRecord(rec stakingScanRecord) {
 		nodeLog.Warn("Failed to activate validator from chain sync: addr=%x, err=%v",
 			from[:8], saErr)
 	}
+}
+
+// filterReceiptGatedRecords re-derives the GHSA-j5w9 execution-receipt gate
+// for a batch of scan records and keeps only the ones whose persisted receipt
+// reports a successful execution (Status=1). Records whose receipt is missing
+// or whose stored tx hash is malformed return errStakingReceiptsPending so
+// the caller fails the rescan closed instead of replaying unverified input.
+func (n *Node) filterReceiptGatedRecords(recs []stakingScanRecord, kind string) ([]stakingScanRecord, error) {
+	kept := make([]stakingScanRecord, 0, len(recs))
+	for _, rec := range recs {
+		applied, ready := n.stakingRecordGate(rec.TxHash)
+		if !ready {
+			return nil, fmt.Errorf("%w: %s record at height %d from %s",
+				errStakingReceiptsPending, kind, rec.BlockHeight, rec.From)
+		}
+		if !applied {
+			nodeLog.Warn("Dropping %s scan record at height %d from %s: execution receipt reports failure",
+				kind, rec.BlockHeight, rec.From)
+			continue
+		}
+		kept = append(kept, rec)
+	}
+	return kept, nil
 }
 
 // startStakingPersistence periodically saves the staking state to a JSON file
@@ -6581,6 +6651,13 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 	unstakeContract := economics.UnstakeContractAddress
 	rewardsContract := economics.RewardsContractAddress
 
+	// GHSA-j5w9-9p4p-64p2 FIX: receiptsPending records that this block
+	// carries a staking transaction whose execution receipt is not available
+	// locally (the block has not been executed on this node yet, e.g. fast
+	// sync staging). The mirror fails closed for it and the R79 rescan
+	// replays it once the receipts exist.
+	receiptsPending := false
+
 	for _, tx := range blk.Transactions {
 		// Determine if this is a staking/unstaking/reward transaction.
 		// R38-P0-02 (2026-08-01) FIX: detection is now STRICT (AND, not OR).
@@ -6597,6 +6674,36 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 		isStake := tx.To != nil && *tx.To == stakingContract && tx.Type == encoding.TxTypeStake
 		isUnstake := tx.To != nil && *tx.To == unstakeContract && tx.Type == encoding.TxTypeUnstake
 		isReward := tx.To != nil && *tx.To == rewardsContract
+
+		// GHSA-j5w9-9p4p-64p2 FIX (execution-receipt gate): the ledger mirror
+		// applies only transactions whose execution actually succeeded. A
+		// failed execution (receipt Status=0) reverted its transfer while gas
+		// and nonce were still consumed — mirroring its raw value would mint
+		// validator weight backed by nothing. A missing receipt means this
+		// node has not executed the block locally (fast-sync staging) and
+		// must not guess from raw fields: skip fail-closed and let the R79
+		// rescan replay the block once the receipts exist.
+		//
+		// P3-7 (review round 1): the gate evaluates mirror candidates only.
+		// A zero-value stake is never applied by the branch below and the
+		// scan never collects one, so gating it would only queue an
+		// ineffective rescan. Same positive-value predicate as the scan side.
+		gateStake := isStake && tx.Value != nil && tx.Value.Sign() > 0
+		if gateStake || isUnstake || isReward {
+			txHash := tx.Hash()
+			applied, ready := n.stakingReceiptGate(txHash)
+			if !ready {
+				receiptsPending = true
+				nodeLog.Warn("staking mirror deferred: no persisted receipt for tx %x in block %d (block not executed locally yet); R79 rescan will replay it",
+					txHash[:8], blk.Header.Height)
+				continue
+			}
+			if !applied {
+				nodeLog.Info("staking mirror skipped: execution failed (receipt Status=0) for tx %x in block %d",
+					txHash[:8], blk.Header.Height)
+				continue
+			}
+		}
 
 		// Handle staking deposits
 		if isStake && tx.Value != nil && tx.Value.Sign() > 0 {
@@ -6718,6 +6825,15 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 			}
 		}
 	}
+
+	// GHSA-j5w9: at least one staking transaction in this block could not be
+	// gated (receipt missing — the block was staged without execution). Queue
+	// the R79 rescan so the deferred side effects are replayed once the state
+	// rebuild has persisted the receipts. The pending flag is cleared only by
+	// a COMPLETE rescan, so nothing is lost between now and then.
+	if receiptsPending {
+		n.stakingResyncPending.Store(true)
+	}
 }
 
 // FirstBlockEpoch returns the epoch of block 1 (the first non-genesis block),
@@ -6773,6 +6889,10 @@ func (n *Node) IsChainTooYoungForProposerSchedule(slotEpoch uint64) bool {
 // node is doing a bulk catch-up, where a single full rescan at the end
 // (runPendingStakingResync) is cheaper than per-block work.
 const stakingSyncBehindThreshold = 64
+
+// stakingRescanMinIntervalSeconds is the minimum spacing between staking
+// rescan attempts (GHSA-j5w9 requeue rate limit). See runPendingStakingResync.
+const stakingRescanMinIntervalSeconds = 15
 
 // isFarBehindForStakingSync reports whether this node is in a bulk catch-up
 // far enough behind the network that per-block staking sync should be skipped.
@@ -6836,9 +6956,19 @@ func (n *Node) runPendingStakingResync() {
 	if n.isFarBehindForStakingSync() {
 		return
 	}
+	// GHSA-j5w9: rate-limit rescan attempts. A node whose receipt frontier is
+	// still behind re-queues the rescan on every block; the truncated scan
+	// only reads up to the frontier, but per-block retries would still churn
+	// while the state rebuild catches up. One attempt per interval is plenty
+	// because the frontier only advances as the rebuild commits blocks.
+	if last := n.stakingResyncLastAttempt.Load(); last != 0 &&
+		time.Now().Unix()-last < stakingRescanMinIntervalSeconds {
+		return
+	}
 	if !n.stakingResyncRunning.CompareAndSwap(false, true) {
 		return
 	}
+	n.stakingResyncLastAttempt.Store(time.Now().Unix())
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
