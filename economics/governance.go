@@ -13,6 +13,7 @@ package economics
 // left to the voters to decide during the voting period.
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -621,6 +622,11 @@ type GovernanceManager struct {
 	proposals map[uint64]*Proposal
 
 	votes map[uint64]map[types.Address]*Vote
+
+	// voteHistoryUnknown marks proposals loaded from a legacy state file
+	// whose tallies are non-zero but individual vote records were not
+	// persisted (audit 2026-12-15). Vote() refuses further votes on them.
+	voteHistoryUnknown map[uint64]bool
 
 	nextProposalID uint64
 
@@ -1780,6 +1786,9 @@ func (gm *GovernanceManager) Vote(
 	if _, voted := gm.votes[proposalID][voter]; voted {
 		return ErrAlreadyVoted
 	}
+	if gm.voteHistoryUnknown[proposalID] {
+		return fmt.Errorf("%w: vote history for proposal %d predates persisted vote records; refusing further votes", ErrAlreadyVoted, proposalID)
+	}
 
 	if votePower == nil || votePower.Sign() <= 0 {
 		return ErrInsufficientVotePower
@@ -2398,6 +2407,7 @@ func (gm *GovernanceManager) saveUnlocked() error {
 		Parameters:     params,
 		NextProposalID: gm.nextProposalID,
 		ProposerNonces: proposerNonces,
+		Votes:          gm.collectVotesLocked(),
 	}
 
 	data, err := json.MarshalIndent(state, "", "  ")
@@ -2527,10 +2537,22 @@ func (gm *GovernanceManager) verifyProposalSignatureLocked(
 }
 
 // governanceState is the serializable state for persistence.
+// persistedVote is the JSON form of one Vote record. Audit 2026-12-15:
+// votes were previously not persisted at all, so a restart during an active
+// proposal reset gm.votes and let every voter vote again with the same stake.
+type persistedVote struct {
+	ProposalID uint64     `json:"proposalId"`
+	Voter      string     `json:"voter"`
+	Option     VoteOption `json:"option"`
+	VotePower  *big.Int   `json:"votePower"`
+	Height     uint64     `json:"height"`
+}
+
 type governanceState struct {
 	Proposals      []*Proposal       `json:"proposals"`
 	Parameters     map[string]string `json:"parameters"`
 	NextProposalID uint64            `json:"nextProposalId"`
+	Votes          []persistedVote   `json:"votes,omitempty"`
 	// R41-L3ECON-05 (2026-08-03): persist the per-proposer on-chain nonce
 	// counter so the strict-monotonic check (CreateProposal) survives
 	// node restart. Without this, a node restart would reset the
@@ -2540,6 +2562,42 @@ type governanceState struct {
 	// rebuilds an empty map (so the first proposal from any proposer
 	// must use nonce >= 1).
 	ProposerNonces map[string]uint64 `json:"proposerNonces,omitempty"`
+}
+
+// collectVotesLocked serializes gm.votes for persistence. Caller must hold
+// gm.mu (read or write).
+func (gm *GovernanceManager) collectVotesLocked() []persistedVote {
+	out := make([]persistedVote, 0)
+	ids := make([]uint64, 0, len(gm.votes))
+	for id := range gm.votes {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		voters := make([]types.Address, 0, len(gm.votes[id]))
+		for voter := range gm.votes[id] {
+			voters = append(voters, voter)
+		}
+		sort.Slice(voters, func(i, j int) bool { return bytes.Compare(voters[i][:], voters[j][:]) < 0 })
+		for _, voter := range voters {
+			v := gm.votes[id][voter]
+			if v == nil {
+				continue
+			}
+			power := new(big.Int)
+			if v.VotePower != nil {
+				power = new(big.Int).Set(v.VotePower)
+			}
+			out = append(out, persistedVote{
+				ProposalID: id,
+				Voter:      fmt.Sprintf("%x", voter[:]),
+				Option:     v.Option,
+				VotePower:  power,
+				Height:     v.Height,
+			})
+		}
+	}
+	return out
 }
 
 // Save persists governance state to disk.
@@ -2574,6 +2632,7 @@ func (gm *GovernanceManager) Save() error {
 		Parameters:     params,
 		NextProposalID: gm.nextProposalID,
 		ProposerNonces: proposerNonces,
+		Votes:          gm.collectVotesLocked(),
 	}
 
 	data, err := json.MarshalIndent(state, "", "  ")
@@ -2667,12 +2726,47 @@ func (gm *GovernanceManager) Load() error {
 		}
 	}
 
-	// Rebuild votes map (votes are stored within proposals, not separately in JSON)
-	// Note: votes map is rebuilt empty — historical vote records are not persisted
-	// to keep the state file small. Vote counts are preserved in the Proposal fields.
+	// Rebuild votes map from persisted Vote records. Legacy files without
+	// persisted votes but with non-zero tallies cannot reconstruct who voted
+	// (audit 2026-12-15): mark those proposals so no further votes are
+	// accepted, preventing a double vote after upgrade.
 	gm.votes = make(map[uint64]map[types.Address]*Vote)
 	for id := range gm.proposals {
 		gm.votes[id] = make(map[types.Address]*Vote)
+	}
+	for _, pv := range state.Votes {
+		if _, exists := gm.proposals[pv.ProposalID]; !exists {
+			continue
+		}
+		voterBytes, derr := hex.DecodeString(pv.Voter)
+		if derr != nil || len(voterBytes) != 20 {
+			log.Printf("governance: load: skipping malformed vote voter %q for proposal %d", pv.Voter, pv.ProposalID)
+			continue
+		}
+		var voter types.Address
+		copy(voter[:], voterBytes)
+		power := pv.VotePower
+		if power == nil {
+			power = big.NewInt(0)
+		}
+		gm.votes[pv.ProposalID][voter] = &Vote{
+			ProposalID: pv.ProposalID,
+			Voter:      voter,
+			Option:     pv.Option,
+			VotePower:  new(big.Int).Set(power),
+			Height:     pv.Height,
+		}
+	}
+	for id, p := range gm.proposals {
+		anyTally := (p.YesVotes != nil && p.YesVotes.Sign() > 0) ||
+			(p.NoVotes != nil && p.NoVotes.Sign() > 0) ||
+			(p.AbstainVotes != nil && p.AbstainVotes.Sign() > 0)
+		if anyTally && len(gm.votes[id]) == 0 {
+			if gm.voteHistoryUnknown == nil {
+				gm.voteHistoryUnknown = make(map[uint64]bool)
+			}
+			gm.voteHistoryUnknown[id] = true
+		}
 	}
 
 	return nil

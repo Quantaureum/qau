@@ -366,6 +366,10 @@ type QPOS struct {
 	// Permanent slashes (double_signing, surround_vote) cannot be unjailed.
 	slashedValidators map[int]*SlashedEntry
 
+	// Audit 2026-12-15: addresses permanently slashed, kept after removal so
+	// a dust re-stake cannot re-admit them at a fresh index.
+	permanentlySlashedAddrs map[types.Address]bool
+
 	// P0-T2: Blacklist check callback — set by MinistryRegistry to allow
 	// Defense ministry's blacklist to block proposers/attesters/sealers.
 	//
