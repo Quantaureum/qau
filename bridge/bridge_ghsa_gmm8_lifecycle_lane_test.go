@@ -589,9 +589,11 @@ type gmm8LaneScan struct {
 	// true}`, a whole-struct overwrite `*msg = BridgeMessage{internalLifecycle:
 	// true}`, and a POSITIONAL BridgeMessage literal (`internalLifecycle`
 	// is the struct's last field). No production site may construct the
-	// flag through a composite literal — keyed or positional. Elided-type
-	// literals are a declared boundary (see scanNode's CompositeLit case):
-	// they are backstopped at runtime by the P2-1 content re-binding.
+	// flag through a composite literal — keyed or positional. Two declared
+	// boundaries are NOT detected at the syntax level (see scanNode's
+	// CompositeLit case): elided-type literals and alias-indirect literals
+	// (R4) — both are backstopped at runtime by the P2-1 content
+	// re-binding.
 	FlagLitSites map[string]string
 }
 
@@ -633,14 +635,22 @@ func (s *gmm8LaneScan) scanNode(caller, file string, n ast.Node) {
 			//       `BridgeMessage{v1, ..., vN, true}` sets it without any
 			//       key. Go forbids mixing keyed and positional elements,
 			//       so "no KeyValueExpr present" == all positional.
-			// KNOWN BOUNDARY: elided-type literals (Type == nil, e.g. a
-			// BridgeMessage element inside a typed slice
-			// `[]*BridgeMessage{{...}}`) cannot be attributed to
-			// BridgeMessage at the syntax level and are NOT flagged here;
-			// the residual risk is bounded at runtime — any such value
-			// still flows through submitMessageWithLane's lane gate and
-			// the P2-1 content re-binding (ProcessMessage / VERIFIED
-			// retry), which reject divergent payloads fail-closed.
+			// KNOWN BOUNDARIES (declared, not detected — the syntax level
+			// cannot attribute these to BridgeMessage):
+			//   - elided-type literals (Type == nil, e.g. a BridgeMessage
+			//     element inside a typed slice `[]*BridgeMessage{{...}}`);
+			//   - alias-indirect literals (R4): with `type BM =
+			//     BridgeMessage`, a POSITIONAL `BM{"a", true}` has
+			//     Type == Ident("BM") and escapes the BridgeMessage gate
+			//     above; the alias set cannot be statically enumerated, so
+			//     widening the type check is not feasible. Keyed literals
+			//     through an alias REMAIN caught by the type-agnostic key
+			//     check below.
+			// Neither boundary is instantiated in the current tree. The
+			// residual risk is bounded at runtime — any such value still
+			// flows through submitMessageWithLane's lane gate and the P2-1
+			// content re-binding (ProcessMessage / VERIFIED retry), which
+			// reject divergent payloads fail-closed.
 			for _, elt := range v.Elts {
 				if kv, ok := elt.(*ast.KeyValueExpr); ok {
 					if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "internalLifecycle" {
@@ -1204,6 +1214,29 @@ var _ = []*BridgeMessage{{"a", true}}
 var _ = other{"a", "b"}
 `,
 			wantCaught: false,
+		},
+		{
+			// R4 declared boundary: alias-indirect POSITIONAL literal —
+			// `type BM = BridgeMessage` gives Type == Ident("BM"), which
+			// escapes the BridgeMessage gate. Pinned NOT-CAUGHT to keep
+			// the boundary declaration in sync with the implementation.
+			name: "alias-indirect positional literal (declared boundary)",
+			code: `package p
+type BM = BridgeMessage
+var _ = BM{"a", true}
+`,
+			wantCaught: false,
+		},
+		{
+			// Boundary precision control: a KEYED literal through the same
+			// alias is still CAUGHT — the key check is type-agnostic, so
+			// the alias boundary applies to the positional shape only.
+			name: "alias-indirect keyed literal (still caught)",
+			code: `package p
+type BM = BridgeMessage
+var _ = BM{ID: "x", internalLifecycle: true}
+`,
+			wantCaught: true,
 		},
 	}
 
