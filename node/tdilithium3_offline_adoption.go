@@ -92,7 +92,9 @@ func (n *Node) offlineTDilithium3AdoptionGroupKey(ctx context.Context, epoch uin
 	// Fast path: the offline share is already active — serve its group key
 	// for every epoch at or past activation. The v1 seal executor resolves
 	// signers against the activation epoch's roster anchor, so a persistent
-	// committee key keeps answering until membership changes.
+	// committee key keeps answering for every later epoch; membership
+	// changes neither rekey nor stop it (rekey = operator-issued new
+	// offline ceremony with re-armed activation, see item 4).
 	if activeEpoch, activeKey, activeThreshold, err := n.tdilithium3ActiveShareIdentityCached(); err == nil && activeEpoch == activation {
 		if len(activeKey) != len(zero) {
 			return zero, true, fmt.Errorf("offline v1 sealing: active share key has %d bytes, want %d", len(activeKey), len(zero))
