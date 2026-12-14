@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,8 +82,10 @@ func newGhsaGfjjFixture(t *testing.T) *ghsaGfjjAuthFixture {
 	}
 }
 
-// signV3 returns the v3 authorization signature over the fixture's fields.
-func (f *ghsaGfjjAuthFixture) signV3(t *testing.T) string {
+// signV3Raw returns the raw v3 authorization signature bytes over the
+// fixture's fields (gas envelope, account nonce and canonical Data all
+// bound), signed by the fixture keypair (== tx.From's address).
+func (f *ghsaGfjjAuthFixture) signV3Raw(t *testing.T) []byte {
 	t.Helper()
 	digest, err := types.ComputeStakeAuthorizationHash(
 		f.chainID, f.kp.Public.Address(), f.contract,
@@ -97,7 +100,14 @@ func (f *ghsaGfjjAuthFixture) signV3(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
-	return "0x" + hex.EncodeToString(sig)
+	return sig
+}
+
+// signV3 returns the v3 authorization signature over the fixture's fields
+// as the hex string the RPC expects.
+func (f *ghsaGfjjAuthFixture) signV3(t *testing.T) string {
+	t.Helper()
+	return "0x" + hex.EncodeToString(f.signV3Raw(t))
 }
 
 // submit calls the qau_stake handler with the fixture's fields and the
@@ -298,6 +308,15 @@ func TestGHSAgfjj_LegacyV2DigestRejectedAtRPCGate(t *testing.T) {
 // constructively guarantee tx.From == the authenticated address, but the
 // helper must reject the mismatch outright if a future refactor
 // decouples them.
+//
+// Discrimination self-check: the tx below carries a VALID v3 signature
+// over every bound field (same field set as the e2e happy path), so with
+// the P3-1 assertion removed from verifyStakeTxAuthorization the whole
+// chain passes (deadline OK, VerifyTransactionAuthorization OK) and err
+// would be nil — this test then FAILS. It therefore pins the assertion
+// itself, not an incidental downstream failure (the first revision of
+// this test omitted Signature and died at ErrAuthNoSignature before
+// reaching the assertion, which was judged non-discriminating in R2).
 func TestGHSAgfjj_VerifyStakeTxAuthorizationFromMismatchRejected(t *testing.T) {
 	f := newGhsaGfjjFixture(t)
 	tx := &encoding.Transaction{
@@ -311,9 +330,16 @@ func TestGHSAgfjj_VerifyStakeTxAuthorizationFromMismatchRejected(t *testing.T) {
 		GasLimit:  types.StakeTxCanonicalGasLimit,
 		GasPrice:  big.NewInt(int64(types.StakeTxCanonicalGasPriceWei)),
 		PublicKey: f.kp.Public.Bytes(),
+		Signature: f.signV3Raw(t),
 	}
 	other := types.Address{19: 0x99}
-	if err := f.api.verifyStakeTxAuthorization(tx, other, f.nonce); err == nil {
+	err := f.api.verifyStakeTxAuthorization(tx, other, f.nonce)
+	if err == nil {
 		t.Fatal("tx.From != authenticated address accepted by verifyStakeTxAuthorization; defensive binding check missing")
+	}
+	// The failure must be the From-binding assertion itself — not a
+	// structural or signature error firing earlier.
+	if !strings.Contains(err.Error(), "does not match the authenticated address") {
+		t.Fatalf("expected the From-mismatch binding error, got: %v", err)
 	}
 }
