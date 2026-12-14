@@ -200,9 +200,12 @@ func TestR4P2P03_DefaultValidatorAcceptsAll(t *testing.T) {
 	}
 }
 
-// TestR4P2P03_DuplicateMessagesRecordPenalty verifies that when a peer sends
-// a message we have already seen, RecordDuplicate is called (weak penalty).
-// The message is NOT delivered to the handler again.
+// TestR4P2P03_DuplicateMessagesRecordPenalty verifies duplicate penalty
+// semantics after the GHSA-jc8f-99c9-mhvr fix: the FIRST duplicate delivery
+// of a message from each distinct peer is free (normal gossipsub fanout),
+// and only a peer RE-delivering the same message it already delivered
+// accumulates the RecordDuplicate penalty. The message is never delivered
+// to the handler more than once.
 func TestR4P2P03_DuplicateMessagesRecordPenalty(t *testing.T) {
 	sender := newMockSender()
 	gs := NewGossipSub(nil, sender)
@@ -242,7 +245,8 @@ func TestR4P2P03_DuplicateMessagesRecordPenalty(t *testing.T) {
 		t.Fatal("first delivery did not arrive")
 	}
 
-	// Send the SAME message again from a different peer.
+	// Send the SAME message again from a different peer: this is normal
+	// gossipsub fanout (the message racing through the mesh).
 	if err := gs.HandleRPC("peer2", data); err != nil {
 		t.Fatalf("HandleRPC(2) failed: %v", err)
 	}
@@ -255,7 +259,28 @@ func TestR4P2P03_DuplicateMessagesRecordPenalty(t *testing.T) {
 		// Good — no second handler call.
 	}
 
-	// peer2 MUST have been recorded as sending a duplicate.
+	// GHSA-jc8f-99c9-mhvr: peer2's FIRST duplicate delivery must be free —
+	// an honest forwarder relaying one copy of a fanned-out message must
+	// not accrue penalty.
+	if n := gs.scorer.GetDuplicateMessageCount("peer2"); n != 0 {
+		t.Fatalf("GHSA-jc8f REGRESSION: first duplicate delivery from a distinct peer must be free, expected 0 duplicates recorded for peer2, got %d", n)
+	}
+
+	// peer2 re-delivers the SAME message it already delivered: this is a
+	// spam signal and MUST be penalized.
+	if err := gs.HandleRPC("peer2", data); err != nil {
+		t.Fatalf("HandleRPC(3) failed: %v", err)
+	}
+
+	// Handler MUST still not have been called again.
+	select {
+	case <-handlerCalls:
+		t.Fatal("R4-P2P-03 REGRESSION: handler was called for a repeated duplicate message")
+	case <-time.After(100 * time.Millisecond):
+		// Good — no extra handler call.
+	}
+
+	// peer2 MUST now be recorded as a repeat duplicate origin.
 	if n := gs.scorer.GetDuplicateMessageCount("peer2"); n != 1 {
 		t.Fatalf("R4-P2P-03 REGRESSION: expected 1 duplicate recorded for peer2, got %d", n)
 	}

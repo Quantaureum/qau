@@ -4092,6 +4092,15 @@ func (h *Host) routeMessage(msg *Message) {
 	}
 }
 
+// maxPenaltyViolationsPerBatch caps how many penalty violations a single
+// MsgTypeBatch can charge the peer that delivered it (GHSA-jc8f-99c9-mhvr).
+// A batch carries up to MaxBatchMessages sub-messages; charging per
+// sub-message let one poisoned batch push an honest forwarder straight to
+// PermBan (1000 weight-1 violations >= PermBan threshold 60). One violation
+// per batch still escalates a directly malicious sender (who must send many
+// poisoned batches) without punishing a relay for a single poisoned batch.
+const maxPenaltyViolationsPerBatch = 1
+
 // handleMalformedMessage handles malformed messages
 // Phase 1: tiered penalties — PenaltyManager replaces simple binary banning
 // Returns true if the error was a real protocol violation (caller should
@@ -4300,7 +4309,21 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 		// throttled. On violation, we drop the tx and record a violation; on
 		// the 3rd violation within 1 minute, the peer is disconnected (same
 		// escalation as the global rate limiter).
-		if !h.txRateLimiter.Allow(msg.From) {
+		// GHSA-jc8f-99c9-mhvr R1-F1: batch-relayed sub-txs consume the
+		// "batch:" namespace below, not the direct per-peer tx bucket.
+		if !h.txRateLimiter.Allow(msg.rateLimitKey()) {
+			// GHSA-jc8f-99c9-mhvr FIX: a batch-relayed tx aggregates traffic
+			// from many upstream senders on one honest relay, so an overflow
+			// here reflects load routed THROUGH the relay, not proven
+			// misbehavior by the relay itself. Drop the excess without
+			// recording a violation or disconnecting; the per-peer
+			// txRateLimiter still throttles the aggregate ingress. Direct
+			// txs (fromBatchRelay == false) keep the full escalation below —
+			// their sender is verifiable.
+			if msg.fromBatchRelay {
+				hostLog.Warnf("batch-relayed tx rate limit exceeded for peer %s, dropping tx (no penalty)", msg.From)
+				return nil
+			}
 			hostLog.Warnf("tx rate limit exceeded for peer %s, dropping tx", msg.From)
 			if h.txRateLimiter.RecordViolation(msg.From) {
 				h.peersMu.Lock()
@@ -4565,15 +4588,48 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 		if err != nil {
 			return err
 		}
+		// GHSA-jc8f-99c9-mhvr FIX: sub-messages inside a batch have no
+		// verifiable origin of their own — the only attributable party is the
+		// transport peer that delivered the batch (msg.From), which may be an
+		// honest relay forwarding other nodes' traffic. Two rules apply:
+		//  1. Attribute every validation outcome to msg.From BEFORE
+		//     validating. The previous code validated with subMsg.From == "",
+		//     so all peers' batched sub-messages shared one rate-limit bucket
+		//     and a Sybil flood made honest relays fail validation too.
+		//  2. Charge the relay at most maxPenaltyViolationsPerBatch
+		//     violations per batch, and never for validator budget
+		//     exhaustion (drop-only) — a 1000-sub-message poisoned batch must
+		//     not jump a forwarder straight to PermBan.
+		violations := 0
 		for _, subMsg := range batch.Messages {
 			if subMsg.Type == MsgTypeBatch {
 				continue
 			}
+			subMsg.From = msg.From
+			subMsg.fromBatchRelay = true
 			if err := h.messageValidator.ValidateMessage(subMsg); err != nil {
-				h.handleMalformedMessage(msg.From, err)
+				switch {
+				case errors.Is(err, ErrRateLimitExceeded):
+					// This source's validator budget is exhausted: the rate
+					// limiter is the defense, dropping the excess needs no
+					// penalty. Penalizing here would fine the relay for
+					// aggregate upstream load routed through it.
+					hostLog.Warnf("batch sub-message dropped (validator rate limit) from peer %s", msg.From)
+				case errors.Is(err, ErrDuplicateMessage):
+					// Duplicate delivery is normal gossip — keep the existing
+					// exemption (no penalty, no cap consumption).
+					h.handleMalformedMessage(msg.From, err)
+				default:
+					// Real validation failure: penalize at most once per batch.
+					if violations < maxPenaltyViolationsPerBatch {
+						h.handleMalformedMessage(msg.From, err)
+						violations++
+					} else {
+						hostLog.Warnf("batch sub-message dropped (violation cap reached) from peer %s: %v", msg.From, err)
+					}
+				}
 				continue
 			}
-			subMsg.From = msg.From
 			h.routeMessage(subMsg)
 		}
 	case MsgTypeTxHashAnnounce:
@@ -4625,7 +4681,14 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 				// disconnect the peer mid-response to avoid partial-state
 				// issues — the violation is recorded and the next message
 				// from this peer will trigger disconnection if needed).
-				if !h.txRateLimiter.Allow(msg.From) {
+				if !h.txRateLimiter.Allow(msg.rateLimitKey()) {
+					// GHSA-jc8f-99c9-mhvr FIX: same as MsgTypeTransaction —
+					// batch-relayed traffic aggregates upstream senders on one
+					// honest relay, so overflow is a drop-only condition.
+					if msg.fromBatchRelay {
+						hostLog.Warnf("batch-relayed tx rate limit exceeded for peer %s during TxHashResponse, dropping remaining %d txs (no penalty)", msg.From, len(txs))
+						return nil
+					}
 					hostLog.Warnf("tx rate limit exceeded for peer %s during TxHashResponse, dropping remaining %d txs", msg.From, len(txs))
 					if h.txRateLimiter.RecordViolation(msg.From) {
 						h.peersMu.Lock()
