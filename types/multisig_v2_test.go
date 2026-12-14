@@ -24,7 +24,7 @@ func addrFromHex(t *testing.T, hex string) Address {
 	for i := 0; i < AddressLength; i++ {
 		hi := fromHexNibble(t, hex[2*i])
 		lo := fromHexNibble(t, hex[2*i+1])
-		a[i] = byte(hi<<4 | lo)
+		a[i] = hi<<4 | lo
 	}
 	return a
 }
