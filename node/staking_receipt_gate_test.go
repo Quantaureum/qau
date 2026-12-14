@@ -57,7 +57,14 @@ func gateStakeTx(t *testing.T, kp *crypto.KeyPair, nonce uint64, value *big.Int,
 	data := make([]byte, 6+len(stakingNonce))
 	data[4], data[5] = byte(len(stakingNonce)>>8), byte(len(stakingNonce))
 	copy(data[6:], stakingNonce)
-	digest, err := types.ComputeStakeAuthorizationHash(1, from, gateStakingAddr, types.StakeAuthTypeStake, value, 0, stakingNonce)
+	// GHSA-gfjj-g22q-2rq8: the v3 digest binds the gas envelope, the account
+	// nonce and the exact Data payload; sign over exactly the fields the
+	// returned tx carries (same construction as the updated r124 fixture).
+	digest, err := types.ComputeStakeAuthorizationHash(
+		1, from, gateStakingAddr, types.StakeAuthTypeStake,
+		value, 0, stakingNonce,
+		new(big.Int).Set(gateGasPrice), gateGasLimit, nonce, data,
+	)
 	if err != nil {
 		t.Fatalf("ComputeStakeAuthorizationHash: %v", err)
 	}
