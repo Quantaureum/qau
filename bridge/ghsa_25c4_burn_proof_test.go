@@ -234,6 +234,67 @@ func TestGHSA25c4_OneBurnCannotRefundTwoLocks(t *testing.T) {
 	}
 }
 
+// TestGHSA25c4_CaseVariantTxHashCannotDoubleRefund pins the R1 tx-hash
+// normalization fix: the adapters compare hex case-insensitively
+// (strings.EqualFold), so the SAME burn tx submitted as 0xAbC... for one
+// lock and 0xabc... for another must resolve to ONE registry key — the
+// second submission is rejected as already consumed. Also pins that the
+// attached proof and the registry entry store the canonical lowercase form,
+// and that a same-lock retry with a case variant stays idempotent.
+func TestGHSA25c4_CaseVariantTxHashCannotDoubleRefund(t *testing.T) {
+	target := &qnt06BurnAdapter{chainID: "target-chain", burnVerified: true, blockNumber: 100, hasConf: true}
+	_, alm := qnt06Setup(t, target)
+
+	op := types.Address{0xAA}
+	qnt06InsertFailedLock(alm, "qnt06-case-a", "source-chain", "target-chain")
+	qnt06InsertFailedLock(alm, "qnt06-case-b", "source-chain", "target-chain")
+
+	// Same burn tx, two case renderings.
+	mixed := &BurnProof{TxHash: "0xAbCDEF1234567890", ChainID: "target-chain", Amount: big.NewInt(1000)}
+	lower := &BurnProof{TxHash: "0xabcdef1234567890", ChainID: "target-chain", Amount: big.NewInt(1000)}
+	canonical := "0xabcdef1234567890"
+
+	// First refund with the mixed-case rendering: gates open.
+	errA := alm.RefundFailedLockWithBurnProof(context.Background(), "qnt06-case-a", op, mixed)
+	qnt06AssertGateOpened(t, errA, "mixed-case first refund")
+	lockA, ok := alm.GetLock("qnt06-case-a")
+	if !ok || lockA.BurnProof == nil {
+		t.Fatal("GHSA-25c4: first refund must attach the burn proof")
+	}
+	if lockA.BurnProof.TxHash != canonical {
+		t.Fatalf("GHSA-25c4: attached proof must store the canonical lowercase tx hash, got %q", lockA.BurnProof.TxHash)
+	}
+	if owner, exists := alm.burnRegistry.consumedBy("target-chain", canonical); !exists || owner != "qnt06-case-a" {
+		t.Fatalf("GHSA-25c4: registry must record the canonical key for qnt06-case-a, got owner=%q exists=%v", owner, exists)
+	}
+
+	// Second lock, lowercase rendering of the SAME tx: must be rejected as
+	// already consumed — the case variant must NOT mint a second key.
+	errB := alm.RefundFailedLockWithBurnProof(context.Background(), "qnt06-case-b", op, lower)
+	if errB == nil {
+		t.Fatal("GHSA-25c4: case-variant submission of the same burn tx for another lock must be rejected")
+	}
+	var consumed *BurnProofAlreadyConsumedError
+	if !errors.As(errB, &consumed) {
+		t.Fatalf("GHSA-25c4: case-variant second refund must fail with BurnProofAlreadyConsumedError, got: %v", errB)
+	}
+	if consumed.ConsumedByLockID != "qnt06-case-a" {
+		t.Fatalf("GHSA-25c4: rejection must name the first consumer qnt06-case-a, got %q", consumed.ConsumedByLockID)
+	}
+	lockB, _ := alm.GetLock("qnt06-case-b")
+	if lockB.BurnProof != nil {
+		t.Fatal("GHSA-25c4: case-variant double refund must not attach the proof to the second lock")
+	}
+
+	// Same lock retry with the case variant: idempotent (canonical form
+	// matches the attached proof — no swap, no new claim).
+	errRetry := alm.RefundFailedLockWithBurnProof(context.Background(), "qnt06-case-a", op, lower)
+	qnt06AssertGateOpened(t, errRetry, "case-variant same-lock retry")
+	if owner, exists := alm.burnRegistry.consumedBy("target-chain", canonical); !exists || owner != "qnt06-case-a" {
+		t.Fatalf("GHSA-25c4: retry must keep the claim with qnt06-case-a, got owner=%q exists=%v", owner, exists)
+	}
+}
+
 // TestGHSA25c4_InsufficientDepthRejected pins the confirmation-depth gate:
 // a burn tx closer to the chain head than the adapter's required depth is
 // rejected (reorg exposure), with no claim recorded and no proof attached.
@@ -539,6 +600,27 @@ func TestGHSA25c4_SwappedProofNotClaimed(t *testing.T) {
 	lockOther, _ := alm.GetLock("qnt06-swap-other")
 	if lockOther.BurnProof == nil || lockOther.BurnProof.TxHash != swapped.TxHash {
 		t.Fatal("GHSA-25c4: the rightful lock must be able to consume the proof the swap attempt could not claim")
+	}
+}
+
+// TestGHSA25c4_ClaimRejectsPipeInChainID pins the R1 aliasing defense: the
+// persisted key joins chainID and txHash with "|", so a chain ID containing
+// that separator could alias (chain="a|b", tx="c") with (chain="a",
+// tx="b|c"). The claim rejects such chain IDs fail-closed at the
+// key-construction point.
+func TestGHSA25c4_ClaimRejectsPipeInChainID(t *testing.T) {
+	target := &qnt06BurnAdapter{chainID: "target-chain", burnVerified: true, blockNumber: 100, hasConf: true}
+	_, alm := qnt06Setup(t, target)
+
+	err := alm.burnRegistry.claim("evil|chain", "0xqnt06-pipe-tx", "qnt06-pipe-lock", time.Now())
+	if err == nil {
+		t.Fatal("GHSA-25c4: claim with a '|' inside the chain ID must be rejected (key-aliasing defense)")
+	}
+	if !containsStr(err.Error(), "key separator") {
+		t.Fatalf("GHSA-25c4: rejection must mention the key separator, got: %v", err)
+	}
+	if _, exists := alm.burnRegistry.consumedBy("evil|chain", "0xqnt06-pipe-tx"); exists {
+		t.Fatal("GHSA-25c4: a rejected claim must not be recorded")
 	}
 }
 

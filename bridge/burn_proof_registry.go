@@ -3,6 +3,7 @@ package bridge
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -143,6 +144,14 @@ func (r *burnProofRegistry) claim(chainID ChainID, txHash, lockID string, now ti
 	}
 	if lockID == "" {
 		return fmt.Errorf("GHSA-25c4: burn proof claim requires a non-empty lock ID")
+	}
+	// R1 (GHSA-25c4) aliasing defense: the persisted key joins chainID and
+	// txHash with the "|" separator, so a chain ID containing "|" could make
+	// (chain="a|b", tx="c") and (chain="a", tx="b|c") collide into the same
+	// bucket key. Reject such chain IDs fail-closed at the key-construction
+	// point — the single choke point every claim passes through.
+	if strings.Contains(string(chainID), "|") {
+		return fmt.Errorf("GHSA-25c4: burn proof claim rejected: chain ID %q contains the %q key separator (fail-closed)", chainID, statusKeySep)
 	}
 	key := ConsumedBurnProofKey{ChainID: chainID, TxHash: txHash}
 

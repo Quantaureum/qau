@@ -270,6 +270,14 @@ func NewAssetLockManager(bridge *QuantumBridge, initialAdmin types.Address) *Ass
 	if bridge != nil && bridge.store != nil {
 		if cs, ok := bridge.store.(burnProofConsumptionStore); ok {
 			burnStore = cs
+		} else if bridge.logger != nil {
+			// R1 (GHSA-25c4) observability: a non-nil store that does not
+			// implement the extension means burn-proof consumption is
+			// in-memory only (lost on restart). Surface it with the same
+			// severity as the hydration-failure warning below.
+			bridge.logger.Warn("bridge message store does not implement the burn-proof consumption extension; burn-proof consumption registry is in-memory only (GHSA-25c4)", map[string]any{
+				"storeType": fmt.Sprintf("%T", bridge.store),
+			})
 		}
 	}
 	alm := &AssetLockManager{
@@ -1661,6 +1669,23 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	if proof == nil {
 		return fmt.Errorf("burn proof is required for Minted-status lock refund (BRIDGE-H06)")
 	}
+	// GHSA-25c4 (QNT-06) R1 FIX: normalize the caller-supplied tx hash ONCE,
+	// before every downstream gate, so the proof-swapping check, on-chain
+	// burn verification, the confirmation-depth gate, the global consumption
+	// claim and the proof attachment all see the same canonical form. The
+	// adapters treat hex case-insensitively (EqualFold), so without this a
+	// single burn presented as 0xAbC... and then as 0xabc... would produce
+	// two distinct registry keys — each claiming successfully — i.e. the
+	// one-burn-many-refunds double refund again. TrimSpace guards against
+	// whitespace-padded submissions aliasing the same tx under a third key.
+	//
+	// The 0x prefix is deliberately NOT made mandatory: the adapters' RPC
+	// layer already rejects malformed hashes fail-closed at
+	// VerifyBurnTransaction time, and existing callers/tests may present
+	// bare-hex hashes — a prefix requirement would add no security while
+	// breaking those callers. Lowercase is safe for hex hashes (digits and
+	// a-f) and for the non-hex sentinel strings used by test stubs.
+	proof.TxHash = strings.ToLower(strings.TrimSpace(proof.TxHash))
 	if proof.TxHash == "" {
 		return fmt.Errorf("burn proof TxHash is required (BRIDGE-H06)")
 	}
