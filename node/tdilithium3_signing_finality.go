@@ -19,6 +19,7 @@ package node
 // node pick up an already installed share.
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/quantaureum/qau/consensus"
@@ -82,26 +83,26 @@ func (signer *tdilithium3SigningFinalitySigner) GroupPublicKey() []byte {
 	return append([]byte(nil), signer.groupPublicKey...)
 }
 
-// VerifyBlock verifies one seal signature with the caller's key when it names
-// one, and with this signer's epoch key otherwise, exactly like the legacy
-// adapter's contract. The executor's signature is an ordinary mode3 signature,
-// so this is plain Dilithium3 verification.
+// VerifyBlock verifies one seal signature against this signer's REGISTERED
+// epoch key only. GHSA-g4gm-xw89-x8gf (Root B): the previous contract accepted
+// a caller-supplied pubKey override, so any caller could steer block-seal
+// verification to a foreign key — for example a group public key from an
+// earlier epoch whose shares leaked through a member revocation — and a
+// signature produced by retired shares would satisfy finality. A non-empty
+// pubKey is honored only when it is byte-identical to the registered epoch
+// key; anything else fails closed. The executor's signature is an ordinary
+// mode3 signature, so this is plain Dilithium3 verification.
 func (signer *tdilithium3SigningFinalitySigner) VerifyBlock(pubKey []byte, message []byte, signature []byte) bool {
 	if signer == nil || len(message) == 0 || len(signature) == 0 {
 		return false
 	}
-	key := signer.groupKey
-	if len(pubKey) > 0 {
-		parsed, err := qcrypto.PublicKeyFromBytes(pubKey)
-		if err != nil || parsed == nil {
-			return false
-		}
-		key = parsed
-	}
-	if key == nil {
+	if len(pubKey) > 0 && !bytes.Equal(pubKey, signer.groupPublicKey) {
 		return false
 	}
-	return qcrypto.Verify(key, message, signature)
+	if signer.groupKey == nil {
+		return false
+	}
+	return qcrypto.Verify(signer.groupKey, message, signature)
 }
 
 // VerifyVote mirrors VerifyBlock: votes and seals share one verification.

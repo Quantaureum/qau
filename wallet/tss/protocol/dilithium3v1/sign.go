@@ -1,24 +1,31 @@
 // Quantaureum Node source, version 1.0.0.
 package dilithium3v1
 
-// This file is the in-process reference driver of the four-of-six Dilithium3
-// v1 signing state machine, revised by R57 to the reviewed construction. Each
-// active signer samples its own ball randomness, publishes the MLWE commitment
-// share w_i = A*(nu*x1) + x2 after the round-1 commitment, applies the
-// per-party rejection test locally, and the accepted slot publishes the
-// aggregate response z^(1) = sum_i z_i^(1). The combine recomputes w, w1,
-// delta = w - (A*z^(1) - 2^D*c*t1), and the hint from public values only, runs
-// the three public checks, and the unmodified verifier accepts the packed
-// 3293-byte mode3 signature. There is no distributed carry, no bit
-// decomposition, and no global norm circuit on this path.
+// This file is the in-process reference driver of the Dilithium3 v1 signing
+// state machine, revised by R57 to the reviewed construction. Committee shape
+// is not pinned to one profile: the signing-MPC parameters (shift bound,
+// radii, parallel slots) come from the R76b per-committee-size rows in
+// params.go — one row family for fresh shares (signingParameterFamily) and
+// one for rotation-folded shares (signingParameterFamilyRotated) — selected
+// per session from the share shapes themselves (SigningParametersForShares,
+// via shareCarriesRotationFold), and a size with no pinned row fails closed
+// (ErrUnsupportedSigningCommitteeSize). Each active signer samples its own
+// ball randomness, publishes the MLWE commitment share w_i = A*(nu*x1) + x2
+// after the round-1 commitment, applies the per-party rejection test locally,
+// and the accepted slot publishes the aggregate response z^(1) = sum_i z_i^(1).
+// The combine recomputes w, w1, delta = w - (A*z^(1) - 2^D*c*t1), and the hint
+// from public values only, runs the three public checks, and the unmodified
+// verifier accepts the packed 3293-byte mode3 signature. There is no
+// distributed carry, no bit decomposition, and no global norm circuit on this
+// path.
 //
 // Like sign_randomness.go this driver is a correctness, leakage, and cost
 // reference and never a production path. The networked executor, the secure
 // sampler placement, and the side-channel review remain open obligations of
 // the design note, so no exported production entry point exists yet. The
-// driver holds all four active shares and all four randomness points in one
-// process, which is also why it can reconstruct the partial secrets the
-// reference rejection test consumes.
+// driver holds all t active shares and all t randomness points of one session
+// in one process, which is also why it can reconstruct the partial secrets
+// the reference rejection test consumes.
 
 import (
 	"crypto/sha3"
@@ -62,12 +69,16 @@ var (
 	errSigningInconsistent = errors.New("inconsistent Dilithium3 v1 signing transcript")
 
 	// ErrUnsupportedSigningCommitteeSize fails closed when a session asks the
-	// signing engine to work over a committee shape other than the pinned
-	// four-of-six profile. R76a generalized the DKG and share formats to the
-	// committee family; the rejection-sampling parameters of the signing MPC
-	// (shift bound, radii, parallel slots) remain pinned to the four-of-six
-	// row until the per-size re-derivation lands (see the R76 spec, D7).
-	ErrUnsupportedSigningCommitteeSize = errors.New("Dilithium3 v1 signing supports only the four-of-six committee in this release")
+	// signing engine to work over a committee size with no pinned signing-MPC
+	// parameter row. R76a generalized the DKG and share formats to the
+	// committee family and R76b pinned the rejection-sampling parameters of
+	// the signing MPC (shift bound, radii, parallel slots) per committee size:
+	// params.go carries one row family for fresh shares
+	// (signingParameterFamily) and one for rotation-folded shares
+	// (signingParameterFamilyRotated), and the session's row is selected from
+	// the share shapes themselves (SigningParametersForShares). A size with no
+	// pinned row must not sign.
+	ErrUnsupportedSigningCommitteeSize = errors.New("Dilithium3 v1 signing supports only committee sizes with a pinned parameter row in this release")
 )
 
 // signingState is the monotonic lifecycle of one attempt. Challenged is the
