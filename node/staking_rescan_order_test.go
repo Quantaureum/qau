@@ -309,9 +309,10 @@ func TestStakingRescanOrder_RepeatScanIdempotent(t *testing.T) {
 // TestStakingRescanOrder_SameBlockStakeThenOverUnstake pins the sharpest
 // single-block shape: [stake 32, unstake 64] in one block. The unstake
 // executes while only 32 exist (its own block's stake already applied), so it
-// is capped to 32 and leaves 0 active with a 32 request at height 1. The
-// phase-order pipeline applied the unstake against the batched stake total and
-// observed a different cap; the block-ordered replay must match live exactly.
+// is capped to 32 and leaves 0 active with a 32 request at height 1. An
+// unordered replay (e.g. a map-shuffle that runs the unstake before the
+// stake) would find no stake at all and take a different cap trajectory; the
+// block-ordered replay must match live exactly.
 func TestStakingRescanOrder_SameBlockStakeThenOverUnstake(t *testing.T) {
 	env := newStakingScanEnv(t)
 	v1, pk1 := env.validator("sblk-over-v1")
@@ -368,10 +369,12 @@ func TestStakingRescanOrder_SameBlockStakeThenOverUnstake(t *testing.T) {
 // TestStakingRescanOrder_FourOpInterleaveWithMidBlockClaim drives a block
 // whose transaction order interleaves all three operation kinds:
 // [unstake 30, stake 100, unstake 50, reward claim], with a trailing full
-// unstake in the next block. The reward claim resets StakeHeight at wherever
-// the transaction order puts it, so its position is observable through the
-// snapshot's StakeHeight field; the field-by-field comparison below pins both
-// the position and the resulting unstake-request trajectory.
+// unstake in the next block. In this shape the claim itself is not
+// position-observable: the top-up pins StakeHeight at the block height and
+// the claim early-returns at currentHeight <= StakeHeight (tracking nothing
+// for a zero reward), so order sensitivity here is observable through the
+// unstake-cap trajectory, not the claim. The field-by-field comparison below
+// pins that trajectory.
 func TestStakingRescanOrder_FourOpInterleaveWithMidBlockClaim(t *testing.T) {
 	env := newStakingScanEnv(t)
 	v1, pk1 := env.validator("interleave-v1")
@@ -395,10 +398,11 @@ func TestStakingRescanOrder_FourOpInterleaveWithMidBlockClaim(t *testing.T) {
 	}
 	rescanned.syncQPOSValidatorsFromStaking()
 
-	// Full field-by-field parity: Amount, Commission, StakeHeight (the claim
-	// reset position), Active, PendingRewards, TotalStaked, and the cumulative
-	// unstake request (30 + 50 + 70 = 150, first requested at height 2, last
-	// extended at height 3).
+	// Full field-by-field parity: Amount, Commission, StakeHeight (pinned at
+	// the block height by the top-up; the claim early-returns), Active,
+	// PendingRewards, TotalStaked, and the cumulative unstake request
+	// (30 + 50 + 70 = 150, first requested at height 2, last extended at
+	// height 3).
 	requireEqualStates(t,
 		takeStakingSnapshot(t, live.stakingManager, v1),
 		takeStakingSnapshot(t, rescanned.stakingManager, v1))
@@ -433,11 +437,12 @@ func TestStakingRescanOrder_FourOpInterleaveWithMidBlockClaim(t *testing.T) {
 // corner: with MaxValidators=1 the second staker would be rejected IF the
 // transaction-mirroring path enforced capacity. It does not — AddStakeFromTx
 // (the function the live block path calls) has no capacity gate; capacity is
-// enforced upstream at admission (RPC/pool), so the replay inherits exactly
-// the live behavior: both stakers are accounted. The assertion of record is
-// that observed live behavior, NOT a fabricated rejection; because both paths
-// call the same function, any future capacity gate added to AddStakeFromTx
-// reaches live and rescan simultaneously and this test tracks it.
+// enforced at the staking state-transition entry Stake(), reached via the
+// RPC/executor adapter, so the replay inherits exactly the live behavior:
+// both stakers are accounted. The assertion of record is that observed live
+// behavior, NOT a fabricated rejection; because both paths call the same
+// function, any future capacity gate added to AddStakeFromTx reaches live and
+// rescan simultaneously and this test tracks it.
 func TestStakingRescanOrder_MaxValidatorsCapacityMatchesLive(t *testing.T) {
 	env := newStakingScanEnv(t)
 	v1, pk1 := env.validator("cap-v1")
