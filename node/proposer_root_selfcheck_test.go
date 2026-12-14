@@ -71,6 +71,11 @@ func r98TestProducer(stateTrust *stateTrust) *BlockProducer {
 			config:     &Config{Name: "r98-selfcheck-test", MaxGasLimit: 30_000_000},
 			chainID:    1337,
 			stateTrust: stateTrust,
+			// GHSA-4377-rcmf-fqfj fix note: required now that the
+			// tx-carrying fixture below actually executes its transfer — the
+			// executed-tx receipt cache write in buildBlock assumes the map
+			// every production Node initializes (node.go NewNode).
+			receiptCache: make(map[types.Hash]uint64),
 		},
 		validatorAddr: types.Address{0x77},
 	}
@@ -185,6 +190,10 @@ func TestR136_BoundaryAndTxBlocksExempt(t *testing.T) {
 	}
 
 	// tx-carrying block: the root legitimately differs from the parent root.
+	// GHSA-4377-rcmf-fqfj fix note: the sender must be funded so the transfer
+	// actually executes — an unfunded tx fails pre-execution with zero gas and
+	// is now trimmed from the body, making the block semantically EMPTY and
+	// subject to the self-check (see the ghsa4377 regression tests).
 	to := types.Address{0xbb}
 	tx := &encoding.Transaction{
 		Type:     encoding.TxTypeTransfer,
@@ -196,6 +205,7 @@ func TestR136_BoundaryAndTxBlocksExempt(t *testing.T) {
 		GasPrice: big.NewInt(1),
 		ChainID:  1337,
 	}
+	buildSDB.SetBalance(types.Address{0x77}, big.NewInt(100_000))
 	if blk := bp.buildBlock(37, 10, types.Hash{}, []*encoding.Transaction{tx}, buildState); blk == nil {
 		t.Fatal("R136 over-reach: a tx-carrying block must stay exempt from the self-check " +
 			"(its root legitimately moves)")
