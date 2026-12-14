@@ -524,28 +524,70 @@ func (lsm *LiquidStakingManager) UnstakeLiquid(poolID string, delegator types.Ad
 	underlyingAmount := new(big.Int).Mul(liquidAmount, rate)
 	underlyingAmount.Div(underlyingAmount, big.NewInt(1e18))
 
-	// SECURITY (audit 2026-06-14, H7): Guard EVERY field that is about to be
-	// decremented, not just token.Amount. The original code only checked the
-	// liquid token balance, then subtracted `underlyingAmount` (=
-	// liquidAmount * rate / 1e18, which is LARGER than liquidAmount once the
-	// exchange rate appreciates above 1.0) from pool.TotalStaked,
-	// pool.Delegators[delegator], and totalLiquidStaked. Go's big.Int.Sub does
-	// not panic on underflow — it silently produces a large negative value,
-	// corrupting the pool's accounting (negative delegator balances, negative
-	// total staked) and causing reward mis-distribution and inconsistent state.
-	// Each field is now validated; if any would go negative we reject.
-	if token.Amount.Cmp(liquidAmount) < 0 ||
-		pool.TotalLiquidSupply.Cmp(liquidAmount) < 0 ||
-		pool.TotalStaked.Cmp(underlyingAmount) < 0 ||
-		pool.Delegators[delegator].Cmp(underlyingAmount) < 0 ||
-		lsm.totalLiquidStaked.Cmp(underlyingAmount) < 0 {
-		return nil, ErrLiquidTokenInsufficient
+	// SECURITY (audit 2026-06-14, H7, revised by GHSA-8jw7-665m-7wf6 /
+	// QNT-05): the redemption-feasibility guard is based on what the
+	// delegator's LIQUID SHARES can be redeemed for at the CURRENT exchange
+	// rate, not on the recorded principal. The original H7 guard compared
+	// pool.Delegators[delegator] (principal only) against underlyingAmount
+	// (= liquidAmount * rate / 1e18). Once DistributeRewards /
+	// CompoundRewards raised the rate above 1.0, underlyingAmount exceeded
+	// the recorded principal for any full exit, so the guard rejected it
+	// forever and the appreciated portion of every position was permanently
+	// stranded. Principal bookkeeping (Delegators) and share redemption are
+	// now separate concerns:
+	//   - redemption is bounded by the shares actually held (token.Amount),
+	//     the pool's liquid supply, and the underlying backing
+	//     (pool.TotalStaked / lsm.totalLiquidStaked);
+	//   - the principal ledger is updated pro-rata below and is NOT a
+	//     redemption constraint.
+	// Each condition returns a distinct wrapped error so rejections remain
+	// diagnosable while staying errors.Is-compatible with
+	// ErrLiquidTokenInsufficient (fail-closed).
+	principal := pool.Delegators[delegator]
+	if principal == nil {
+		// Corrupt state: a liquid token exists without a principal ledger
+		// entry. Fail closed instead of panicking (the previous guard would
+		// have nil-dereferenced here).
+		return nil, fmt.Errorf("liquid staking: corrupt state: liquid token exists for delegator %x in pool %s but the principal ledger entry is missing",
+			delegator[:min(8, len(delegator))], poolID)
 	}
+	switch {
+	case token.Amount.Cmp(liquidAmount) < 0:
+		return nil, fmt.Errorf("%w: liquid share balance %s < requested %s",
+			ErrLiquidTokenInsufficient, token.Amount.String(), liquidAmount.String())
+	case pool.TotalLiquidSupply.Cmp(liquidAmount) < 0:
+		return nil, fmt.Errorf("%w: pool liquid supply %s < requested %s",
+			ErrLiquidTokenInsufficient, pool.TotalLiquidSupply.String(), liquidAmount.String())
+	case pool.TotalStaked.Cmp(underlyingAmount) < 0:
+		return nil, fmt.Errorf("%w: pool backing %s < redemption value %s (shares %s x rate %s)",
+			ErrLiquidTokenInsufficient, pool.TotalStaked.String(), underlyingAmount.String(),
+			liquidAmount.String(), rate.String())
+	case lsm.totalLiquidStaked.Cmp(underlyingAmount) < 0:
+		return nil, fmt.Errorf("%w: global liquid-staking backing %s < redemption value %s",
+			ErrLiquidTokenInsufficient, lsm.totalLiquidStaked.String(), underlyingAmount.String())
+	}
+
+	// GHSA-8jw7-665m-7wf6 / QNT-05: the principal ledger is reduced by the
+	// PRO-RATA principal portion corresponding to the surrendered shares —
+	// NOT by underlyingAmount. underlyingAmount reflects the CURRENT rate
+	// and includes reward appreciation that was never part of the recorded
+	// principal; subtracting it drove Delegators negative on any
+	// post-appreciation exit (the companion defect to the guard above).
+	// principalPortion = floor(principal * liquidAmount / sharesBefore):
+	//   - a full redemption of all shares yields principalPortion ==
+	//     principal exactly, so the ledger lands exactly at zero and can
+	//     never go negative;
+	//   - a partial redemption keeps the remaining principal proportional
+	//     to the remaining shares (floor rounding leaves at most sub-unit
+	//     dust in the ledger, cleared by the eventual full exit).
+	// token.Amount is still the pre-decrement share balance here.
+	principalPortion := new(big.Int).Mul(principal, liquidAmount)
+	principalPortion.Div(principalPortion, token.Amount)
 
 	token.Amount.Sub(token.Amount, liquidAmount)
 	pool.TotalLiquidSupply.Sub(pool.TotalLiquidSupply, liquidAmount)
 	pool.TotalStaked.Sub(pool.TotalStaked, underlyingAmount)
-	pool.Delegators[delegator].Sub(pool.Delegators[delegator], underlyingAmount)
+	pool.Delegators[delegator].Sub(pool.Delegators[delegator], principalPortion)
 
 	lsm.totalLiquidStaked.Sub(lsm.totalLiquidStaked, underlyingAmount)
 
@@ -838,6 +880,18 @@ func (lsm *LiquidStakingManager) CompoundRewards(poolID string, operator types.A
 	// responsible for ensuring DistributeRewards was correctly funded
 	// (see the function-level docstring for the rationale).
 	pool.TotalStaked.Add(pool.TotalStaked, pool.RewardPool)
+
+	// GHSA-8jw7-665m-7wf6 / QNT-05: keep the global accumulator in lockstep
+	// with pool.TotalStaked. totalLiquidStaked is the global mirror of
+	// sum(pool.TotalStaked): StakeLiquid adds the principal to both, and
+	// UnstakeLiquid subtracts the redeemed underlying from both. Compounding
+	// folds RewardPool into the pool's backing, so it must fold into the
+	// global mirror too — previously it did not, so after any compounding
+	// the global guard in UnstakeLiquid (totalLiquidStaked >= redemption
+	// value) drifted below the true backing and eventually rejected
+	// legitimate full exits, stranding rewards (the same failure mode as
+	// the delegator-level principal guard fixed in this advisory).
+	lsm.totalLiquidStaked.Add(lsm.totalLiquidStaked, pool.RewardPool)
 
 	if pool.TotalLiquidSupply.Sign() > 0 {
 		newRate := new(big.Int).Mul(pool.TotalStaked, big.NewInt(1e18))
