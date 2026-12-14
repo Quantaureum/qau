@@ -402,11 +402,13 @@ type stakingScanOp struct {
 // timeline in chain order: ascending block height, and within a block the
 // scanner's collection order (Seq, which follows the block's transaction
 // list). The sort is stable, so records whose Seq cannot discriminate them
-// (all-zero Seqs from a writer that predated the field) keep their append
-// order — the pre-fix category order — instead of an arbitrary map-like
-// shuffle. A checkpoint resume feeds base records (heights at or below
-// base.LastHeight) followed by freshly scanned ones (strictly greater
-// heights), so (BlockHeight, Seq) is a total order over the merged input.
+// (all-zero Seqs — unreachable from validate() today, since the version gate
+// rejects every writer older than v3; this is defense against a future
+// same-version writer that omits Seq) keep their append order — the
+// category-append order — instead of an arbitrary map-like shuffle. A
+// checkpoint resume feeds base records (heights at or below base.LastHeight)
+// followed by freshly scanned ones (strictly greater heights), so
+// (BlockHeight, Seq) is a total order over the merged input.
 func mergeStakingScanOps(stakes, unstakes, rewards []stakingScanRecord) []stakingScanOp {
 	ops := make([]stakingScanOp, 0, len(stakes)+len(unstakes)+len(rewards))
 	for _, rec := range stakes {

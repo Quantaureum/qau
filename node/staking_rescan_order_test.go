@@ -13,11 +13,18 @@ package node
 // syncStakingFromBlock (the production per-block path), a rebuilding node runs
 // syncStakingFromChain (the production rescan), and the resulting staking
 // state must be byte-identical.
+//
+// A first external audit round (R1) added four adversarial scenarios on top of
+// the base cases: a same-block stake-then-over-unstake, a mid-block reward
+// claim interleaved between unstakes, a saturated MaxValidators config, and
+// the full-unstake/re-stake validator-set cycle. They are reproduced below
+// with the observed production-path behavior as the assertion of record.
 
 import (
 	"math/big"
 	"testing"
 
+	"github.com/quantaureum/qau/consensus"
 	"github.com/quantaureum/qau/economics"
 	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/types"
@@ -297,4 +304,248 @@ func TestStakingRescanOrder_RepeatScanIdempotent(t *testing.T) {
 		takeStakingSnapshot(t, control.stakingManager, v1),
 		takeStakingSnapshot(t, restarted.stakingManager, v1))
 	requireEqualStates(t, first, takeStakingSnapshot(t, restarted.stakingManager, v1))
+}
+
+// TestStakingRescanOrder_SameBlockStakeThenOverUnstake pins the sharpest
+// single-block shape: [stake 32, unstake 64] in one block. The unstake
+// executes while only 32 exist (its own block's stake already applied), so it
+// is capped to 32 and leaves 0 active with a 32 request at height 1. The
+// phase-order pipeline applied the unstake against the batched stake total and
+// observed a different cap; the block-ordered replay must match live exactly.
+func TestStakingRescanOrder_SameBlockStakeThenOverUnstake(t *testing.T) {
+	env := newStakingScanEnv(t)
+	v1, pk1 := env.validator("sblk-over-v1")
+	env.putBlock(1,
+		orderStakeTx(v1, pk1, stakingTestQAU(32)),
+		orderUnstakeTx(v1, stakingTestQAU(64)),
+	)
+
+	live := newClassifyNode(env.store, t.TempDir())
+	live.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	replayBlocksLive(t, live, env.store, 1)
+
+	rescanned := newClassifyNode(env.store, env.dataDir)
+	rescanned.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	if err := rescanned.syncStakingFromChain(); err != nil {
+		t.Fatalf("syncStakingFromChain: %v", err)
+	}
+	rescanned.syncQPOSValidatorsFromStaking()
+
+	requireEqualStates(t,
+		takeStakingSnapshot(t, live.stakingManager, v1),
+		takeStakingSnapshot(t, rescanned.stakingManager, v1))
+	// Headline numbers: 0 active, request capped to the 32 that existed when
+	// the unstake executed, requested in the same block.
+	for label, n := range map[string]*Node{"live": live, "rescan": rescanned} {
+		info, err := n.stakingManager.GetStake(v1)
+		if err != nil {
+			t.Fatalf("%s: stake record missing: %v", label, err)
+		}
+		if info.Amount.Sign() != 0 || info.Active {
+			t.Fatalf("%s: stake = %s active=%v, want 0 inactive", label, info.Amount, info.Active)
+		}
+		req, err := n.stakingManager.GetUnstakeRequest(v1)
+		if err != nil {
+			t.Fatalf("%s: unstake request missing: %v", label, err)
+		}
+		if req.Amount.Cmp(stakingTestQAU(32)) != 0 || req.RequestHeight != 1 {
+			t.Fatalf("%s: unstake request = %+v, want amount 32 at height 1", label, req)
+		}
+	}
+	if got := live.stakingManager.GetTotalStaked().String(); got != "0" {
+		t.Fatalf("live total staked = %s, want 0", got)
+	}
+	// The full unstake removed the validator from the consensus set on both
+	// sides (live at unstake time, rescan via the final rebuild).
+	if liveQ := live.blockProducer.QPOS().GetValidatorSet().GetValidator(v1); liveQ != nil {
+		t.Fatalf("live QPOS kept fully unstaked validator: %+v", liveQ)
+	}
+	if rescanQ := rescanned.blockProducer.QPOS().GetValidatorSet().GetValidator(v1); rescanQ != nil {
+		t.Fatalf("rescan QPOS kept fully unstaked validator: %+v", rescanQ)
+	}
+}
+
+// TestStakingRescanOrder_FourOpInterleaveWithMidBlockClaim drives a block
+// whose transaction order interleaves all three operation kinds:
+// [unstake 30, stake 100, unstake 50, reward claim], with a trailing full
+// unstake in the next block. The reward claim resets StakeHeight at wherever
+// the transaction order puts it, so its position is observable through the
+// snapshot's StakeHeight field; the field-by-field comparison below pins both
+// the position and the resulting unstake-request trajectory.
+func TestStakingRescanOrder_FourOpInterleaveWithMidBlockClaim(t *testing.T) {
+	env := newStakingScanEnv(t)
+	v1, pk1 := env.validator("interleave-v1")
+	env.putBlock(1, orderStakeTx(v1, pk1, stakingTestQAU(50)))
+	env.putBlock(2,
+		orderUnstakeTx(v1, stakingTestQAU(30)),
+		orderStakeTx(v1, pk1, stakingTestQAU(100)),
+		orderUnstakeTx(v1, stakingTestQAU(50)),
+		mkRewardTx(v1),
+	)
+	env.putBlock(3, orderUnstakeTx(v1, stakingTestQAU(70)))
+
+	live := newClassifyNode(env.store, t.TempDir())
+	live.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	replayBlocksLive(t, live, env.store, 3)
+
+	rescanned := newClassifyNode(env.store, env.dataDir)
+	rescanned.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	if err := rescanned.syncStakingFromChain(); err != nil {
+		t.Fatalf("syncStakingFromChain: %v", err)
+	}
+	rescanned.syncQPOSValidatorsFromStaking()
+
+	// Full field-by-field parity: Amount, Commission, StakeHeight (the claim
+	// reset position), Active, PendingRewards, TotalStaked, and the cumulative
+	// unstake request (30 + 50 + 70 = 150, first requested at height 2, last
+	// extended at height 3).
+	requireEqualStates(t,
+		takeStakingSnapshot(t, live.stakingManager, v1),
+		takeStakingSnapshot(t, rescanned.stakingManager, v1))
+	for label, n := range map[string]*Node{"live": live, "rescan": rescanned} {
+		info, err := n.stakingManager.GetStake(v1)
+		if err != nil {
+			t.Fatalf("%s: stake record missing: %v", label, err)
+		}
+		if info.Amount.Sign() != 0 || info.Active {
+			t.Fatalf("%s: stake = %s active=%v, want 0 inactive", label, info.Amount, info.Active)
+		}
+		req, err := n.stakingManager.GetUnstakeRequest(v1)
+		if err != nil {
+			t.Fatalf("%s: unstake request missing: %v", label, err)
+		}
+		if req.Amount.Cmp(stakingTestQAU(150)) != 0 || req.RequestHeight != 2 {
+			t.Fatalf("%s: unstake request = %+v, want cumulative 150 first requested at height 2", label, req)
+		}
+		if got := n.stakingManager.GetTotalStaked().String(); got != "0" {
+			t.Fatalf("%s: total staked = %s, want 0", label, got)
+		}
+	}
+	if liveQ := live.blockProducer.QPOS().GetValidatorSet().GetValidator(v1); liveQ != nil {
+		t.Fatalf("live QPOS kept fully unstaked validator: %+v", liveQ)
+	}
+	if rescanQ := rescanned.blockProducer.QPOS().GetValidatorSet().GetValidator(v1); rescanQ != nil {
+		t.Fatalf("rescan QPOS kept fully unstaked validator: %+v", rescanQ)
+	}
+}
+
+// TestStakingRescanOrder_MaxValidatorsCapacityMatchesLive pins the capacity
+// corner: with MaxValidators=1 the second staker would be rejected IF the
+// transaction-mirroring path enforced capacity. It does not — AddStakeFromTx
+// (the function the live block path calls) has no capacity gate; capacity is
+// enforced upstream at admission (RPC/pool), so the replay inherits exactly
+// the live behavior: both stakers are accounted. The assertion of record is
+// that observed live behavior, NOT a fabricated rejection; because both paths
+// call the same function, any future capacity gate added to AddStakeFromTx
+// reaches live and rescan simultaneously and this test tracks it.
+func TestStakingRescanOrder_MaxValidatorsCapacityMatchesLive(t *testing.T) {
+	env := newStakingScanEnv(t)
+	v1, pk1 := env.validator("cap-v1")
+	v2, pk2 := env.validator("cap-v2")
+	env.putBlock(1, orderStakeTx(v1, pk1, stakingTestQAU(32)))
+	env.putBlock(2, orderStakeTx(v2, pk2, stakingTestQAU(40)))
+
+	cfg := economics.DefaultStakingConfig()
+	cfg.MaxValidators = 1
+
+	live := newClassifyNode(env.store, t.TempDir())
+	live.stakingManager = economics.NewStakingManager(cfg)
+	live.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	replayBlocksLive(t, live, env.store, 2)
+
+	rescanned := newClassifyNode(env.store, env.dataDir)
+	rescanned.stakingManager = economics.NewStakingManager(cfg)
+	rescanned.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	if err := rescanned.syncStakingFromChain(); err != nil {
+		t.Fatalf("syncStakingFromChain: %v", err)
+	}
+	rescanned.syncQPOSValidatorsFromStaking()
+
+	// Both stakers are accounted on both sides: capacity is not a property of
+	// the mirroring path, and live behavior is the contract.
+	requireEqualStates(t,
+		takeStakingSnapshot(t, live.stakingManager, v1, v2),
+		takeStakingSnapshot(t, rescanned.stakingManager, v1, v2))
+	wantStake(t, live, v1, stakingTestQAU(32))
+	wantStake(t, live, v2, stakingTestQAU(40))
+	wantStake(t, rescanned, v1, stakingTestQAU(32))
+	wantStake(t, rescanned, v2, stakingTestQAU(40))
+	if got := live.stakingManager.GetTotalStaked().String(); got != stakingTestQAU(72).String() {
+		t.Fatalf("live total staked = %s, want 72 QAU (both admitted)", got)
+	}
+	if got := rescanned.stakingManager.GetTotalStaked().String(); got != stakingTestQAU(72).String() {
+		t.Fatalf("rescan total staked = %s, want 72 QAU (both admitted)", got)
+	}
+	// The consensus set mirrors both stakers on both sides.
+	for _, tc := range []struct {
+		label string
+		qpos  *consensus.QPOS
+		addr  types.Address
+		want  *big.Int
+	}{
+		{"live", live.blockProducer.QPOS(), v1, stakingTestQAU(32)},
+		{"live", live.blockProducer.QPOS(), v2, stakingTestQAU(40)},
+		{"rescan", rescanned.blockProducer.QPOS(), v1, stakingTestQAU(32)},
+		{"rescan", rescanned.blockProducer.QPOS(), v2, stakingTestQAU(40)},
+	} {
+		v := tc.qpos.GetValidatorSet().GetValidator(tc.addr)
+		if v == nil || v.Stake.Cmp(tc.want) != 0 {
+			t.Fatalf("%s QPOS for %x = %+v, want stake %s", tc.label, tc.addr[:8], v, tc.want)
+		}
+	}
+}
+
+// TestStakingRescanOrder_FullUnstakeRestakeQPOSParity pins the validator-set
+// lifecycle across a full unstake and a re-stake: block 1 stakes 32 (added to
+// QPOS), block 2 unstakes everything (removed from QPOS, deactivated), block 3
+// re-stakes 45 (re-added to QPOS with the new weight). A rebuilt node must
+// land on the identical manager state and the identical consensus-set view.
+func TestStakingRescanOrder_FullUnstakeRestakeQPOSParity(t *testing.T) {
+	env := newStakingScanEnv(t)
+	v1, pk1 := env.validator("restake-v1")
+	env.putBlock(1, orderStakeTx(v1, pk1, stakingTestQAU(32)))
+	env.putBlock(2, orderUnstakeTx(v1, stakingTestQAU(32)))
+	env.putBlock(3, orderStakeTx(v1, pk1, stakingTestQAU(45)))
+
+	live := newClassifyNode(env.store, t.TempDir())
+	live.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	replayBlocksLive(t, live, env.store, 3)
+
+	rescanned := newClassifyNode(env.store, env.dataDir)
+	rescanned.blockProducer = &BlockProducer{qpos: newClassifyQPOS(t)}
+	if err := rescanned.syncStakingFromChain(); err != nil {
+		t.Fatalf("syncStakingFromChain: %v", err)
+	}
+	rescanned.syncQPOSValidatorsFromStaking()
+
+	requireEqualStates(t,
+		takeStakingSnapshot(t, live.stakingManager, v1),
+		takeStakingSnapshot(t, rescanned.stakingManager, v1))
+	// The re-stake re-activated the same stake record: 45 active, and the
+	// full-unstake request from block 2 is still on file.
+	wantStake(t, live, v1, stakingTestQAU(45))
+	wantStake(t, rescanned, v1, stakingTestQAU(45))
+	for label, n := range map[string]*Node{"live": live, "rescan": rescanned} {
+		info, err := n.stakingManager.GetStake(v1)
+		if err != nil || !info.Active {
+			t.Fatalf("%s: re-stake did not reactivate: %+v err=%v", label, info, err)
+		}
+		req, err := n.stakingManager.GetUnstakeRequest(v1)
+		if err != nil {
+			t.Fatalf("%s: unstake request missing: %v", label, err)
+		}
+		if req.Amount.Cmp(stakingTestQAU(32)) != 0 || req.RequestHeight != 2 {
+			t.Fatalf("%s: unstake request = %+v, want amount 32 at height 2", label, req)
+		}
+	}
+	// The validator is back in the consensus set with the new weight on both
+	// sides (live re-added at the block-3 stake, rescan via the final rebuild).
+	liveQ := live.blockProducer.QPOS().GetValidatorSet().GetValidator(v1)
+	rescanQ := rescanned.blockProducer.QPOS().GetValidatorSet().GetValidator(v1)
+	if liveQ == nil || liveQ.Stake.Cmp(stakingTestQAU(45)) != 0 {
+		t.Fatalf("live QPOS after re-stake = %+v, want validator with 45 QAU", liveQ)
+	}
+	if rescanQ == nil || rescanQ.Stake.Cmp(stakingTestQAU(45)) != 0 {
+		t.Fatalf("rescan QPOS after re-stake = %+v, want validator with 45 QAU", rescanQ)
+	}
 }
