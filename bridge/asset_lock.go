@@ -43,6 +43,15 @@ const (
 // retry a stuck lock.
 const defaultLockTimeout = 24 * time.Hour
 
+// maxCreatedAtSkew is how far in the future a caller-supplied lock.CreatedAt
+// may be relative to the server clock before LockAsset rejects it. A small
+// positive skew is tolerated for clock drift between the signer's machine
+// and the bridge server; anything beyond this bound would let the Pending
+// status-entry time (scanStaleLocks uses CreatedAt for Pending) sit
+// arbitrarily far in the future and stall the BRIDGE-R13-H02 24h auto-fail
+// indefinitely, permanently locking the funds in Pending.
+const maxCreatedAtSkew = 5 * time.Minute
+
 type AssetLock struct {
 	ID           string
 	SourceChain  ChainID
@@ -100,16 +109,23 @@ type AssetLock struct {
 // it carries MUST derive `lock.Owner`. The signature covers the
 // canonical message:
 //
-//	"QAU-Lock-V1" || uint64(sourceChain) || uint64(targetChain) ||
-//	assetType(uint8) || tokenAddress([20]) || owner([20]) ||
-//	recipient([20]) || amount(32-byte BE) || lockID(var) ||
-//	int64(BE createdAt)
+//	"QAU-Lock-V1" ||
+//	lenStr(sourceChain) || lenStr(targetChain) || lenStr(assetType) ||
+//	tokenAddress([20]) || owner([20]) || recipient([20]) ||
+//	amount(32-byte BE) || lenStr(lockID) || uint64(BE createdAt)
+//
+// where lenStr(s) = uint32(BE len(s)) || s encodes a string field as a
+// length-prefixed UTF-8 byte string (ChainID, AssetType and the lock ID
+// are `type X string` aliases with no canonical numeric form; the length
+// prefix also prevents suffix-field merging). createdAt is the raw int64
+// Unix timestamp rendered as 8-byte big-endian two's complement.
 //
 // The leading constant domain string prevents cross-protocol signature
 // reuse; the remaining fields are all the LockAsset inputs that affect
-// on-chain state. Amount is encoded as a left-padded 32-byte big-endian
-// slice so that the signed message is byte-identical regardless of the
-// caller's big.Int width.
+// on-chain state, except lock.TokenID which is deliberately unsigned (see
+// canonicalLockMessage). Amount is encoded as a left-padded 32-byte
+// big-endian slice so that the signed message is byte-identical regardless
+// of the caller's big.Int width.
 type OwnerAuth struct {
 	PublicKey []byte // Dilithium3 mode3, 1952 bytes
 	Signature []byte // Dilithium3 mode3, 3293 bytes
@@ -425,7 +441,10 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 	// entropy (e.g. "lock-" + hex(crypto/rand 16B)) to preserve the
 	// BRIDGE-R15-M unpredictability property against derived message-ID
 	// front-running. This supersedes the BRIDGE-R15-M server-side generation
-	// path, which became dead code once OwnerAuth was made mandatory.
+	// path, which became dead code because the QNT-08 ID/CreatedAt signature
+	// binding (combined with the already-mandatory OwnerAuth gate) leaves no
+	// way for a server-generated ID to match the signed body — not because
+	// OwnerAuth alone obsoleted generation.
 	if lock.ID == "" {
 		return fmt.Errorf("QNT-08: lock.ID is required — OwnerAuth binds the lock ID, so callers must supply a non-empty high-entropy ID (e.g. \"lock-\" + 16 random bytes)")
 	}
@@ -597,6 +616,18 @@ func verifyLockOwnerAuth(lock *AssetLock) error {
 	if lock.CreatedAt <= 0 {
 		return errors.New("lock CreatedAt must be positive (QNT-08: OwnerAuth signature binds the creation timestamp)")
 	}
+	// Freshness upper bound (QNT-08 R1 audit follow-up): the caller-supplied
+	// CreatedAt is also the Pending status-entry time used by scanStaleLocks
+	// for the BRIDGE-R13-H02 24h auto-fail. A far-future timestamp makes
+	// (now - CreatedAt) deeply negative, so the lock would never be timed
+	// out and funds would stay Pending forever. Fail closed with a
+	// diagnostic message; server clock is authoritative.
+	now := time.Now().Unix()
+	if lock.CreatedAt > now+int64(maxCreatedAtSkew/time.Second) {
+		return fmt.Errorf(
+			"lock CreatedAt %d is too far in the future (server time %d, max allowed skew %s): a far-future timestamp would stall the Pending 24h timeout watcher (R13-H02); check the caller's clock",
+			lock.CreatedAt, now, maxCreatedAtSkew)
+	}
 	msg, err := canonicalLockMessage(lock)
 	if err != nil {
 		return fmt.Errorf("canonical message: %w", err)
@@ -612,7 +643,12 @@ func verifyLockOwnerAuth(lock *AssetLock) error {
 //
 // Included: every field the caller fully controls — source/target chains,
 // asset type, token address, owner, recipient, amount — plus lock.ID and
-// lock.CreatedAt. QNT-08 (GHSA-2g5j-q4cq-xr4j): the ID and timestamp were
+// lock.CreatedAt. The one exception is lock.TokenID: it is NOT part of the
+// signed body. As of QNT-08 the LockAsset / MintAsset BridgeMessage carries
+// only the token address (AssetID), never a TokenID, so TokenID has zero
+// effect on on-chain state today; folding it into the canonical message
+// remains an optional future hardening if TokenID ever becomes
+// state-affecting. QNT-08 (GHSA-2g5j-q4cq-xr4j): the ID and timestamp were
 // originally excluded because the server generated/overwrote them after
 // signing, which let one signature authorize unlimited identical locks;
 // they are now caller-supplied and signature-bound, and LockAsset rejects

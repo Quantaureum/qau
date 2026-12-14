@@ -121,3 +121,65 @@ func TestQNT08_ZeroCreatedAtRejected(t *testing.T) {
 		t.Fatal("QNT-08: zero CreatedAt with OwnerAuth must be rejected (fail-closed)")
 	}
 }
+
+// TestQNT08_CreatedAtFreshnessWindow verifies the QNT-08 R1 audit P2 fix:
+// LockAsset rejects a caller-supplied CreatedAt further than
+// maxCreatedAtSkew (5 minutes) in the future, while tolerating small clock
+// skew and reasonable past timestamps. Without this upper bound, a
+// far-future CreatedAt keeps (now - CreatedAt) deeply negative in
+// scanStaleLocks, so a Pending lock would never reach the BRIDGE-R13-H02
+// 24h auto-fail and the funds could be held in Pending indefinitely.
+func TestQNT08_CreatedAtFreshnessWindow(t *testing.T) {
+	now := time.Now().Unix()
+
+	cases := []struct {
+		name      string
+		createdAt int64
+		wantErr   bool
+	}{
+		{"future 10 years rejected", now + 10*365*24*60*60, true},
+		{"future 6 minutes rejected beyond skew", now + 360, true},
+		{"future 1 minute accepted within skew", now + 60, false},
+		{"recent past accepted", now - 3600, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alm := setupAssetLockManagerForR15M(t)
+
+			lock := &AssetLock{
+				ID:           "qnt08-lock-fresh-" + strings.ReplaceAll(tc.name, " ", "-"),
+				Recipient:    types.BytesToAddress([]byte{0x02}),
+				TokenAddress: types.BytesToAddress([]byte{0x03}),
+				Amount:       big.NewInt(100),
+				SourceChain:  "source-chain",
+				TargetChain:  "target-chain",
+				AssetType:    AssetTypeQRC20,
+				CreatedAt:    tc.createdAt,
+			}
+			// Sign AFTER CreatedAt is set: the timestamp is part of the
+			// signed body, so the signature must be computed on the final
+			// value to isolate the freshness gate from signature failures.
+			signLockForOwnerAuth(t, lock)
+
+			err := alm.LockAsset(context.Background(), lock)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("CreatedAt %d must be rejected by the freshness window", tc.createdAt)
+				}
+				if !strings.Contains(err.Error(), "too far in the future") {
+					t.Errorf("expected diagnostic freshness error, got: %v", err)
+				}
+				if _, exists := alm.GetLock(lock.ID); exists {
+					t.Error("rejected lock must not be registered")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CreatedAt %d should be accepted, got: %v", tc.createdAt, err)
+			}
+			if got, exists := alm.GetLock(lock.ID); !exists || got.CreatedAt != tc.createdAt {
+				t.Errorf("accepted lock missing or CreatedAt altered: exists=%v createdAt=%d", exists, got.CreatedAt)
+			}
+		})
+	}
+}
