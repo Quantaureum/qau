@@ -71,10 +71,10 @@ func TestAudit_PrecompileContextUsesCalleeSideCallerAndValue(t *testing.T) {
 	if pc.got == nil {
 		t.Fatal("precompile not invoked")
 	}
-	if types.Address(pc.got.Caller) != types.Address(contract) {
+	if pc.got.Caller != types.Address(contract) {
 		t.Fatalf("Caller = %x, want calling contract %x", pc.got.Caller, contract)
 	}
-	if types.Address(pc.got.Origin) != types.Address(eoa) {
+	if pc.got.Origin != types.Address(eoa) {
 		t.Fatalf("Origin = %x, want EOA %x", pc.got.Origin, eoa)
 	}
 	if pc.got.Value == nil || pc.got.Value.Cmp(big.NewInt(7)) != 0 {
