@@ -98,9 +98,10 @@
 
 .CODE
 code_start:
-    // function dispatcher
-    CALLDATASIZE
+    // function dispatcher (QVM LT pops a=top, b=second: push 4 first so
+    // LT computes calldatasize < 4; audit 2026-12-15)
     PUSH1 0x04
+    CALLDATASIZE
     LT
     ISZERO
     JUMPI @dispatch

@@ -541,7 +541,7 @@ fn_transfer_from:
     MLOAD
     SLOAD                   // [allowance]
     // max = 2^256-1: PUSH32 of all f's
-    PUSH32 0x521784d1a99bfaa8cacf8a16399195bd049878c2ffffffffffffffffffffffff
+    PUSH32 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
     EQ                      // stack: [allowance==max ? 1:0]
     JUMPI @skip_allowance_burn
 

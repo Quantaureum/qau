@@ -1314,7 +1314,7 @@ fn_transfer_from:
     PUSH2 0x100
     MLOAD
     SLOAD
-    PUSH32 0x521784d1a99bfaa8cacf8a16399195bd049878c2ffffffffffffffffffffffff
+    PUSH32 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
     EQ
     JUMPI @tf_skip_burn
     // allowance -= wad
