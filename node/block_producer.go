@@ -3090,6 +3090,11 @@ func (bp *BlockProducer) buildBlock(
 
 		stateAdapter := &stateDBAdapter{stateDB: stateDB}
 
+		// GHSA-4377-rcmf-fqfj fix: track the transactions whose receipts are
+		// actually collected, so the block body can be trimmed to the executed
+		// set after the loop (the header's TxRoot/Transactions are built from
+		// this set below).
+		var executedTxs []*encoding.Transaction
 		for _, tx := range txs {
 			// Safety check: stop if adding this tx would exceed block gas limit
 			if totalGasUsed+tx.GasLimit > bp.node.config.MaxGasLimit {
@@ -3111,6 +3116,9 @@ func (bp *BlockProducer) buildBlock(
 			// this, an attacker can stuff a block with up to 63 free-failure txs
 			// per account per block (MaxNonceGap) after burning one real-gas tx,
 			// wasting block space and bloating the chain at near-zero cost.
+			// GHSA-4377-rcmf-fqfj fix: the transaction is now ALSO removed from
+			// the block body below (executedTxs), not just from the receipt
+			// list — see the comment after the loop.
 			if receipt.GasUsed == 0 && receipt.Error != "" {
 				bpDebugLog("Dropping pre-execution failure tx: hash=%s, error=%s\n",
 					hex.EncodeToString(tx.Hash().Bytes())[:16], receipt.Error)
@@ -3118,6 +3126,7 @@ func (bp *BlockProducer) buildBlock(
 			}
 
 			totalGasUsed += receipt.GasUsed
+			executedTxs = append(executedTxs, tx)
 			collectedReceipts = append(collectedReceipts, receipt)
 
 			// Cache actual gasUsed for receipt queries
@@ -3129,6 +3138,21 @@ func (bp *BlockProducer) buildBlock(
 			bpDebugLog("Tx result: status=%d, gas=%d, error=%s\n",
 				receipt.Status, receipt.GasUsed, receipt.Error)
 		}
+		// GHSA-4377-rcmf-fqfj fix: the block body must contain exactly the
+		// transactions the header commits receipts for. A zero-gas
+		// pre-execution failure mutates no state (every GasUsed==0 path in
+		// TxExecutor.Execute returns before any balance/nonce change), so
+		// removing the transaction keeps the peer replay reproducible: a peer
+		// re-executing the received body derives byte-identical receipts in the
+		// same order, the same GasUsed total and the same state root.
+		// Previously the dropped transaction stayed in the body while its
+		// receipt was omitted, so the header ReceiptRoot (computed over
+		// collectedReceipts) could never be reproduced by a peer and every
+		// such block was rejected (liveness griefing: two affordable transfers
+		// from one account sufficed to poison each slot). The gas-limit break
+		// above joins the same invariant: transactions past the break point
+		// were never executed and must not appear in the body.
+		txs = executedTxs
 
 		if r87Diag() {
 			bpLog.Warn("R87DIAG produce h=%d rootBeforeTxCommit=%s", newHeight, r87Short(stateDB.Root()))
@@ -3328,6 +3352,11 @@ func (bp *BlockProducer) buildBlock(
 		// are not covered here; a diverged producer is caught on the first
 		// empty non-boundary block it builds, at most SlotsPerEpoch-1 slots
 		// after the poisoning boundary.
+		// GHSA-4377-rcmf-fqfj fix note: len(txs) counts the EXECUTED set (the
+		// block body), so a block whose selected transactions were all dropped
+		// as zero-gas pre-execution failures is semantically empty (zero state
+		// delta) and IS covered by this check — as it should be, since its
+		// root must equal the parent root exactly like an empty block.
 		if len(txs) == 0 && slot > 0 && slot%consensus.SlotsPerEpoch != 0 &&
 			ProposerRootSelfCheckActive(consensus.SlotToEpoch(slot)) &&
 			buildState != nil && buildState.parentBlock != nil && buildState.parentBlock.Header != nil {
