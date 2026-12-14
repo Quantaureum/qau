@@ -454,15 +454,14 @@ func TestBridgeIntegration_AssetLockLifecycle(t *testing.T) {
 		Amount:       big.NewInt(1000000000000000000),
 		Owner:        owner,
 		Recipient:    recipient,
+		CreatedAt:    time.Now().Unix(),
 	}
 
-	// R41-BRIDGE-03: LockAsset now requires a verifiable OwnerAuth. Mint a
-	// fresh Dilithium3 keypair whose address is derived via
-	// canonicalLockMessage. Recipient / TokenAddress / Amount / SourceChain
-	// / TargetChain / AssetType are already set above; signLockForOwnerAuth
-	// will reset lock.Owner to the freshly-generated key's derived address
-	// and populate lock.OwnerAuth. The lockID stays unchanged (OwnerAuth
-	// does not cover lockID) so the GetLock lookup below still works.
+	// R41-BRIDGE-03: LockAsset requires a verifiable OwnerAuth. Mint a
+	// fresh Dilithium3 keypair; signLockForOwnerAuth resets lock.Owner to
+	// the freshly-generated key's derived address and populates
+	// lock.OwnerAuth. Since QNT-08 the signature also binds lockID and
+	// CreatedAt (both set above), so the GetLock lookup below still works.
 	signLockForOwnerAuth(t, lock)
 
 	if err := alm.LockAsset(ctx, lock); err != nil {

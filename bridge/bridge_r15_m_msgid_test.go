@@ -1,19 +1,25 @@
 // Quantaureum Node source, version 1.0.0.
-// Package bridge — BRIDGE-R15-M regression tests for unpredictable message IDs.
+// Package bridge — BRIDGE-R15-M regression tests for lock ID handling.
 //
 // AUDIT (2026 security review) BRIDGE-R15-M: Bridge message IDs were previously
 // predictable because the client supplied the lock ID via the API, and
 // derived message IDs ("<lockID>-mint", "<lockID>-burn", etc.) inherited
-// that predictability. The fix generates a cryptographically random
-// 16-byte lock ID (128 bits of entropy) when the caller does not provide
-// one, making derived message IDs unpredictable.
+// that predictability. The original fix generated a cryptographically
+// random 16-byte lock ID (128 bits of entropy) when the caller did not
+// provide one.
+//
+// SUPERSEDED by QNT-08 (GHSA-2g5j-q4cq-xr4j, 2026-12-13): the OwnerAuth
+// signature binds lock.ID, so the signer must know the ID before signing
+// and the server can no longer generate one. The unpredictability burden
+// moved to the caller (use ~128 bits of entropy); the empty-ID path is now
+// rejected fail-closed (see bridge_qnt08_ownerauth_lockid_test.go).
 package bridge
 
 import (
 	"context"
 	"math/big"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/types"
@@ -45,53 +51,33 @@ func signLockForOwnerAuth(t *testing.T, lock *AssetLock) {
 	}
 }
 
-// TestBRIDGE_R15_M_EmptyIDGeneratesRandom verifies that LockAsset generates
-// a random lock ID when the caller provides an empty ID. The generated ID
-// must be non-empty, start with "lock-", and be different across calls.
-func TestBRIDGE_R15_M_EmptyIDGeneratesRandom(t *testing.T) {
+// TestBRIDGE_R15_M_EmptyIDRejected verifies that LockAsset rejects an empty
+// caller-supplied ID. Originally (BRIDGE-R15-M) the server generated a
+// random ID in this case; QNT-08 removed that path because the OwnerAuth
+// signature binds the lock ID, so the ID must exist before signing.
+func TestBRIDGE_R15_M_EmptyIDRejected(t *testing.T) {
 	alm := setupAssetLockManagerForR15M(t)
 
 	recipient := types.BytesToAddress([]byte{0x02})
 	tokenAddr := types.BytesToAddress([]byte{0x03})
 
 	lock1 := &AssetLock{
-		// ID intentionally empty — LockAsset should generate one.
+		// ID intentionally empty — LockAsset must reject it.
 		Recipient:    recipient,
 		TokenAddress: tokenAddr,
 		Amount:       big.NewInt(100),
 		SourceChain:  "source-chain",
 		TargetChain:  "target-chain",
 		AssetType:    AssetTypeQRC20,
+		CreatedAt:    time.Now().Unix(),
 	}
 	signLockForOwnerAuth(t, lock1) // R41-BRIDGE-03: owner + signature
-	if err := alm.LockAsset(context.Background(), lock1); err != nil {
-		t.Fatalf("LockAsset failed: %v", err)
+	if err := alm.LockAsset(context.Background(), lock1); err == nil {
+		t.Fatal("QNT-08: empty lock ID must be rejected (server-side generation removed)")
 	}
-	if lock1.ID == "" {
-		t.Fatal("LockAsset should have generated a non-empty ID")
+	if lock1.ID != "" {
+		t.Errorf("server must not generate a lock ID anymore, got %q", lock1.ID)
 	}
-	if !strings.HasPrefix(lock1.ID, "lock-") {
-		t.Errorf("expected generated ID to start with 'lock-', got %q", lock1.ID)
-	}
-	t.Logf("Generated lock ID: %s", lock1.ID)
-
-	// Second call with empty ID should generate a DIFFERENT ID.
-	lock2 := &AssetLock{
-		Recipient:    recipient,
-		TokenAddress: tokenAddr,
-		Amount:       big.NewInt(200),
-		SourceChain:  "source-chain",
-		TargetChain:  "target-chain",
-		AssetType:    AssetTypeQRC20,
-	}
-	signLockForOwnerAuth(t, lock2) // R41-BRIDGE-03: owner + signature
-	if err := alm.LockAsset(context.Background(), lock2); err != nil {
-		t.Fatalf("LockAsset second call failed: %v", err)
-	}
-	if lock1.ID == lock2.ID {
-		t.Errorf("expected different random IDs, both got %q — random generation may be broken", lock1.ID)
-	}
-	t.Logf("Second lock ID: %s", lock2.ID)
 }
 
 // TestBRIDGE_R15_M_ProvidedIDPreserved verifies that when the caller
@@ -110,6 +96,7 @@ func TestBRIDGE_R15_M_ProvidedIDPreserved(t *testing.T) {
 		SourceChain:  "source-chain",
 		TargetChain:  "target-chain",
 		AssetType:    AssetTypeQRC20,
+		CreatedAt:    time.Now().Unix(),
 	}
 	signLockForOwnerAuth(t, lock) // R41-BRIDGE-03: owner + signature
 	if err := alm.LockAsset(context.Background(), lock); err != nil {
