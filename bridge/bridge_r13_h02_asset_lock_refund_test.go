@@ -90,6 +90,13 @@ func (f *failingSubmitAdapter) ExecuteCallCount() int {
 	return len(f.executeCalls)
 }
 
+// VerifyBurnTransaction satisfies the ChainAdapter interface. The R13-H02
+// failure tests never exercise the burn-proof refund path, so the stub
+// returns a verified result (benign; only SubmitMessage is meant to fail).
+func (f *failingSubmitAdapter) VerifyBurnTransaction(ctx context.Context, req *BurnVerificationRequest) (bool, error) {
+	return true, nil
+}
+
 // insertLockedLock directly inserts a lock in Locked status into the
 // AssetLockManager. Used to set up the precondition for MintAsset without
 // having to drive the full LockAsset → ConfirmLock flow.
@@ -232,35 +239,37 @@ func setupBridgeWithAdapters(t *testing.T) (*QuantumBridge, *AssetLockManager) {
 	return b, alm
 }
 
-// TestBRIDGE_R13H02_MintAssetFailureMarksLockFailed verifies that when
-// bridge.SubmitMessage fails during MintAsset, the lock transitions to
+// TestBRIDGE_R13H02_MintAssetFailureMarksLockFailed verifies that when the
+// adapter submission fails during MintAsset, the lock transitions to
 // LockStatusFailed (instead of staying Locked with no recovery path).
 //
 // Previously, MintAsset returned an error but left the lock in Locked
 // status — user funds were permanently stuck on the source chain with
 // no refund path.
+//
+// GHSA-gmm8-xh55-8xj8 (QNT-04): lifecycle messages now travel on the
+// internal lane and no longer fail at the quantum-signature gate, so the
+// failure here is triggered at the adapter layer (source adapter
+// SubmitMessage always errors).
 func TestBRIDGE_R13H02_MintAssetFailureMarksLockFailed(t *testing.T) {
 	cfg := DefaultBridgeConfig()
 	cfg.ConfirmationsRequired = 0
 	b := NewQuantumBridge(cfg).(*QuantumBridge)
 	defer b.Stop(context.Background())
 
-	// Source adapter returns a valid Merkle proof so MintAsset's proof
-	// check passes; the failure happens at bridge.SubmitMessage (which
-	// fails because no trusted validator keys are configured →
-	// verifyQuantumSignature fails fail-closed).
-	b.adapters["source-chain"] = &trackingAdapter{chainID: "source-chain"}
+	// Source adapter returns a valid Merkle proof (so MintAsset's proof
+	// check passes) but always fails SubmitMessage — the mint message's
+	// source chain is the lock's source chain, so the pipeline fails at
+	// the adapter submission step and MintAsset marks the lock Failed.
+	b.adapters["source-chain"] = &failingSubmitAdapter{chainID: "source-chain"}
 	b.adapters["target-chain"] = &trackingAdapter{chainID: "target-chain"}
 
 	alm := NewAssetLockManager(b, types.Address{})
 	insertLockedLock(alm, "lock-mint-fail", "source-chain", "target-chain")
 
-	// MintAsset should fail (bridge.SubmitMessage fails because
-	// trustedValidatorKeys is empty → fail-closed).
 	err := alm.MintAsset(context.Background(), "lock-mint-fail")
-	t.Logf("MintAsset error: %v", err)
 	if err == nil {
-		t.Fatal("MintAsset should fail when bridge.SubmitMessage fails")
+		t.Fatal("MintAsset should fail when the source adapter fails to submit")
 	}
 
 	lock, ok := alm.GetLock("lock-mint-fail")
@@ -276,20 +285,22 @@ func TestBRIDGE_R13H02_MintAssetFailureMarksLockFailed(t *testing.T) {
 	if lock.FailedReason == "" {
 		t.Error("FailedReason should be set when lock transitions to Failed")
 	}
-	if !containsMintedHint(lock.FailedReason) {
-		// The MintAsset failure reason should NOT contain "Minted" — it
-		// should contain "Locked" (the previous status). This is a sanity
-		// check that the FailedReason text is meaningful.
-		// (containsMintedHint is used by RefundFailedLock to detect
-		// double-spend risk, so it should be FALSE for MintAsset failures.)
-		// Correct: this is a MintAsset failure, not a BurnAsset failure.
+	if containsMintedHint(lock.FailedReason) {
+		// A MintAsset failure must NOT carry the "Minted" hint — the lock
+		// never reached Minted status, so RefundFailedLock must not treat
+		// this as a potential double-spend.
+		t.Errorf("FailedReason should not contain the Minted hint for a mint failure, got %q", lock.FailedReason)
 	}
 }
 
-// TestBRIDGE_R13H02_BurnAssetFailureMarksLockFailed verifies that when
-// bridge.SubmitMessage fails during BurnAsset, the lock transitions to
+// TestBRIDGE_R13H02_BurnAssetFailureMarksLockFailed verifies that when the
+// adapter submission fails during BurnAsset, the lock transitions to
 // LockStatusFailed with a "Minted" hint in the reason (so RefundFailedLock
 // can warn about potential double-spend).
+//
+// GHSA-gmm8-xh55-8xj8 (QNT-04): the burn message's source chain is the
+// lock's TARGET chain, so the failure is triggered by a failing
+// target-chain adapter.
 func TestBRIDGE_R13H02_BurnAssetFailureMarksLockFailed(t *testing.T) {
 	cfg := DefaultBridgeConfig()
 	cfg.ConfirmationsRequired = 0
@@ -297,14 +308,14 @@ func TestBRIDGE_R13H02_BurnAssetFailureMarksLockFailed(t *testing.T) {
 	defer b.Stop(context.Background())
 
 	b.adapters["source-chain"] = &trackingAdapter{chainID: "source-chain"}
-	b.adapters["target-chain"] = &trackingAdapter{chainID: "target-chain"}
+	b.adapters["target-chain"] = &failingSubmitAdapter{chainID: "target-chain"}
 
 	alm := NewAssetLockManager(b, types.Address{})
 	insertMintedLock(alm, "lock-burn-fail", "source-chain", "target-chain")
 
 	err := alm.BurnAsset(context.Background(), "lock-burn-fail")
 	if err == nil {
-		t.Fatal("BurnAsset should fail when bridge.SubmitMessage fails")
+		t.Fatal("BurnAsset should fail when the target adapter fails to submit")
 	}
 
 	lock, ok := alm.GetLock("lock-burn-fail")
@@ -319,9 +330,13 @@ func TestBRIDGE_R13H02_BurnAssetFailureMarksLockFailed(t *testing.T) {
 	}
 }
 
-// TestBRIDGE_R13H02_UnlockAssetFailureMarksLockFailed verifies that when
-// bridge.SubmitMessage fails during UnlockAsset, the lock transitions to
+// TestBRIDGE_R13H02_UnlockAssetFailureMarksLockFailed verifies that when the
+// adapter submission fails during UnlockAsset, the lock transitions to
 // LockStatusFailed.
+//
+// GHSA-gmm8-xh55-8xj8 (QNT-04): the unlock message's source chain is the
+// lock's TARGET chain, so the failure is triggered by a failing
+// target-chain adapter.
 func TestBRIDGE_R13H02_UnlockAssetFailureMarksLockFailed(t *testing.T) {
 	cfg := DefaultBridgeConfig()
 	cfg.ConfirmationsRequired = 0
@@ -329,14 +344,14 @@ func TestBRIDGE_R13H02_UnlockAssetFailureMarksLockFailed(t *testing.T) {
 	defer b.Stop(context.Background())
 
 	b.adapters["source-chain"] = &trackingAdapter{chainID: "source-chain"}
-	b.adapters["target-chain"] = &trackingAdapter{chainID: "target-chain"}
+	b.adapters["target-chain"] = &failingSubmitAdapter{chainID: "target-chain"}
 
 	alm := NewAssetLockManager(b, types.Address{})
 	insertBurnedLock(alm, "lock-unlock-fail", "source-chain", "target-chain")
 
 	err := alm.UnlockAsset(context.Background(), "lock-unlock-fail", 1)
 	if err == nil {
-		t.Fatal("UnlockAsset should fail when bridge.SubmitMessage fails")
+		t.Fatal("UnlockAsset should fail when the target adapter fails to submit")
 	}
 
 	lock, ok := alm.GetLock("lock-unlock-fail")
@@ -348,22 +363,14 @@ func TestBRIDGE_R13H02_UnlockAssetFailureMarksLockFailed(t *testing.T) {
 	}
 }
 
-// TestBRIDGE_R13H02_RefundFailedLockReleasesStuckFunds verifies that
-// RefundFailedLock successfully routes a refund message through
-// bridge.SubmitMessage and transitions the lock to Refunded.
+// TestBRIDGE_R13H02_RefundFailedLockStaysFailedOnSubmitError verifies that
+// when the adapter submission fails during a refund, the lock STAYS in
+// Failed status (not corrupted by the failed refund attempt).
 //
-// To make bridge.SubmitMessage succeed, we inject a trusted validator key
-// and configure the message with a valid signature. Since this is complex,
-// we instead use a bridge with NO signature verification (validatorNetwork
-// is nil and trustedValidatorKeys is empty — but fail-closed means
-// SubmitMessage rejects). So we instead test RefundFailedLock by directly
-// injecting the message into the bridge's messages map and asserting the
-// lock transition.
-//
-// Actually, RefundFailedLock calls bridge.SubmitMessage, which fails-closed
-// without trusted keys. So we test the negative case (refund fails) and
-// verify the lock STAYS in Failed status (not corrupted by the failed
-// refund attempt).
+// GHSA-gmm8-xh55-8xj8 (QNT-04): the refund message's source chain is the
+// lock's TARGET chain, so the failure is triggered by a failing
+// target-chain adapter (the quantum-signature gate no longer blocks
+// lifecycle messages — they travel on the internal lane).
 func TestBRIDGE_R13H02_RefundFailedLockStaysFailedOnSubmitError(t *testing.T) {
 	cfg := DefaultBridgeConfig()
 	cfg.ConfirmationsRequired = 0
@@ -371,7 +378,7 @@ func TestBRIDGE_R13H02_RefundFailedLockStaysFailedOnSubmitError(t *testing.T) {
 	defer b.Stop(context.Background())
 
 	b.adapters["source-chain"] = &trackingAdapter{chainID: "source-chain"}
-	b.adapters["target-chain"] = &trackingAdapter{chainID: "target-chain"}
+	b.adapters["target-chain"] = &failingSubmitAdapter{chainID: "target-chain"}
 
 	alm := NewAssetLockManager(b, types.Address{})
 	insertFailedLock(alm, "lock-refund-fail", "source-chain", "target-chain",
@@ -379,11 +386,9 @@ func TestBRIDGE_R13H02_RefundFailedLockStaysFailedOnSubmitError(t *testing.T) {
 
 	// R35-P0-13: RefundFailedLock (exported) was removed; tests use the
 	// unexported refundFailedLockLegacy directly (same package).
-	// refundFailedLockLegacy should fail because bridge.SubmitMessage fails-closed
-	// (no trusted validator keys configured).
 	err := alm.refundFailedLockLegacy(context.Background(), "lock-refund-fail")
 	if err == nil {
-		t.Fatal("refundFailedLockLegacy should fail when bridge.SubmitMessage fails")
+		t.Fatal("refundFailedLockLegacy should fail when the target adapter fails to submit")
 	}
 
 	// The lock MUST remain in Failed status — the failed refund attempt

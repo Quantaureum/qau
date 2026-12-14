@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -246,6 +247,23 @@ type BridgeMessage struct {
 	// audit-fix R69-GAS-1 [MEDIUM]: prevents resource exhaustion attacks where
 	// malicious cross-chain messages specify high gas to consume bridge node resources.
 	GasLimit uint64 `json:"gas_limit,omitempty"`
+
+	// internalLifecycle marks a message as having entered through the
+	// internal AssetLock lifecycle lane (GHSA-gmm8-xh55-8xj8 / QNT-04,
+	// 2026-12-14). It is UNEXPORTED and carries no JSON tag, so:
+	//   - it cannot be set by JSON decoding (RPC / bridge API requests);
+	//   - it is not persisted by the message store and is lost on restart
+	//     (a reloaded message is processed as external-lane, which fails
+	//     closed at the quorum / confirmation-depth gates — the lock state
+	//     machine is itself in-memory only, so post-restart lifecycle
+	//     messages are orphaned anyway);
+	//   - only submitMessageWithLane (unexported, in-package) ever sets it,
+	//     and only when the call path selected laneInternalLifecycle.
+	// ProcessMessage consults it to skip the source-BlockNumber
+	// confirmation-depth check and the validator-network quorum gate for
+	// internal-lane messages (their authority is the lock state machine's
+	// pre-gates; see the design comment on submitInternalLifecycleMessage).
+	internalLifecycle bool
 }
 
 // MessageType represents the type of bridge message
@@ -873,6 +891,60 @@ type QuantumBridge struct {
 	// while the user's locked assets remained permanently stuck. nil-safe:
 	// evictOldMessages checks for nil before calling. Protected by mu.
 	pendingEvictionHook func(messageID string)
+
+	// GHSA-gmm8-xh55-8xj8 (QNT-04, 2026-12-14): armed only by
+	// armInternalLifecycleLane, which is called exclusively by
+	// NewAssetLockManager. While disarmed (no AssetLockManager constructed
+	// for this bridge), submitInternalLifecycleMessage rejects every
+	// internal-lane message (fail-closed). Protected by mu.
+	internalLaneArmed bool
+}
+
+// submitLane identifies which submission path a BridgeMessage entered the
+// bridge through. GHSA-gmm8-xh55-8xj8 (QNT-04, 2026-12-14): the lane is a
+// CALL-PATH property (a function argument on unexported methods), never a
+// message field — external data (RPC JSON, chain events, gossip) cannot
+// select the internal lane because unexported identifiers are unreachable
+// from other packages and the only exported submission entry point
+// (SubmitMessage) hardcodes laneExternal.
+type submitLane uint8
+
+const (
+	// laneExternal is the default submission lane. Messages on this lane
+	// MUST carry a valid trusted-validator Dilithium3 signature
+	// (verifyQuantumSignature). This is the historical SubmitMessage
+	// behavior and is preserved byte-for-byte.
+	laneExternal submitLane = iota
+	// laneInternalLifecycle is reserved for AssetLock lifecycle messages
+	// (mint/burn/unlock/refund) constructed by the bridge's internal lock
+	// state machine. Signature verification is replaced by the
+	// verifyInternalLifecycleMessage invariant set; see the design comment
+	// on submitInternalLifecycleMessage for the trust-source argument.
+	laneInternalLifecycle
+)
+
+// internalLifecycleKinds is the whitelist of AssetLock lifecycle message
+// kinds eligible for the internal lane. The message ID must be
+// "<lockID>-<kind>"; these are exactly the reserved suffixes guarded by
+// R41-BRIDGE-02 in LockAsset.
+var internalLifecycleKinds = map[string]bool{
+	"mint":   true,
+	"burn":   true,
+	"unlock": true,
+	"refund": true,
+}
+
+// internalLifecycleKindFromID extracts the lifecycle kind from a lane
+// message ID ("<lockID>-<kind>") for metric labeling. Returns "unknown"
+// when the suffix is not a whitelisted kind (the ID invariant itself is
+// enforced by verifyInternalLifecycleMessage at submission).
+func internalLifecycleKindFromID(id string) string {
+	if idx := strings.LastIndex(id, "-"); idx >= 0 {
+		if kind := id[idx+1:]; internalLifecycleKinds[kind] {
+			return kind
+		}
+	}
+	return "unknown"
 }
 
 type RateLimiter struct {
@@ -1874,8 +1946,220 @@ func (q *QuantumBridge) sweepUsedNoncesFor(nk nonceKey) int {
 	return pruned
 }
 
-// SubmitMessage submits a new cross-chain message
+// SubmitMessage submits a new cross-chain message.
+//
+// This is the ONLY exported submission entry point and it always uses the
+// external lane (laneExternal): every message submitted through it must
+// carry a valid trusted-validator Dilithium3 signature. GHSA-gmm8-xh55-8xj8
+// (QNT-04): the internal AssetLock lifecycle lane is reachable ONLY via the
+// unexported submitInternalLifecycleMessage, which is called exclusively by
+// the AssetLock state machine (see the AST call-graph guard test
+// TestGHSA_GMM8_InternalLaneCallGraphGuard).
 func (q *QuantumBridge) SubmitMessage(ctx context.Context, msg *BridgeMessage) error {
+	return q.submitMessageWithLane(ctx, msg, laneExternal, nil)
+}
+
+// submitInternalLifecycleMessage is the internal AssetLock lifecycle lane
+// (GHSA-gmm8-xh55-8xj8 / QNT-04). It is UNEXPORTED on purpose: Go's export
+// rules make it unreachable from any other package, and the in-package call
+// graph is guarded by TestGHSA_GMM8_InternalLaneCallGraphGuard — the only
+// permitted callers are AssetLockManager.MintAsset, BurnAsset, UnlockAsset
+// and refundFailedLockLegacy, which construct the message from lock state
+// they have just validated under alm.mu.
+//
+// TRUST SOURCE (why skipping verifyQuantumSignature here is sound): the
+// four lifecycle messages are not external intent; they are deterministic
+// consequences of lock state transitions whose inputs were already gated:
+//   - mint:   source-chain lock event confirmed to depth (ConfirmLock) and
+//     its Merkle proof verified (MintAsset, BRIDGE-R10-HIGH-002);
+//   - burn:   lock.Status == Minted (wrapped asset exists on target chain);
+//   - unlock: target-chain burn confirmed to depth (UnlockAsset) + R39-P2-05
+//     amount upper bound;
+//   - refund: lock.Status == Failed + BRIDGE-H06 burn proof when the lock
+//     was minted + operator authorization for external triggers.
+//
+// There is no external message to verify: the authority is the lock state
+// machine itself, so the lane replaces signature verification with strict
+// invariants (evidence binding below) plus audit logging and metrics.
+//
+// DOWNSTREAM SIGNING NOTE (QNT-04 R1 follow-up, honesty fix): "unsigned"
+// here means unsigned at submission — the lane's authorization does not
+// depend on a signature. After the lane accepts a message, the
+// source-adapter submission step (quantaureum_adapter.go SubmitMessage)
+// may attach the node's own validator-key signature to the stored message;
+// on a node with no configured validator key that adapter step fails and
+// the lock is marked Failed. That is an availability limitation unchanged
+// by this fix, not a security property of the lane.
+//
+// The lane is armed only by NewAssetLockManager (armInternalLifecycleLane);
+// on a bridge without an AssetLockManager every internal-lane submission is
+// rejected (fail-closed). Every invariant failure returns an error AND
+// increments the qau_bridge_internal_lifecycle_messages_total rejection
+// counter with a WARN log — nothing is silently swallowed.
+//
+// evidence is the plain-data lock snapshot the caller attests to (see
+// lifecycleLockEvidence); the bridge recomputes the expected message fields
+// from it and rejects any drift. It is deliberately NOT a callback into the
+// AssetLockManager: the lifecycle methods hold alm.mu while submitting and
+// submitMessageWithLane takes q.mu, so a re-entrant authorizer would
+// deadlock (ABBA).
+func (q *QuantumBridge) submitInternalLifecycleMessage(ctx context.Context, msg *BridgeMessage, evidence *lifecycleLockEvidence) error {
+	return q.submitMessageWithLane(ctx, msg, laneInternalLifecycle, evidence)
+}
+
+// lifecycleLockEvidence is the plain-data snapshot of the AssetLock a
+// lifecycle message was derived from. It is built exclusively by the four
+// lifecycle methods in asset_lock.go while holding alm.mu, and the bridge
+// verifies the submitted message against it field by field. Unexported:
+// external packages cannot construct it, so external data can never carry
+// admissible evidence.
+type lifecycleLockEvidence struct {
+	LockID       string
+	Kind         string // "mint" | "burn" | "unlock" | "refund"
+	SourceChain  ChainID
+	TargetChain  ChainID
+	Owner        types.Address
+	Recipient    types.Address
+	Token        types.Address
+	AssetType    AssetType
+	Amount       *big.Int
+	WasMinted    bool
+	HasBurnProof bool
+}
+
+// verifyInternalLifecycleMessage enforces the internal-lane invariants for
+// an AssetLock lifecycle message. Caller contract: q.mu is already held for
+// writing (same as verifyQuantumSignature). Returns an error for every
+// violation — fail-closed; the caller surfaces the rejection metric and
+// audit log via recordInternalLifecycleOutcome.
+func (q *QuantumBridge) verifyInternalLifecycleMessage(msg *BridgeMessage, evidence *lifecycleLockEvidence) error {
+	// 1. The lane must be armed by an AssetLockManager. A bridge without a
+	//    lock manager has no lifecycle to submit for.
+	if !q.internalLaneArmed {
+		return fmt.Errorf("internal lifecycle lane is not armed (no AssetLockManager constructed for this bridge)")
+	}
+	// 2. Internal-lane messages must be UNSIGNED. Signed traffic belongs on
+	//    the external lane; accepting signatures here would create a data
+	//    channel with no verifier.
+	if len(msg.QuantumSignature) != 0 {
+		return fmt.Errorf("internal lifecycle message %s must not carry a quantum signature", msg.ID)
+	}
+	if len(msg.QuantumPublicKey) != 0 {
+		return fmt.Errorf("internal lifecycle message %s must not carry a quantum public key", msg.ID)
+	}
+	// 3. Message-type whitelist.
+	if msg.MessageType != MessageTypeAssetTransfer {
+		return fmt.Errorf("internal lifecycle message %s has disallowed message type %s", msg.ID, msg.MessageType)
+	}
+	// 3b. Lifecycle messages are always fresh submissions — anything other
+	// than PENDING would smuggle a pre-seeded status through the pipeline.
+	if msg.Status != "" && msg.Status != MessageStatusPending {
+		return fmt.Errorf("internal lifecycle message %s must be PENDING (got %s)", msg.ID, msg.Status)
+	}
+	// 4. Evidence must be present and its kind whitelisted.
+	if evidence == nil {
+		return fmt.Errorf("internal lifecycle message %s submitted without lock evidence", msg.ID)
+	}
+	if !internalLifecycleKinds[evidence.Kind] {
+		return fmt.Errorf("internal lifecycle message %s has disallowed kind %q", msg.ID, evidence.Kind)
+	}
+	// 5. Message ID must be exactly "<lockID>-<kind>".
+	if wantID := evidence.LockID + "-" + evidence.Kind; msg.ID != wantID {
+		return fmt.Errorf("internal lifecycle message ID %q does not match lock %q kind %q (want %q)", msg.ID, evidence.LockID, evidence.Kind, wantID)
+	}
+	// 6. Field binding: the message must be exactly what the lock state
+	//    machine derived from the evidenced lock. Any drift (buggy or
+	//    malicious in-package caller) is rejected.
+	kindOK := false
+	switch evidence.Kind {
+	case "mint":
+		// mint: from the lock's source chain to the lock's target chain,
+		// funded to the lock recipient.
+		kindOK = msg.SourceChain == evidence.SourceChain &&
+			msg.TargetChain == evidence.TargetChain &&
+			msg.SourceAddress == evidence.Owner.ToHexAddress() &&
+			msg.TargetAddress == evidence.Recipient.ToHexAddress()
+	case "burn":
+		// burn: reverse direction (target -> source), to the owner.
+		kindOK = msg.SourceChain == evidence.TargetChain &&
+			msg.TargetChain == evidence.SourceChain &&
+			msg.SourceAddress == evidence.Owner.ToHexAddress() &&
+			msg.TargetAddress == evidence.Recipient.ToHexAddress()
+	case "unlock":
+		// unlock: reverse direction (target -> source), releases the
+		// original locked funds to the recipient on the source chain.
+		kindOK = msg.SourceChain == evidence.TargetChain &&
+			msg.TargetChain == evidence.SourceChain &&
+			msg.SourceAddress == evidence.Owner.ToHexAddress() &&
+			msg.TargetAddress == evidence.Recipient.ToHexAddress()
+	case "refund":
+		// refund: reverse direction (target -> source), returns the locked
+		// funds to the OWNER (never the original recipient).
+		kindOK = msg.SourceChain == evidence.TargetChain &&
+			msg.TargetChain == evidence.SourceChain &&
+			msg.SourceAddress == evidence.Owner.ToHexAddress() &&
+			msg.TargetAddress == evidence.Owner.ToHexAddress()
+		// BRIDGE-H06 echo: a refund of a lock that was minted requires a
+		// burn proof; the state machine enforces this before building the
+		// message, and the lane re-asserts it from the evidence.
+		if evidence.WasMinted && !evidence.HasBurnProof {
+			return fmt.Errorf("refund %s: lock was minted but evidence carries no burn proof (BRIDGE-H06)", msg.ID)
+		}
+	}
+	if !kindOK {
+		return fmt.Errorf("internal lifecycle message %s fields do not match lock evidence (kind %q)", msg.ID, evidence.Kind)
+	}
+	if msg.AssetType != evidence.AssetType {
+		return fmt.Errorf("internal lifecycle message %s asset type %q does not match lock evidence %q", msg.ID, msg.AssetType, evidence.AssetType)
+	}
+	if msg.AssetID != evidence.Token.ToHexAddress() {
+		return fmt.Errorf("internal lifecycle message %s asset ID %q does not match lock evidence token %q", msg.ID, msg.AssetID, evidence.Token.ToHexAddress())
+	}
+	if evidence.Amount == nil || evidence.Amount.Sign() <= 0 {
+		return fmt.Errorf("internal lifecycle message %s: lock evidence amount is not positive", msg.ID)
+	}
+	if msg.Amount != evidence.Amount.String() {
+		return fmt.Errorf("internal lifecycle message %s amount %q does not match lock evidence amount %q", msg.ID, msg.Amount, evidence.Amount.String())
+	}
+	return nil
+}
+
+// recordInternalLifecycleOutcome writes the lane audit record: an INFO log
+// plus accepted counter on success, a WARN log plus rejected counter on
+// failure. Called on the internal-lane path only. Safe when q.mu is held —
+// metrics and logger are internally synchronized and lock-free here.
+func (q *QuantumBridge) recordInternalLifecycleOutcome(msg *BridgeMessage, kind string, outcome string, reason error) {
+	if q == nil {
+		return
+	}
+	if q.metrics != nil {
+		q.metrics.IncInternalLifecycle(kind, outcome)
+	}
+	if q.logger == nil {
+		return
+	}
+	fields := map[string]any{
+		"messageID": msg.ID,
+		"kind":      kind,
+		"lane":      "internal-lifecycle",
+	}
+	if reason != nil {
+		fields["reason"] = reason.Error()
+	}
+	if outcome == "accepted" {
+		q.logger.Info("internal lifecycle message accepted", fields)
+	} else {
+		q.logger.Warn("internal lifecycle message rejected", fields)
+	}
+}
+
+// submitMessageWithLane is the full submission pipeline shared by both
+// lanes. The lane parameter is a CALL-PATH property: laneExternal is
+// hardcoded by the exported SubmitMessage; laneInternalLifecycle is only
+// reachable via submitInternalLifecycleMessage, whose callers are guarded
+// by the AST call-graph test. Evidence is required (non-nil) on the
+// internal lane and ignored on the external lane.
+func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMessage, lane submitLane, evidence *lifecycleLockEvidence) error {
 	// BRIDGE- (2026-07-20): Emergency pause check. Done BEFORE
 	// rate limiting so a paused bridge rejects work as cheaply as possible.
 	if q.paused.Load() {
@@ -2009,9 +2293,35 @@ func (q *QuantumBridge) SubmitMessage(ctx context.Context, msg *BridgeMessage) e
 			len(q.messages), q.maxMessages, msg.ID)
 	}
 
-	// Validate message
-	if err := q.validateMessage(msg); err != nil {
-		return err
+	// Validate message — lane-dependent (GHSA-gmm8-xh55-8xj8 / QNT-04):
+	//   - external lane: structural fields + trusted-validator Dilithium3
+	//     signature (historical SubmitMessage behavior, unchanged);
+	//   - internal lifecycle lane: structural fields + the strict internal
+	//     invariants (unsigned message, type/ID whitelist, lock-evidence
+	//     binding). Every invariant failure is fail-closed and recorded.
+	if lane == laneInternalLifecycle {
+		if err := q.verifyInternalLifecycleMessage(msg, evidence); err != nil {
+			kind := "unknown"
+			if evidence != nil {
+				kind = evidence.Kind
+			}
+			q.recordInternalLifecycleOutcome(msg, kind, "rejected", err)
+			return fmt.Errorf("internal lifecycle lane rejected message: %w", err)
+		}
+		q.recordInternalLifecycleOutcome(msg, evidence.Kind, "accepted", nil)
+	} else {
+		if err := q.validateMessage(msg); err != nil {
+			return err
+		}
+	}
+	// Mark the message as internal-lane BEFORE it is stored so the
+	// processing pipeline (ProcessMessage / the VERIFIED retry path) can
+	// apply the correct gate set. The field is unexported and has no JSON
+	// tag: it cannot be set via decoded external data and is not persisted
+	// (a reloaded message is processed as external-lane, which fails
+	// closed for lifecycle messages — see the field comment).
+	if lane == laneInternalLifecycle {
+		msg.internalLifecycle = true
 	}
 
 	// SECURITY FIX: Timestamp freshness validation to prevent replay of old messages
@@ -2313,6 +2623,30 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 		q.mu.RUnlock()
 		return fmt.Errorf("message %s is not pending (status: %s)", msg.ID, msg.Status)
 	}
+	// GHSA-gmm8-xh55-8xj8 R1 follow-up (P2-1): content re-binding for
+	// internal-lane messages. Exported accessors (GetMessage,
+	// GetMessagesByStatus) return deep copies that PRESERVE the lane flag,
+	// so an in-process caller can hold a flag-carrying handle and mutate
+	// fund-carrying fields (Amount/Recipient/...) before calling the
+	// exported ProcessMessage. External messages are content-bound via
+	// quorum signatures instead; internal-lane messages are re-bound here
+	// against the stored original via computeMessageHash. Any divergence
+	// is fail-closed: rejected, counted on the rejected metric, WARN-logged.
+	if msg.internalLifecycle {
+		original, stored := q.messages[msg.ID]
+		if !stored || original == nil {
+			q.mu.RUnlock()
+			reason := fmt.Errorf("internal lifecycle message %s has no stored original to re-bind against", msg.ID)
+			q.recordInternalLifecycleOutcome(msg, internalLifecycleKindFromID(msg.ID), "rejected", reason)
+			return reason
+		}
+		if subtle.ConstantTimeCompare(computeMessageHash(original), computeMessageHash(msg)) != 1 {
+			q.mu.RUnlock()
+			reason := fmt.Errorf("internal lifecycle message %s does not match the stored original (content re-binding failed; tampered handle?)", msg.ID)
+			q.recordInternalLifecycleOutcome(msg, internalLifecycleKindFromID(msg.ID), "rejected", reason)
+			return reason
+		}
+	}
 	q.mu.RUnlock()
 
 	// Verify message (safe: per-message lock held)
@@ -2338,15 +2672,25 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 	// from two independent chains, which either disabled reorg protection or
 	// permanently bricked a bridge direction).
 	if srcAdapter, ok := q.adapters[msg.SourceChain]; ok {
-		if msg.BlockNumber == 0 {
-			return fmt.Errorf("message %s has no source block number: cannot verify confirmation depth", msg.ID)
-		}
-		enough, confErr := srcAdapter.HasSufficientConfirmations(ctx, msg.BlockNumber)
-		if confErr != nil {
-			return fmt.Errorf("message %s: failed to verify source confirmations: %w", msg.ID, confErr)
-		}
-		if !enough {
-			return fmt.Errorf("message %s has insufficient confirmations on source chain %s", msg.ID, msg.SourceChain)
+		// GHSA-gmm8-xh55-8xj8 (QNT-04): internal-lane (AssetLock lifecycle)
+		// messages have no source-chain event to confirm — they originate
+		// from the bridge's own lock state machine, whose pre-gates already
+		// enforce the equivalent reorg protection (ConfirmLock depth +
+		// Merkle proof for mint, burn-confirmation depth for unlock, BRIDGE-H06
+		// burn proof for refund). The lane flag is unexported and can only
+		// be set by the internal lane at submission, so external data cannot
+		// reach this skip.
+		if !msg.internalLifecycle {
+			if msg.BlockNumber == 0 {
+				return fmt.Errorf("message %s has no source block number: cannot verify confirmation depth", msg.ID)
+			}
+			enough, confErr := srcAdapter.HasSufficientConfirmations(ctx, msg.BlockNumber)
+			if confErr != nil {
+				return fmt.Errorf("message %s: failed to verify source confirmations: %w", msg.ID, confErr)
+			}
+			if !enough {
+				return fmt.Errorf("message %s has insufficient confirmations on source chain %s", msg.ID, msg.SourceChain)
+			}
 		}
 	} else {
 		// AUDIT (2026 security review) R4-BRDG: Fail-closed when the source adapter is
@@ -2375,7 +2719,14 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 	q.mu.RLock()
 	vn := q.validatorNetwork
 	q.mu.RUnlock()
-	if vn != nil {
+	// GHSA-gmm8-xh55-8xj8 (QNT-04): internal-lane (AssetLock lifecycle)
+	// messages carry no validator quorum signatures — their authority is
+	// the lock state machine's pre-gates (see the design comment on
+	// submitInternalLifecycleMessage). The lane flag is unexported and
+	// settable only by the internal lane at submission, so external data
+	// cannot reach this skip. External-lane messages keep the full
+	// HIGH-08/BRDG-03 quorum requirement unchanged.
+	if vn != nil && !msg.internalLifecycle {
 		expectedHash := computeMessageHash(msg)
 		if !vn.GetSignatureAggregator().HasQuorumForHash(msg.ID, expectedHash) {
 			return fmt.Errorf("message %s: insufficient validator signatures or message-hash mismatch (audit HIGH-08/BRDG-03; R4-BRDG-04: pre-VERIFIED check)", msg.ID)
@@ -2550,15 +2901,34 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 // hook (eviction becomes a no-op for AssetLock state, restoring pre-fix
 // behavior for tests that don't care about lock state).
 //
-// Safe to call at any time (acquires q.mu). The hook is invoked under
-// q.mu — implementations must NOT acquire q.mu recursively or call back
-// into the bridge (deadlock risk). The AssetLockManager's
-// HandlePendingMessageEviction acquires alm.mu (a different lock), which
-// is safe.
+// Safe to call at any time (acquires q.mu).
+//
+// Locking contract (corrected by the P2-2 follow-up to
+// GHSA-gmm8-xh55-8xj8): the hook is invoked AFTER evictOldMessages has
+// released q.mu — historically it ran WHILE q.mu was held, which meant the
+// hook must not acquire q.mu, and the prior doc claim that acquiring
+// alm.mu was "safe" was wrong: AssetLockManager lifecycle methods
+// (Mint/Burn/Unlock/refund) hold alm.mu and then take q.mu, so hook-under-
+// q.mu taking alm.mu formed an ABBA lock-order window with them. With the
+// deferred invocation the q.mu→alm.mu edge no longer exists while the hook
+// runs; hook implementations must still not acquire q.mu (they may safely
+// take alm.mu, as HandlePendingMessageEviction does).
 func (q *QuantumBridge) SetPendingEvictionHook(hook func(messageID string)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.pendingEvictionHook = hook
+}
+
+// armInternalLifecycleLane arms the internal AssetLock lifecycle lane
+// (GHSA-gmm8-xh55-8xj8 / QNT-04). It is UNEXPORTED and called exclusively
+// by NewAssetLockManager (guarded by the AST call-graph test
+// TestGHSA_GMM8_InternalLaneCallGraphGuard): the lane exists solely for the
+// lock state machine, so a bridge without an AssetLockManager stays
+// disarmed and every internal-lane submission fails closed.
+func (q *QuantumBridge) armInternalLifecycleLane() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.internalLaneArmed = true
 }
 
 // sweepMessages bounds the in-memory `messages` map to maxMessagesInMemory
@@ -2772,9 +3142,47 @@ func (q *QuantumBridge) reconcileMemoryWithStore() {
 // evictOldMessages removes completed/expired messages when the store exceeds maxMessages.
 // audit-fix R2-L4: prevents unbounded memory growth in the bridge message store.
 // H-3 FIX: also caps finalizedIDs to prevent unbounded growth.
+// evictOldMessages bounds the in-memory state by evicting terminal and
+// stale-PENDING messages.
+//
+// GHSA-gmm8-xh55-8xj8 R1 follow-up (P2-2): the pending-eviction hook is
+// now invoked AFTER q.mu has been released. Previously the hook ran while
+// q.mu was held, and AssetLockManager.HandlePendingMessageEviction takes
+// alm.mu — while the lifecycle methods (Mint/Burn/Unlock/refund) hold
+// alm.mu and then take q.mu in submitMessageWithLane. That is a textbook
+// ABBA lock-order window: a lifecycle submit could block on q.mu held by
+// eviction while eviction blocked on alm.mu held by the same submitter.
+// Deferring the hook removes the q.mu→alm.mu acquisition edge entirely.
+// Behavioral note: the hook now fires after the evicted message has been
+// deleted from the bridge maps; HandlePendingMessageEviction only uses
+// the ID against its own lock state, so this is equivalent for it.
 func (q *QuantumBridge) evictOldMessages() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	batch := q.evictOldMessagesLocked()
+	q.mu.Unlock()
+
+	if batch.hook != nil {
+		for _, id := range batch.ids {
+			batch.hook(id)
+		}
+	}
+}
+
+// pendingEvictionBatch carries the hook function (snapshot under q.mu, so
+// a concurrent SetPendingEvictionHook(nil) cannot race the deferred
+// invocation) and the IDs whose PENDING messages were evicted.
+type pendingEvictionBatch struct {
+	hook func(messageID string)
+	ids  []string
+}
+
+// evictOldMessagesLocked is the locked body of evictOldMessages. Caller
+// must hold q.mu for writing; the function does NOT release it.
+func (q *QuantumBridge) evictOldMessagesLocked() pendingEvictionBatch {
+	var batch pendingEvictionBatch
+	// Snapshot the hook under q.mu so the deferred (post-unlock) invocation
+	// cannot race a concurrent SetPendingEvictionHook(nil).
+	batch.hook = q.pendingEvictionHook
 
 	// R43-BRIDGE-MSG-01 FIX (2026-08-03): first, bound the in-memory
 	// `messages` map to maxMessagesInMemory (the tighter, lower cap)
@@ -2787,7 +3195,7 @@ func (q *QuantumBridge) evictOldMessages() {
 	q.sweepMessages()
 
 	if len(q.messages) <= q.maxMessages && len(q.finalizedIDs) <= maxFinalizedIDs {
-		return
+		return batch
 	}
 
 	// S2-9 [LOW] FIX: collect keys to delete before iteration to avoid skipped entries
@@ -2813,7 +3221,7 @@ func (q *QuantumBridge) evictOldMessages() {
 	}
 
 	if len(q.messages) <= q.maxMessages {
-		return
+		return batch
 	}
 
 	// Evict executed, failed, and expired messages first
@@ -2840,7 +3248,7 @@ func (q *QuantumBridge) evictOldMessages() {
 				delete(chainMap, id)
 			}
 			if len(q.messages) <= q.maxMessages {
-				return
+				return batch
 			}
 		}
 	}
@@ -2860,17 +3268,16 @@ func (q *QuantumBridge) evictOldMessages() {
 			}
 		}
 		for _, id := range toEvict {
-			// BRIDGE-R15-CRIT-002 (2026-07-22): Invoke the pending
-			// eviction hook BEFORE deleting the message so the
-			// AssetLockManager can mark the corresponding AssetLock as
-			// Failed (giving the operator a refund path). Without this
-			// hook, the user's locked assets would be permanently stuck
-			// on the source chain. The hook is nil-safe — if no hook
-			// is registered, eviction proceeds without lock-state
-			// mutation (restoring pre-fix behavior for tests).
-			if q.pendingEvictionHook != nil {
-				q.pendingEvictionHook(id)
-			}
+			// BRIDGE-R15-CRIT-002 (2026-07-22): notify the pending-eviction
+			// hook so the AssetLockManager can mark the corresponding
+			// AssetLock as Failed (giving the operator a refund path).
+			// Without this hook, the user's locked assets would be
+			// permanently stuck on the source chain.
+			// P2-2 (GHSA-gmm8-xh55-8xj8 R1 follow-up): the hook is DEFERRED
+			// until evictOldMessages has released q.mu — see the function
+			// comment for the ABBA rationale. The ID is collected here and
+			// the hook (snapshotted under q.mu) fires post-unlock.
+			batch.ids = append(batch.ids, id)
 			q.markFinalized(id)
 			delete(q.messages, id)
 			delete(q.messagesByStatus[MessageStatusPending], id)
@@ -2885,10 +3292,11 @@ func (q *QuantumBridge) evictOldMessages() {
 				delete(chainMap, id)
 			}
 			if len(q.messages) <= q.maxMessages {
-				return
+				return batch
 			}
 		}
 	}
+	return batch
 }
 
 // VerifyMessage verifies a cross-chain message using proof
@@ -3228,6 +3636,9 @@ func (q *QuantumBridge) verifyQuantumSignature(msg *BridgeMessage) error {
 
 // deepCopy returns a deep copy of the BridgeMessage with all byte slices copied.
 // audit-fix NEW-13: prevents callers from mutating internal bridge state via shared slices.
+// GHSA-gmm8-xh55-8xj8 (QNT-04): the unexported internalLifecycle lane flag is
+// preserved by the struct copy so the processing pipeline applies the correct
+// gate set to internal-lane messages.
 func (m *BridgeMessage) deepCopy() *BridgeMessage {
 	cpy := *m
 	if m.Data != nil {
@@ -3483,6 +3894,55 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 				msgMu.Unlock()
 				continue
 			}
+			// GHSA-gmm8-xh55-8xj8 R1 follow-up (P2-1): same content
+			// re-binding as ProcessMessage's entry gate — the deepCopy
+			// handle from GetMessagesByStatus preserves the lane flag, so
+			// a mutated handle must not drive a divergent payload into
+			// execution. On mismatch: reject, count, WARN, and advance the
+			// retry bookkeeping so computeBackoff throttles the loop
+			// instead of hot-spinning on a bad handle.
+			if msg.internalLifecycle {
+				original, stored := q.messages[msg.ID]
+				if !stored || original == nil ||
+					subtle.ConstantTimeCompare(computeMessageHash(original), computeMessageHash(msg)) != 1 {
+					q.mu.RUnlock()
+					msgMu.Unlock()
+					reason := fmt.Errorf("internal lifecycle message %s failed content re-binding on VERIFIED retry (missing original or tampered handle)", msg.ID)
+					q.recordInternalLifecycleOutcome(msg, internalLifecycleKindFromID(msg.ID), "rejected", reason)
+					q.logger.Warn("internal lifecycle message retry rejected", map[string]any{
+						"messageID": msg.ID,
+						"reason":    reason.Error(),
+					})
+					// R2 follow-up (low-1): align the terminal behavior with
+					// the sibling quorum-lost branch below — repeated
+					// re-bind rejections must eventually TERMINATE the
+					// message (FAILED + status-index move + sweep) instead
+					// of parking it in VERIFIED forever (sweepMessages never
+					// reclaims in-progress messages). Persist behavior
+					// intentionally mirrors that branch exactly (in-memory
+					// terminal transition; the durable store is reconciled
+					// by the restart path), so the two branches stay
+					// behaviorally identical.
+					q.mu.Lock()
+					q.retryAttempts[msg.ID]++
+					q.lastRetryTime[msg.ID] = time.Now()
+					if q.retryAttempts[msg.ID] >= q.config.MaxRetries {
+						oldStatus := msg.Status
+						msg.Status = MessageStatusFailed
+						if internalMsg, ok := q.messages[msg.ID]; ok {
+							internalMsg.Status = MessageStatusFailed
+						}
+						delete(q.messagesByStatus[oldStatus], msg.ID)
+						q.ensureStatusMap(MessageStatusFailed)[msg.ID] = true
+						// Same R43-BRIDGE-MSG-01 rationale as the quorum-lost
+						// branch: a terminal transition just occurred; sweep
+						// terminal messages if over the cap. We hold q.mu.
+						q.sweepMessages()
+					}
+					q.mu.Unlock()
+					continue
+				}
+			}
 			q.mu.RUnlock()
 
 			adapter, adapterExists := q.adapters[msg.TargetChain]
@@ -3508,7 +3968,17 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			q.mu.RLock()
 			vnRetry := q.validatorNetwork
 			q.mu.RUnlock()
-			if vnRetry != nil {
+			// GHSA-gmm8-xh55-8xj8 (QNT-04): internal-lane (AssetLock
+			// lifecycle) messages never collect validator quorum
+			// signatures, so the count-based re-check below would spin them
+			// in VERIFIED until MaxRetries fails them even though
+			// ProcessMessage's lane-gated check let them through. The lane
+			// flag is unexported and settable only by the internal lane at
+			// submission. NOTE (adjacency, not a fix): this lane condition
+			// does NOT touch the QNT-09 (VOXY-F4) execution-once surface —
+			// the recount semantics for external-lane messages are
+			// unchanged.
+			if vnRetry != nil && !msg.internalLifecycle {
 				expectedHash := computeMessageHash(msg)
 				if !vnRetry.GetSignatureAggregator().HasQuorumForHash(msg.ID, expectedHash) {
 					// Quorum lost since VERIFIED — record retry attempt so
