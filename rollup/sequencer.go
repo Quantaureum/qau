@@ -151,6 +151,12 @@ func (s *Sequencer) validateTransaction(tx *RollupTransaction) error {
 	if tx.Value == nil {
 		return errors.New("transaction value cannot be nil")
 	}
+	// Audit 2026-12-15: a negative big.Int value is accepted by SetString and
+	// turns the balance check (cost = value + gas) into a credit
+	// (balance - cost = balance + |value|), minting L2 balance out of thin air.
+	if tx.Value.Sign() < 0 {
+		return errors.New("transaction value cannot be negative")
+	}
 	// W-P0-4 FIX (2026-07-13): Reject transactions with a ChainID that does
 	// not match this rollup's configured ChainID. This prevents cross-chain
 	// replay: a tx signed for L2 chain 1670 must not be accepted on a

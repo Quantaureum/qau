@@ -75,15 +75,33 @@ func (ln *LightNode) SyncHeaders() error {
 	startHeight := uint64(0)
 	ln.mu.RLock()
 	if ln.latestHeight > 0 {
+		if ln.latestHeight == ^uint64(0) {
+			ln.mu.RUnlock()
+			return fmt.Errorf("latest height overflow at max uint64")
+		}
 		startHeight = ln.latestHeight + 1
 	}
 	ln.mu.RUnlock()
+	if startHeight > remoteHeight {
+		return nil
+	}
 
 	// sync headers one by one from the starting height
 	for height := startHeight; height <= remoteHeight; height++ {
 		header, err := ln.rpcClient.GetBlockHeader(height)
 		if err != nil {
 			return fmt.Errorf("failed to sync header at height %d: %w", height, err)
+		}
+		// Audit 2026-12-15: the RPC response must describe the requested
+		// height. Without this check a malicious RPC can replay a height-0
+		// header for every request: verifyHeaderBasic(Height 0) skips the
+		// parent lookup (uint64 underflow of Height-1) and accepts it.
+		if header == nil || header.Height != height {
+			got := uint64(0)
+			if header != nil {
+				got = header.Height
+			}
+			return fmt.Errorf("header height mismatch: requested %d, got %d", height, got)
 		}
 
 		// verify the header
@@ -95,6 +113,11 @@ func (ln *LightNode) SyncHeaders() error {
 		ln.headers[height] = header
 		ln.latestHeight = height
 		ln.mu.Unlock()
+
+		// Guard against uint64 wrap when remoteHeight == MaxUint64.
+		if height == remoteHeight {
+			break
+		}
 	}
 
 	return nil
@@ -159,21 +182,28 @@ func (ln *LightNode) verifyHeaderBasic(header *BlockHeader) bool {
 		return false
 	}
 
+	// The genesis height has no parent to chain to (anchored out of band).
+	if header.Height == 0 {
+		return true
+	}
+
 	// check height and parent-hash continuity
 	ln.mu.RLock()
 	prevHeader, hasPrev := ln.headers[header.Height-1]
 	ln.mu.RUnlock()
 
-	if hasPrev {
-		// the parent hash must match the previous header's hash
-		prevHash := computeBlockHeaderHash(prevHeader)
-		if header.ParentHash != prevHash {
-			return false
-		}
-		// timestamps must increase
-		if header.Timestamp < prevHeader.Timestamp {
-			return false
-		}
+	// Audit 2026-12-15: a non-genesis header must chain to a known parent.
+	if !hasPrev || prevHeader == nil {
+		return false
+	}
+	// the parent hash must match the previous header's hash
+	prevHash := computeBlockHeaderHash(prevHeader)
+	if header.ParentHash != prevHash {
+		return false
+	}
+	// timestamps must increase
+	if header.Timestamp < prevHeader.Timestamp {
+		return false
 	}
 
 	return true

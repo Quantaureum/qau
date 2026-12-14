@@ -346,6 +346,12 @@ func (sm *StateManager) processBatchLocked(prevStateRoot types.Hash, txs []*Roll
 		if txValue == nil {
 			txValue = big.NewInt(0)
 		}
+		// Audit 2026-12-15: reject negative tx value. A negative value makes
+		// totalCost negative (balance check passes) and Sub(balance, cost)
+		// credits the sender with |value|, minting L2 balance.
+		if txValue.Sign() < 0 {
+			return types.Hash{}, 0, ErrInvalidStateTransition
+		}
 
 		// RLLP- (2026-07-16): Withdrawal burn semantics. When
 		// BridgeAddress is configured and this tx sends value to it, the
@@ -541,8 +547,12 @@ func (sm *StateManager) SimulateBatch(prevStateRoot types.Hash, txs []*RollupTra
 		// makes them execute against the historical copy. The defer
 		// guarantees the live state is restored even on panic.
 		savedStates := sm.accountStates
+		savedSMT := sm.smt
 		sm.accountStates = simStates
-		defer func() { sm.accountStates = savedStates }()
+		defer func() {
+			sm.accountStates = savedStates
+			sm.smt = savedSMT
+		}()
 
 		newRoot, gasUsed, err := sm.processBatchLocked(prevStateRoot, txs)
 		return newRoot, gasUsed, err
