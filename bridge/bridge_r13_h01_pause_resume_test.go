@@ -35,9 +35,10 @@ import (
 type trackingAdapter struct {
 	chainID ChainID
 
-	mu           sync.Mutex
-	executeCalls []string // message IDs passed to ExecuteMessage
-	submitCalls  []string // message IDs passed to SubmitMessage
+	mu            sync.Mutex
+	executeCalls  []string   // message IDs passed to ExecuteMessage
+	submitCalls   []string   // message IDs passed to SubmitMessage
+	committedRoot types.Hash // QNT-12: root the adapter vouches for
 }
 
 func (t *trackingAdapter) ChainID() ChainID { return t.chainID }
@@ -72,6 +73,9 @@ func (t *trackingAdapter) GetMessageProof(ctx context.Context, msgID string) ([]
 	// BRIDGE-R13-H02 test support: return a valid single-leaf Merkle proof
 	// so MintAsset's proof check passes and the test can exercise the
 	// SubmitMessage failure path (which is what triggers markLockFailed).
+	// QNT-12: the proof's root is anchored as this adapter's committed root
+	// (simulating a governance commit of the single-leaf tree the proof
+	// attests), so the honest mint path passes the root-anchoring check.
 	leafHash := hashLeaf([]byte(msgID))
 	proof := &MerkleProof{
 		LeafHash:  leafHash,
@@ -79,7 +83,18 @@ func (t *trackingAdapter) GetMessageProof(ctx context.Context, msgID string) ([]
 		LeafIndex: 0,
 		Root:      leafHash, // single-leaf tree: leaf IS the root
 	}
+	t.mu.Lock()
+	t.committedRoot = leafHash
+	t.mu.Unlock()
 	return EncodeMerkleProof(proof), nil
+}
+
+// GetCommittedRoot exposes the committed root anchored by GetMessageProof so
+// MintAsset's QNT-12 root-anchoring check can bind proofs to it.
+func (t *trackingAdapter) GetCommittedRoot() types.Hash {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.committedRoot
 }
 
 func (t *trackingAdapter) WatchEvents(ctx context.Context, callback func(*BridgeMessage) error) error {

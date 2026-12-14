@@ -489,6 +489,21 @@ func TestBridgeIntegration_AssetLockLifecycle(t *testing.T) {
 		t.Fatalf("expected LOCKED after ConfirmLock, got %d", retrievedLock.Status)
 	}
 
+	// QNT-12 test adaptation: MintAsset anchors the source-chain Merkle proof
+	// to the source adapter's committed root, so the real quantaureum source
+	// adapter must have committed the lock event and anchored its root before
+	// the mint. Commit the lock event as governance and set the committed
+	// root (both operations require the governance caller configured in
+	// setupTestBridge).
+	qauSrc := bridge.adapters["quantaureum"].(*QuantaureumChainAdapter)
+	committedRoot, err := qauSrc.CommitMessages([]string{lockID}, "0xGovQau")
+	if err != nil {
+		t.Fatalf("CommitMessages: %v", err)
+	}
+	if err := qauSrc.SetCommittedRoot(committedRoot, "0xGovQau"); err != nil {
+		t.Fatalf("SetCommittedRoot: %v", err)
+	}
+
 	if err := alm.MintAsset(ctx, lockID); err != nil {
 		t.Fatalf("MintAsset: %v", err)
 	}
@@ -516,7 +531,10 @@ func TestBridgeIntegration_AssetLockLifecycle(t *testing.T) {
 		t.Fatalf("expected UNLOCKED, got %d", retrievedLock.Status)
 	}
 
-	ownerLocks := alm.GetLocksByOwner(owner)
+	// signLockForOwnerAuth resets lock.Owner to the freshly generated key's
+	// derived address, so the owner lookup must use the lock's actual owner
+	// (the original `owner` variable is stale after the OwnerAuth signing).
+	ownerLocks := alm.GetLocksByOwner(retrievedLock.Owner)
 	if len(ownerLocks) != 1 {
 		t.Fatalf("expected 1 lock for owner, got %d", len(ownerLocks))
 	}

@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -809,6 +810,9 @@ func TestR4BRDG_ProcessMessage_MissingSourceAdapter_FailClosed(t *testing.T) {
 // mockChainAdapter is a minimal ChainAdapter for fail-closed testing.
 type mockChainAdapter struct {
 	chainID ChainID
+
+	mu            sync.Mutex
+	committedRoot types.Hash // QNT-12: root the adapter vouches for
 }
 
 func (m *mockChainAdapter) ChainID() ChainID { return m.chainID }
@@ -833,6 +837,9 @@ func (m *mockChainAdapter) GetMessageProof(ctx context.Context, msgID string) ([
 	// simplest valid proof — a Merkle tree with exactly one leaf, where
 	// the leaf IS the root. MintAsset uses this to verify that the lock
 	// event was committed to a Merkle tree on the source chain.
+	// QNT-12: anchor the proof's root as this adapter's committed root
+	// (simulating a governance commit of the single-leaf tree) so the
+	// honest mint path passes the root-anchoring check.
 	leafHash := hashLeaf([]byte(msgID))
 	proof := &MerkleProof{
 		LeafHash:  leafHash,
@@ -840,7 +847,18 @@ func (m *mockChainAdapter) GetMessageProof(ctx context.Context, msgID string) ([
 		LeafIndex: 0,
 		Root:      leafHash, // single-leaf tree: leaf IS the root
 	}
+	m.mu.Lock()
+	m.committedRoot = leafHash
+	m.mu.Unlock()
 	return EncodeMerkleProof(proof), nil
+}
+
+// GetCommittedRoot exposes the committed root anchored by GetMessageProof so
+// MintAsset's QNT-12 root-anchoring check can bind proofs to it.
+func (m *mockChainAdapter) GetCommittedRoot() types.Hash {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.committedRoot
 }
 func (m *mockChainAdapter) WatchEvents(ctx context.Context, callback func(*BridgeMessage) error) error {
 	return nil

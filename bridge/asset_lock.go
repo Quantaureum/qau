@@ -813,6 +813,16 @@ func (alm *AssetLockManager) ConfirmLock(ctx context.Context, lockID string, blo
 	return nil
 }
 
+// committedRootProvider is implemented by chain adapters that expose the
+// governance/chain-anchored committed Merkle root (both production adapters
+// do — QuantaureumChainAdapter.GetCommittedRoot and ExternalChainAdapter.
+// GetCommittedRoot). MintAsset (QNT-12) uses it to anchor source-chain
+// Merkle proofs to a root the adapter independently vouches for, instead of
+// trusting the root carried inside the proof itself.
+type committedRootProvider interface {
+	GetCommittedRoot() types.Hash
+}
+
 func (alm *AssetLockManager) MintAsset(ctx context.Context, lockID string) error {
 	if alm.IsStopped() {
 		return fmt.Errorf("asset lock manager has been stopped")
@@ -874,6 +884,35 @@ func (alm *AssetLockManager) MintAsset(ctx context.Context, lockID string) error
 	}
 	if !VerifyMerkleProof(decodedProof) {
 		return fmt.Errorf("mint refused: Merkle proof verification failed for lock %s (fail-closed)", lock.ID)
+	}
+
+	// QNT-12 (GHSA-qm72-f9m5-p8vr) FIX: VerifyMerkleProof is only a structural
+	// self-consistency check — the root it compares against is carried INSIDE
+	// the proof, so any self-referential fabricated proof (LeafHash == Root,
+	// zero neighbors) verifies. Anchor the proof the same way the adapters'
+	// own VerifyMessage paths do:
+	//  1. Leaf binding: the proof must attest THIS lock's event. Both
+	//     production adapters' GetMessageProof(ctx, lock.ID) build the leaf
+	//     as hashLeaf([]byte(msgID)), so the expected leaf here is exactly
+	//     that.
+	//  2. Root anchoring: the proof root must equal the source adapter's
+	//     committed root (governance vote / on-chain fetch), never a value
+	//     the proof itself carries. Fail closed when the adapter does not
+	//     expose a committed root or has none: without an anchored root the
+	//     structural check alone authorizes nothing.
+	if decodedProof.LeafHash != hashLeaf([]byte(lock.ID)) {
+		return fmt.Errorf("mint refused: Merkle proof leaf does not match lock %s event (QNT-12 leaf binding, fail-closed)", lock.ID)
+	}
+	rootSource, anchored := sourceAdapter.(committedRootProvider)
+	if !anchored {
+		return fmt.Errorf("mint refused: source adapter for chain %s does not expose a committed Merkle root (QNT-12 root anchoring, fail-closed)", lock.SourceChain)
+	}
+	trustedRoot := rootSource.GetCommittedRoot()
+	if trustedRoot == (types.Hash{}) {
+		return fmt.Errorf("mint refused: source adapter for chain %s has no committed Merkle root to anchor the proof (QNT-12 root anchoring, fail-closed)", lock.SourceChain)
+	}
+	if decodedProof.Root != trustedRoot {
+		return fmt.Errorf("mint refused: Merkle proof root for lock %s does not match the committed root (QNT-12 root anchoring, fail-closed)", lock.ID)
 	}
 
 	// BRIDGE-R10-CRIT-001 (2026-07-19) FIX: Previously this message omitted
