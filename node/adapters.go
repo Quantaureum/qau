@@ -732,6 +732,18 @@ func (a *feeHistoryReaderAdapter) GetFeeHistory(blockCount uint64, newestBlock u
 		blockCount = 1
 	}
 
+	// Audit 2026-12-15: clamp newestBlock to the chain tip. Previously a
+	// public eth_feeHistory with newestBlock=MaxUint64 and blockCount=1 looped
+	// `for i := oldest; i <= newest; i++`; i++ wrapped to 0, which stayed
+	// <= MaxUint64 forever, pinning a handler goroutine in an infinite loop.
+	latestHeight, err := a.blockStore.GetLatestHeight()
+	if err != nil {
+		return nil, fmt.Errorf("feeHistory: get latest height: %w", err)
+	}
+	if newestBlock > latestHeight {
+		newestBlock = latestHeight
+	}
+
 	// Calculate oldest block
 	oldestBlock := uint64(0)
 	if newestBlock >= blockCount-1 {
@@ -742,7 +754,11 @@ func (a *feeHistoryReaderAdapter) GetFeeHistory(blockCount uint64, newestBlock u
 	gasUsedRatio := make([]float64, 0, blockCount)
 	reward := make([][]string, 0, blockCount)
 
-	for i := oldestBlock; i <= newestBlock; i++ {
+	for k := uint64(0); k < blockCount; k++ {
+		if k > newestBlock-oldestBlock {
+			break
+		}
+		i := oldestBlock + k
 		blk, err := a.blockStore.GetBlockByHeight(i)
 		if err != nil || blk == nil {
 			continue

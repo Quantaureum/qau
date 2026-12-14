@@ -6807,7 +6807,10 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 				// is idempotent and at-most-once (an existing key wins), so calling it on an
 				// already-bound entry is a safe no-op.
 				if len(tx.PublicKey) > 0 {
-					if qpos := n.blockProducer.QPOS(); qpos != nil {
+					// Audit 2026-12-15: nil guard for SyncOnlyMode nodes,
+					// where blockProducer is nil (panic on every stake tx
+					// with a public key).
+					if qpos := n.qposForVK(); qpos != nil {
 						if qpos.AttachValidatorPublicKey(tx.From, tx.PublicKey) {
 							nodeLog.Info("🔏 Validator identity key attached to QPOS set: addr=%x", tx.From[:8])
 						}
