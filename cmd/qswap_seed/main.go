@@ -255,9 +255,13 @@ func main() {
 	ad = append(ad, pad32(amt)...)
 	sendTx("2.stqau.approve(router)", priv, from, stqau, ad, one.Mul(one, big.NewInt(0)), n0+1, chainID)
 
-	// 3. router.addLiquidity(amt){value: amt QAU}
+	// 3. router.addLiquidity(amt, deadline){value: amt QAU}
+	// Audit 2026-12-15: router ABI requires trailing deadline word.
 	selAddLiq := []byte{0x51, 0xc6, 0x59, 0x0a}
-	sendTx("3.router.addLiquidity", priv, from, router, append(append([]byte{}, selAddLiq...), pad32(amt)...), amt, n0+2, chainID)
+	deadline := big.NewInt(2_000_000_000)
+	calldata := append(append([]byte{}, selAddLiq...), pad32(amt)...)
+	calldata = append(calldata, pad32(deadline)...)
+	sendTx("3.router.addLiquidity", priv, from, router, calldata, amt, n0+2, chainID)
 
 	// final check: pair reserves are not directly readable via router.slot0 — omitted;
 	// but we do confirm the contract's native-coin movement:
