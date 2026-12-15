@@ -270,6 +270,16 @@ type BlockValidator struct {
 	// ValidateBlock rejects blocks from non-elected proposers. When not set
 	// and not in devMode, ValidateBlock fails closed (rejects all blocks).
 	electionVerifier ProposerElectionVerifier
+	// P2 fix (audit 2026-12-16): observability for the conditional election
+	// enforcement in ValidateProposerEligibility. electionVerifier is
+	// optional (non-validator / light nodes legitimately run without it), so
+	// that path fail-opens when the field is nil. The skip is logged
+	// rate-limited: at most one WARN per eligibilitySkipLogInterval carrying
+	// the aggregated skip count, so a sustained fail-open window stays
+	// visible without spamming per-header warnings during header sync.
+	electionSkipCount     atomic.Uint64
+	electionSkipLoggedCnt atomic.Uint64
+	lastElectionSkipLogNs atomic.Int64
 	// vrfEnforced gates the VRF proof/value existence check and cryptographic
 	// verification. HONEST STATUS (audit QR-40, R2 loop): this flag has ZERO
 	// callers in the whole repo — nothing ever calls SetVRFEnforced(true), so
@@ -2586,10 +2596,17 @@ func (v *BlockValidator) computeVRFInput(seed types.Hash, slot, epoch uint64) []
 	return input
 }
 
-// ValidateSignature validates the block signature using Dilithium3.
+// eligibilitySkipLogInterval caps how often the missing-election-verifier
+// marker log is emitted (audit 2026-12-16 P2).
+const eligibilitySkipLogInterval = time.Minute
+
 // ValidateProposerEligibility checks that the header proposer was elected for
 // the header's slot/epoch when an election verifier is configured (audit
 // 2026-12-15: skeleton header import previously checked only the signature).
+// When no election verifier is configured the check fail-opens (intentional
+// nil tolerance for non-validator nodes); the skip emits the rate-limited
+// marker log from logElectionVerificationSkipped so the conditional
+// enforcement stays observable (audit 2026-12-16 P2).
 func (v *BlockValidator) ValidateProposerEligibility(header *encoding.BlockHeader) error {
 	if header == nil {
 		return fmt.Errorf("nil header")
@@ -2598,11 +2615,39 @@ func (v *BlockValidator) ValidateProposerEligibility(header *encoding.BlockHeade
 	ev := v.electionVerifier
 	v.mu.RUnlock()
 	if ev == nil {
+		v.logElectionVerificationSkipped(header)
 		return nil
 	}
 	return ev.VerifyProposer(header.ProposerAddr, header.Slot, header.Epoch)
 }
 
+// logElectionVerificationSkipped emits the rate-limited WARN marker for a
+// ValidateProposerEligibility call that was skipped because no election
+// verifier is configured (audit 2026-12-16 P2). Emission is capped at one
+// line per eligibilitySkipLogInterval; the WARN carries the number of skips
+// aggregated since the previous emission so sustained fail-open windows are
+// visible to operators without flooding the log during header sync.
+func (v *BlockValidator) logElectionVerificationSkipped(header *encoding.BlockHeader) {
+	count := v.electionSkipCount.Add(1)
+	now := time.Now().UnixNano()
+	last := v.lastElectionSkipLogNs.Load()
+	if last != 0 && now-last < int64(eligibilitySkipLogInterval) {
+		return
+	}
+	// CAS reserves the emission slot: a concurrent caller that won the race
+	// already logged for this window.
+	if !v.lastElectionSkipLogNs.CompareAndSwap(last, now) {
+		return
+	}
+	logged := v.electionSkipLoggedCnt.Swap(count)
+	logging.Global().Warn("PROPOSER ELIGIBILITY NOT VERIFIED - election verifier not configured; header validation runs with signature-only enforcement (conditional fail-open, audit 2026-12-16)", map[string]any{
+		"skipsSinceLastLog": count - logged,
+		"skipsTotal":        count,
+		"height":            header.Height,
+	})
+}
+
+// ValidateSignature validates the block signature using Dilithium3.
 func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 	if len(header.Signature) == 0 {
 		return ErrInvalidSignature
