@@ -274,6 +274,9 @@ type Syncer struct {
 	// pinned peer cannot keep writing state after the session ends.
 	snapCodeWanted map[types.Hash]bool
 	snapDataPhase  bool
+	// Audit 2026-12-15: cumulative byte budget for storage/bytecode responses
+	// in one snap session (entry-count caps alone are not enough).
+	snapDataBytes uint64
 
 	// ETHEREUM-PARITY SYNC (2026-08-13): extended sync protocol client state.
 	forkID             [32]byte                           // cached fork id broadcast in status (genesis+networkID derived)
@@ -4615,6 +4618,7 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	s.snapStorageWanted = make(map[types.Address]bool)
 	s.snapCodeWanted = make(map[types.Hash]bool)
 	s.snapDataPhase = false
+	s.snapDataBytes = 0
 	// R58-SNAP-FALLBACK (2026-08-18): reset the stateDB key ledger so a later
 	// ClearSnapImport only deletes keys written by THIS snap session.
 	if s.stateDB != nil {
@@ -5121,6 +5125,7 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 		s.snapStorageWanted[addr] = true
 	}
 	s.snapDataPhase = len(codeHashes) > 0 || len(storageAddrs) > 0
+	s.snapDataBytes = 0
 	if !s.snapDataPhase {
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
@@ -5158,6 +5163,33 @@ func (s *Syncer) maybeFinishSnapDataPhaseLocked() {
 	}
 }
 
+// maxSnapDataBytes bounds the total storage/bytecode payload imported in one
+// snap session (audit 2026-12-15).
+const maxSnapDataBytes uint64 = 2 << 30
+
+// abortSnapSession fails closed: discards imported snap data, closes the
+// session, and switches to full sync.
+func (s *Syncer) abortSnapSession(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stateDB != nil {
+		if err := s.stateDB.ClearSnapImport(); err != nil {
+			syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+		} else {
+			syncLog.Warn("Snap sync: discarded imported state — %s, falling back to FULL sync (fail-closed)", reason)
+		}
+	}
+	s.snapSyncing = false
+	s.snapAccounts = nil
+	s.snapCodeWanted = nil
+	s.snapStorageWanted = nil
+	s.snapDataPhase = false
+	s.snapDataBytes = 0
+	s.snapServerChosen = false
+	s.snapServerPeer = ""
+	s.SetFullSyncMode(true)
+}
+
 func (s *Syncer) HandleSnapBytecodeResponse(from p2p.PeerID, resp *p2p.SnapBytecodeResponse) {
 	// AUDIT-FULL IN-05: bytecode must come from the pinned session server.
 	// Audit 2026-12-15: also require the active data phase, the session's
@@ -5191,6 +5223,15 @@ func (s *Syncer) HandleSnapBytecodeResponse(from p2p.PeerID, resp *p2p.SnapBytec
 		if types.Keccak256Hash(entry.Code) != entry.Hash {
 			syncLog.Error("Snap sync: REJECTING bytecode %x — keccak256(code) mismatch (malicious or corrupt peer)", entry.Hash[:8])
 			continue
+		}
+		s.mu.Lock()
+		s.snapDataBytes += uint64(len(entry.Code))
+		overBudget := s.snapDataBytes > maxSnapDataBytes
+		s.mu.Unlock()
+		if overBudget {
+			syncLog.Error("Snap sync: ABORTING — bytecode payload exceeded session byte budget (%d bytes)", maxSnapDataBytes)
+			s.abortSnapSession("snap data byte budget exceeded")
+			return
 		}
 		if err := s.stateDB.ImportCode(entry.Hash, entry.Code); err != nil {
 			syncLog.Error("Snap sync: failed to import code %x: %v", entry.Hash[:8], err)
@@ -5242,6 +5283,19 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		return
 	}
 
+	var payloadBytes uint64
+	for _, entry := range resp.Entries {
+		payloadBytes += uint64(len(entry.Key) + len(entry.Value))
+	}
+	s.mu.Lock()
+	s.snapDataBytes += payloadBytes
+	overBudget := s.snapDataBytes > maxSnapDataBytes
+	s.mu.Unlock()
+	if overBudget {
+		syncLog.Error("Snap sync: ABORTING — storage payload exceeded session byte budget (%d bytes)", maxSnapDataBytes)
+		s.abortSnapSession("snap data byte budget exceeded")
+		return
+	}
 	imported := 0
 	for _, entry := range resp.Entries {
 		if err := s.stateDB.ImportStorage(addr, entry.Key, entry.Value); err != nil {
