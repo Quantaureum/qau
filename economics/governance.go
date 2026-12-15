@@ -373,6 +373,12 @@ type Proposal struct {
 	Status ProposalStatus
 	// StartHeight is the block height when voting started
 	StartHeight uint64
+
+	// StakeSnapshot is the per-voter stake snapshot taken at proposal
+	// creation time (audit 2026-12-15), keyed by lowercase hex address.
+	// Vote() uses this instead of the live stake querier so stake added
+	// after the proposal can never count and the snapshot survives restarts.
+	StakeSnapshot map[string]string `json:"stakeSnapshot,omitempty"`
 	// EndHeight is the block height when voting ends
 	EndHeight uint64
 	// YesVotes is the total yes voting power
@@ -493,6 +499,14 @@ type StakeSnapshotQuerier interface {
 // integration adapts StakingManager.GetTotalStaked). The returned value
 // must reflect the staking state at the current block; error or nil or
 // negative → fail-closed (proposal creation / finalization is rejected).
+// StakeSnapshotProvider is an optional capability of StakeQuerier that
+// returns a snapshot of every account's current stake at proposal creation
+// time. Governance persists the snapshot on the proposal so Vote() remains
+// bound to creation-time stake even across node restarts.
+type StakeSnapshotProvider interface {
+	StakeSnapshotAtHeight(height uint64) (map[types.Address]*big.Int, error)
+}
+
 type TotalStakeQuerier interface {
 	// GetTotalStaked returns the total amount of QAU currently staked
 	// across all accounts (atomic units).
@@ -1646,21 +1660,40 @@ func (gm *GovernanceManager) CreateProposal(
 		}
 	}
 
+	// Audit 2026-12-15: snapshot every account's creation-time stake into the
+	// proposal so later stake changes (stake -> vote -> unstake) can never
+	// enlarge voting power and the snapshot survives restarts.
+	var stakeSnapshot map[string]string
+	if provider, ok := gm.stakeQuerier.(StakeSnapshotProvider); ok {
+		snap, snapErr := provider.StakeSnapshotAtHeight(currentHeight)
+		if snapErr != nil {
+			return nil, fmt.Errorf("failed to snapshot stakes for proposal: %w", snapErr)
+		}
+		stakeSnapshot = make(map[string]string, len(snap))
+		for addr, amt := range snap {
+			val := "0"
+			if amt != nil {
+				val = amt.String()
+			}
+			stakeSnapshot[fmt.Sprintf("%x", addr[:])] = val
+		}
+	}
 	proposal := &Proposal{
-		ID:           gm.nextProposalID,
-		Type:         proposalType,
-		Proposer:     proposer,
-		Title:        title,
-		Description:  description,
-		Changes:      changes,
-		Status:       ProposalStatusActive,
-		StartHeight:  currentHeight,
-		EndHeight:    currentHeight + votingPeriod,
-		YesVotes:     big.NewInt(0),
-		NoVotes:      big.NewInt(0),
-		AbstainVotes: big.NewInt(0),
-		Deposit:      new(big.Int).Set(deposit),
-		CreatedAt:    createdAt,
+		ID:            gm.nextProposalID,
+		Type:          proposalType,
+		Proposer:      proposer,
+		Title:         title,
+		Description:   description,
+		Changes:       changes,
+		Status:        ProposalStatusActive,
+		StartHeight:   currentHeight,
+		StakeSnapshot: stakeSnapshot,
+		EndHeight:     currentHeight + votingPeriod,
+		YesVotes:      big.NewInt(0),
+		NoVotes:       big.NewInt(0),
+		AbstainVotes:  big.NewInt(0),
+		Deposit:       new(big.Int).Set(deposit),
+		CreatedAt:     createdAt,
 		// R41-L3ECON-05: record the proposer's nonce on-chain so the
 		// counter survives node restart and yields a forensic audit trail.
 		ProposerNonce: proposerNonce,
@@ -1821,15 +1854,32 @@ func (gm *GovernanceManager) Vote(
 			gm.stakeQuerier, voter, proposalID)
 		return fmt.Errorf("%w: stake querier does not implement StakeSnapshotQuerier (required since R35-P0-14 to prevent stake-vote-unstake attack)", ErrInsufficientVotePower)
 	}
-	actualStake, err := snapshotQuerier.GetStakeAmountAtHeight(voter, proposal.StartHeight)
-	if err != nil {
-		// Fail-closed: if we cannot retrieve the historical stake,
-		// reject the vote. This prevents an attacker from bypassing
-		// validation by causing a snapshot-query error.
-		return fmt.Errorf("%w: failed to query stake snapshot at height %d: %v", ErrInsufficientVotePower, proposal.StartHeight, err)
-	}
-	if err != nil || actualStake == nil {
-		return ErrInsufficientVotePower
+	var actualStake *big.Int
+	if proposal.StakeSnapshot != nil {
+		// Creation-time snapshot persisted with the proposal.
+		key := fmt.Sprintf("%x", voter[:])
+		raw := proposal.StakeSnapshot[key]
+		if raw == "" {
+			actualStake = big.NewInt(0)
+		} else {
+			parsed, pok := new(big.Int).SetString(raw, 10)
+			if !pok || parsed.Sign() < 0 {
+				return fmt.Errorf("%w: invalid stake snapshot value for voter", ErrInsufficientVotePower)
+			}
+			actualStake = parsed
+		}
+	} else {
+		var err error
+		actualStake, err = snapshotQuerier.GetStakeAmountAtHeight(voter, proposal.StartHeight)
+		if err != nil {
+			// Fail-closed: if we cannot retrieve the historical stake,
+			// reject the vote. This prevents an attacker from bypassing
+			// validation by causing a snapshot-query error.
+			return fmt.Errorf("%w: failed to query stake snapshot at height %d: %v", ErrInsufficientVotePower, proposal.StartHeight, err)
+		}
+		if actualStake == nil {
+			return ErrInsufficientVotePower
+		}
 	}
 	// Clamp votePower to actual stake (don't allow claiming more than staked)
 	// audit-fix MED-6: record vote power adjustment for audit trail
