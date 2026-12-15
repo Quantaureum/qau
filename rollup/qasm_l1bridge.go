@@ -35,7 +35,7 @@ import (
 //	slot batchIndex+0x1000:  finalized L2 state roots
 //	slot dsKey:              processed withdrawal markers
 //	  where dsKey = (batchIndex << 160) | withdrawer
-const L1BridgeBytecodeHex = "0x731000611101cf1100131000791101cf100006100476303511000a02000310007510e04512ffffffff401712f7b6d1e534110045021712a6f2aea334110052021712b4d3d1a034110066021712c5e4f2b83411008802160003161001601000511020100006031610016074201001611001100051102010000603167310006034351101bd02100475111000201024751b61100110005110201000060316104475111000206010a47534351101bf0210447510a0441004751710a04535351101c302411760100034351101c1021064751101585110247511015451100475110134517c100211014010381000102093351101c90210047510a051100010c05110a47510e0510310a010c050303511017202109f10c0501b211710081b23100c2010a0501b471b1710081b241007211b164510014010c05010202210e42075100050171040511b1710605116161101400211014d0103104050106050104051106051037c1002104010401080102093351101c70210805010005110c05010012010c0511100f1010310005010e05034351101c5021710011b61161001601024751b301101cb021001601024751b211001617c10047510247510001000100010009017351101cd021610011000511020100006030703070307030703070307030703070307"
+const L1BridgeBytecodeHex = "0x73100061110237110013100079110237100006100476303511000a02000310007510e04512ffffffff401712f7b6d1e534110050021712a6f2aea33411005d021712b4d3d1a034110071021712d0c4f1a734110093021712c5e4f2b8341100b5021600031610016010005110201000060316100160742010016110011000511020100006031673100060343511022502100475111000201024751b6110011000511020100006031673100060343511022502100475112000201024751b61100110005110201000060316104475112000206010a47534351102270210447510a0441004751710a045353511022b024115800000000000000000000000000000000000000000000000000000000000000041176010003435110229021064751101585110247511015451100475110134517c100211014010381000102093351102310210647511017851100475110174517c100211018010181101a01020933511023102100010c05110a47510e0510310a010c05030351101da02109f10c0501b211710081b231101a0501b471b1710081b241007211b164510014010c05010202210e42075100050171040511b1710605116161101a8021101b50103104050106050104051106051037c10021040104010801020933511022f0210805010005110c05010012010c05111015b010310005010e050343511022d021710011b61161001601024751b30110233021001601024751b211001617c1004751024751000100010001000901735110235021610011000511020100006030703070307030703070307030703070307"
 
 // Function selectors (manually defined per QASM convention, NOT keccak256).
 // W-P1-6 Phase 4 (2026-07-14)
@@ -44,6 +44,9 @@ const (
 	SelectorDeposit              uint32 = 0xa6f2aea3
 	SelectorRecordFinalizedBatch uint32 = 0xb4d3d1a0
 	SelectorProcessWithdrawal    uint32 = 0xc5e4f2b8
+	// SelectorRecordWithdrawalRoot records the dedicated withdrawal-tree root
+	// (slot batchIndex+0x2000). Manual selector per QASM convention.
+	SelectorRecordWithdrawalRoot uint32 = 0xd0c4f1a7
 )
 
 // Calldata offsets for processWithdrawal (relative to calldata start).
@@ -125,6 +128,17 @@ func EncodeRecordFinalizedBatch(batchIndex uint64, stateRoot types.Hash) []byte 
 	data = append(data, toWord32(new(big.Int).SetUint64(batchIndex).Bytes())...)
 	// stateRoot (32 bytes)
 	data = append(data, stateRoot[:]...)
+	return data
+}
+
+// EncodeRecordWithdrawalRoot encodes calldata for
+// recordWithdrawalRoot(uint256 batchIndex, bytes32 withdrawalRoot) → uint256.
+// Owner-only; stores the dedicated withdrawal-tree root in slot
+// batchIndex+0x2000 (the L2 state root stays in batchIndex+0x1000).
+func EncodeRecordWithdrawalRoot(batchIndex uint64, withdrawalRoot types.Hash) []byte {
+	data := encodeSelector(SelectorRecordWithdrawalRoot)
+	data = append(data, toWord32(new(big.Int).SetUint64(batchIndex).Bytes())...)
+	data = append(data, withdrawalRoot[:]...)
 	return data
 }
 
@@ -271,6 +285,12 @@ func L1BridgeFinalizedRootSlot(batchIndex uint64) *big.Int {
 	return new(big.Int).Add(big.NewInt(0x1000), new(big.Int).SetUint64(batchIndex))
 }
 
+// L1BridgeWithdrawalRootSlot returns the storage slot holding the dedicated
+// withdrawal-tree root for a batch: slot = batchIndex + 0x2000.
+func L1BridgeWithdrawalRootSlot(batchIndex uint64) *big.Int {
+	return new(big.Int).Add(big.NewInt(0x2000), new(big.Int).SetUint64(batchIndex))
+}
+
 // L1BridgeProcessedSlot computes the storage slot for the double-spend
 // marker: slot = (batchIndex << 160) | withdrawer.
 // This matches the QASM contract's processWithdrawal double-spend check.
@@ -279,5 +299,8 @@ func L1BridgeFinalizedRootSlot(batchIndex uint64) *big.Int {
 func L1BridgeProcessedSlot(batchIndex uint64, withdrawer types.Address) *big.Int {
 	batchShifted := new(big.Int).Lsh(new(big.Int).SetUint64(batchIndex), 160)
 	withdrawerInt := new(big.Int).SetBytes(withdrawer[:])
-	return new(big.Int).Or(batchShifted, withdrawerInt)
+	out := new(big.Int).Or(batchShifted, withdrawerInt)
+	// Audit 2026-12-15: markers live in their own namespace (top bit set)
+	// and can no longer alias owner/liquidity/root slots.
+	return out.SetBit(out, 255, 1)
 }

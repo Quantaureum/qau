@@ -26,8 +26,8 @@ func TestL1BridgeBytecodeValid(t *testing.T) {
 		t.Fatal("L1BridgeBytecode() returned empty slice")
 	}
 	// The assembled bytecode should be 482 bytes (from assembler output).
-	if len(code) != 482 {
-		t.Errorf("bytecode length: got %d, want 482", len(code))
+	if len(code) != 586 {
+		t.Errorf("bytecode length: got %d, want 586", len(code))
 	}
 	// Constructor starts with PUSH2 (0x73) for the runtime code size.
 	if code[0] != 0x73 {
@@ -342,17 +342,19 @@ func TestL1BridgeStorageSlots(t *testing.T) {
 
 	// Processed slot: (batchIndex << 160) | withdrawer
 	withdrawer := types.Address{0x01}
+	nsMask := new(big.Int).SetBit(new(big.Int), 255, 1)
 	processedSlot := L1BridgeProcessedSlot(0, withdrawer)
-	expected := new(big.Int).SetBytes(withdrawer[:])
+	expected := new(big.Int).Or(new(big.Int).SetBytes(withdrawer[:]), nsMask)
 	if processedSlot.Cmp(expected) != 0 {
 		t.Errorf("batch 0 processed slot: got %s, want %s",
 			processedSlot.String(), expected.String())
 	}
 
-	// batchIndex=1: should be (1 << 160) | withdrawer
+	// batchIndex=1: should be (1 << 160) | withdrawer | namespace mask
 	processedSlot = L1BridgeProcessedSlot(1, withdrawer)
 	batchPart := new(big.Int).Lsh(big.NewInt(1), 160)
 	expected = new(big.Int).Or(batchPart, new(big.Int).SetBytes(withdrawer[:]))
+	expected.Or(expected, nsMask)
 	if processedSlot.Cmp(expected) != 0 {
 		t.Errorf("batch 1 processed slot: got %s, want %s",
 			processedSlot.String(), expected.String())

@@ -109,6 +109,11 @@ dispatch:
     JUMPI @fn_recordFinalizedBatch
 
     DUP1
+    PUSH4 0xd0c4f1a7
+    EQ
+    JUMPI @fn_recordWithdrawalRoot
+
+    DUP1
     PUSH4 0xc5e4f2b8
     EQ
     JUMPI @fn_processWithdrawal
@@ -186,6 +191,37 @@ fn_recordFinalizedBatch:
     PUSH1 0x00
     RETURN
 
+    // ===== recordWithdrawalRoot(uint256 batchIndex, bytes32 withdrawalRoot) =====
+    //   owner only. Records the dedicated withdrawal-tree root for the batch
+    //   in slot batchIndex + 0x2000 (state roots stay in batchIndex + 0x1000).
+    // Calldata: [4:36]=batchIndex, [36:68]=withdrawalRoot
+    // returns: uint256 1 (success)
+fn_recordWithdrawalRoot:
+    JUMPDEST
+    POP
+    CALLER
+    PUSH1 0x00
+    SLOAD
+    EQ
+    ISZERO
+    JUMPI @not_owner
+
+    PUSH1 0x04
+    CALLDATALOAD
+    PUSH2 0x2000
+    ADD
+    PUSH1 0x24
+    CALLDATALOAD
+    SWAP1
+    SSTORE
+
+    PUSH1 0x01
+    PUSH1 0x00
+    MSTORE
+    PUSH1 0x20
+    PUSH1 0x00
+    RETURN
+
     // ===== processWithdrawal(...) =====
     //   verifies a Merkle withdrawal proof and releases locked QAU.
     //
@@ -226,10 +262,11 @@ fn_processWithdrawal:
     POP
 
     //   --- step 1: verify the batch is finalized ---
-    //   load batchIndex, compute storageKey = batchIndex + 0x1000
+    //   load batchIndex, compute storageKey = batchIndex + 0x2000
+    //   (withdrawal-tree root; the state root lives in batchIndex + 0x1000)
     PUSH1 0x44              // [offset=68]
     CALLDATALOAD            // [batchIndex]
-    PUSH2 0x1000            // [batchIndex, 0x1000]
+    PUSH2 0x2000            // [batchIndex, 0x2000]
     ADD                     // [storageKey]
     SLOAD                   // [storedStateRoot]
 
@@ -263,6 +300,10 @@ fn_processWithdrawal:
     ISZERO                  // high 12 bytes non-zero?
     JUMPI @withdrawer_not_canonical
     OR                      // OR(a=withdrawer, b=batchIndex<<160) = dsKey
+    // Audit 2026-12-15: set the top bit so processed-withdrawal markers live
+    // in their own storage namespace (never alias owner/liquidity/root slots).
+    PUSH32 0x8000000000000000000000000000000000000000000000000000000000000000
+    OR
 
     //   check whether dsKey is already marked
     DUP1                    // [dsKey, dsKey]
@@ -333,11 +374,27 @@ fn_processWithdrawal:
     //   mem[0x00:0x20] = leafHash (= initial currentHash, entering the Merkle loop)
     // Stack: [dsKey]
 
-    //   mem[0xa0] = withdrawer address value (loaded from calldata[4:36], used to extract bits in the loop)
+    //   mem[0x1a0] = treeKey = SHA256(withdrawer[20] || txIndex[4])
+    //   (matches rollup.ComputeWithdrawalTreeKey; the old contract extracted
+    //   the path bits from the raw withdrawer address, so honest Go proofs
+    //   never verified and multiple withdrawals per address collided)
+    PUSH1 0x64              // [dsKey, offset=100]
+    CALLDATALOAD            // [dsKey, txIndex_word]
+    PUSH2 0x0178
+    MSTORE                  // mem[0x178:0x198] = txIndex word (low 4 at 0x194)
     PUSH1 0x04              // [dsKey, offset=4]
-    CALLDATALOAD            // [dsKey, addr_value]
-    PUSH1 0xa0              // [dsKey, addr_value, 0xa0]
-    MSTORE                  // mem[0xa0] = addr_value
+    CALLDATALOAD            // [dsKey, withdrawer_word]
+    PUSH2 0x0174
+    MSTORE                  // mem[0x174:0x194] = withdrawer word (low 20 at 0x180)
+    GAS
+    PUSH1 0x02
+    PUSH2 0x0180
+    PUSH1 0x18
+    PUSH2 0x01a0
+    PUSH1 0x20
+    STATICCALL              // [dsKey, success]
+    ISZERO
+    JUMPI @leaf_hash_failed
     // Stack: [dsKey]
 
     //   mem[0xc0] = 0 (loop counter)
@@ -382,19 +439,16 @@ merkle_loop:
     SUB                     // SUB(a=159, b=i) = 159 - i
     // Stack: [dsKey, bitIndex]
 
-    //   compute byte32_index = 12 + (bitIndex / 8)
-    //   the address is left-padded with 12 zero bytes, so address byte 0 sits at byte 12 of the 32-byte value
+    //   byte32_index = bitIndex / 8 (treeKey lives at mem[0x1a0], 32-byte word)
     DUP1                    // [dsKey, bitIndex, bitIndex]
     PUSH1 0x08              // [dsKey, bitIndex, bitIndex, 8]
     SWAP1                   // [dsKey, bitIndex, 8, bitIndex]
     DIV                     // DIV(a=bitIndex, b=8) = bitIndex / 8
-    PUSH1 0x0c              // [dsKey, bitIndex, bitIndex/8, 12]
-    ADD                     // ADD(a=12, b=bitIndex/8) = 12 + bitIndex/8
     // Stack: [dsKey, bitIndex, byte32_index]
 
-    //   extract the byte: byte = BYTE(byte32_index, addr_value)
-    PUSH1 0xa0
-    MLOAD                   // [dsKey, bitIndex, byte32_index, addr_value]
+    //   extract the byte: byte = BYTE(byte32_index, treeKey)
+    PUSH2 0x01a0
+    MLOAD                   // [dsKey, bitIndex, byte32_index, treeKey]
     SWAP1                   // [dsKey, bitIndex, addr_value, byte32_index]
     BYTE                    // BYTE(i=byte32_index, x=addr_value) = byte
     // Stack: [dsKey, bitIndex, byte]

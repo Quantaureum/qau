@@ -51,6 +51,12 @@ func l1bAuditSha(left, right [32]byte) [32]byte {
 // l1bAuditBuildProof mirrors the QASM Merkle loop bit ordering to produce a
 // valid 160-level sibling set and matching root for a withdrawal leaf.
 func l1bAuditBuildProof(withdrawer types.Address, amount *big.Int, txIndex int) (types.Hash, []types.Hash) {
+	// Tree path key = SHA256(withdrawer[20] || txIndex[4 BE])[:20]
+	var keyPre [24]byte
+	copy(keyPre[0:20], withdrawer[:])
+	binary.BigEndian.PutUint32(keyPre[20:24], uint32(txIndex))
+	keyDigest := sha256.Sum256(keyPre[:])
+	treeKey := keyDigest[:20]
 	var amountWord types.Hash
 	amount.FillBytes(amountWord[:])
 	var txWord types.Hash
@@ -62,8 +68,8 @@ func l1bAuditBuildProof(withdrawer types.Address, amount *big.Int, txIndex int) 
 	copy(leafPre[52:56], txWord[28:])
 	cur := sha256.Sum256(leafPre[:])
 
-	var addrWord [32]byte
-	copy(addrWord[12:], withdrawer[:])
+	var keyWord [32]byte
+	copy(keyWord[:20], treeKey)
 
 	var siblings [160][32]byte
 	for i := 0; i < 160; i++ {
@@ -71,9 +77,9 @@ func l1bAuditBuildProof(withdrawer types.Address, amount *big.Int, txIndex int) 
 			siblings[i][j] = byte((i*31 + j*7 + 3) & 0xff)
 		}
 		bitIndex := 159 - i
-		byteIdx := 12 + bitIndex/8
+		byteIdx := bitIndex / 8
 		bitInByte := 7 - (bitIndex % 8)
-		isRight := (addrWord[byteIdx] >> uint(bitInByte)) & 1
+		isRight := (keyWord[byteIdx] >> uint(bitInByte)) & 1
 		if isRight == 1 {
 			cur = l1bAuditSha(siblings[i], cur)
 		} else {
@@ -143,16 +149,26 @@ func TestL1BridgeQASMWithdrawalReplayAndDispatch(t *testing.T) {
 	amount := big.NewInt(100)
 	root, sibs := l1bAuditBuildProof(withdrawer, amount, 0)
 
-	// recordFinalizedBatch has 68 bytes of calldata (> 4): the fixed
-	// dispatcher must route it to the handler and persist the root.
-	recRes := call(owner, EncodeRecordFinalizedBatch(1, root))
+	// recordFinalizedBatch stores the state root in batchIndex+0x1000;
+	// recordWithdrawalRoot stores the withdrawal tree root in batchIndex+0x2000.
+	stateRoot := types.Hash{0x77}
+	recRes := call(owner, EncodeRecordFinalizedBatch(1, stateRoot))
 	if recRes.Err != nil {
 		t.Fatalf("recordFinalizedBatch: %v", recRes.Err)
 	}
+	var stateSlot types.Hash
+	L1BridgeFinalizedRootSlot(1).FillBytes(stateSlot[:])
+	if got := sdb.GetState(types.Address(deployed), stateSlot); got != stateRoot {
+		t.Fatalf("recorded state root = %x, want %x", got, stateRoot)
+	}
+	recRes = call(owner, EncodeRecordWithdrawalRoot(1, root))
+	if recRes.Err != nil {
+		t.Fatalf("recordWithdrawalRoot: %v", recRes.Err)
+	}
 	var rootSlot types.Hash
-	L1BridgeFinalizedRootSlot(1).FillBytes(rootSlot[:])
+	L1BridgeWithdrawalRootSlot(1).FillBytes(rootSlot[:])
 	if got := sdb.GetState(types.Address(deployed), rootSlot); got != root {
-		t.Fatalf("recorded root = %x, want %x", got, root)
+		t.Fatalf("recorded withdrawal root = %x, want %x", got, root)
 	}
 
 	data, err := EncodeProcessWithdrawal(withdrawer, amount, 1, 0, types.Hash{}, root, types.Hash{}, sibs)
