@@ -352,9 +352,9 @@ func main() {
 			append(append([]byte{}, selApprove...), append(addrWord(router), uintWord(tokAmt)...)...),
 			big.NewInt(0), next(), chainID)
 
-		// ---- 3. router.addLiquidity(80){20 QAU} --------------------------
+		// ---- 3. router.addLiquidity(80, deadline){20 QAU} --------------------------
 		sendTx("router.addLiquidity(80)", priv, user, router,
-			append(append([]byte{}, rSelAddLiq...), uintWord(tokAmt)...),
+			append(append(append([]byte{}, rSelAddLiq...), uintWord(tokAmt)...), uintWord(big.NewInt(2_000_000_000))...),
 			new(big.Int).Set(qauAmt), next(), chainID)
 
 		// reserves after add
@@ -396,7 +396,7 @@ func main() {
 
 		mockBefore := callViewU256("mock.balanceOf", mock, append(append([]byte{}, selBalanceOf...), addrWord(userHex)...))
 		sendTx("router.swapQauForToken", priv, user, router,
-			append(append([]byte{}, rSelSwapQ...), uintWord(expOut)...),
+			append(append(append([]byte{}, rSelSwapQ...), uintWord(expOut)...), uintWord(big.NewInt(2_000_000_000))...),
 			new(big.Int).Set(swapQau), next(), chainID)
 		mockAfter := callViewU256("mock.balanceOf", mock, append(append([]byte{}, selBalanceOf...), addrWord(userHex)...))
 		gotDelta := new(big.Int).Sub(mockAfter, mockBefore)
@@ -425,7 +425,7 @@ func main() {
 
 		qauBefore := getBalanceQAU(userHex)
 		sendTx("router.swapTokenForQau", priv, user, router,
-			append(append(append([]byte{}, rSelSwapT...), uintWord(swapTok)...), uintWord(expQau)...),
+			append(append(append(append([]byte{}, rSelSwapT...), uintWord(swapTok)...), uintWord(expQau)...), uintWord(big.NewInt(2_000_000_000))...),
 			big.NewInt(0), next(), chainID)
 		qauAfter := getBalanceQAU(userHex)
 		qauDelta := new(big.Int).Sub(qauAfter, qauBefore)
@@ -440,7 +440,7 @@ func main() {
 			append(append([]byte{}, selApprove...), append(addrWord(router), uintWord(lp)...)...),
 			big.NewInt(0), next(), chainID)
 		sendTx("router.removeLiquidity", priv, user, router,
-			append(append([]byte{}, rSelRemLiq...), uintWord(lp)...),
+			append(append(append([]byte{}, rSelRemLiq...), uintWord(lp)...), uintWord(big.NewInt(2_000_000_000))...),
 			big.NewInt(0), next(), chainID)
 		lpAfter := callViewU256("lp.balanceOf", pair, append(append([]byte{}, selBalanceOf...), addrWord(userHex)...))
 		fmt.Printf("  user LP after remove: %s (expect 0)\n", lpAfter.String())
@@ -533,7 +533,7 @@ func main() {
 		// router.addLiquidity(seedTok){seedTok QAU} — native QAU side via CV;
 		// the pool takes stQAU (token) + native QAU (CV) 1:1-ish seed.
 		sendTx("router.addLiquidity(stqau)", priv, user, router,
-			append(append([]byte{}, rSelAddLiq...), uintWord(seedTok)...),
+			append(append(append([]byte{}, rSelAddLiq...), uintWord(seedTok)...), uintWord(big.NewInt(2_000_000_000))...),
 			new(big.Int).Set(seedTok), next(), chainID)
 		stRes, wqRes := callViewReserves(pair)
 		fmt.Printf("  pool after seed: stQAU-side=%s wQAU-side=%s\n", stRes.String(), wqRes.String())
@@ -562,7 +562,7 @@ func main() {
 		fmt.Printf("  swap exit: selling %s stQAU for ~%s QAU\n", exitTok.String(), expQauOut.String())
 		qauBalBefore := getBalanceQAU(userHex)
 		sendTx("router.swapTokenForQau(stqau)", priv, user, router,
-			append(append([]byte{}, rSelSwapT...), append(uintWord(exitTok), uintWord(expQauOut)...)...),
+			append(append(append(append([]byte{}, rSelSwapT...), uintWord(exitTok)...), uintWord(expQauOut)...), uintWord(big.NewInt(2_000_000_000))...),
 			big.NewInt(0), next(), chainID)
 		qauDelta := new(big.Int).Sub(getBalanceQAU(userHex), qauBalBefore)
 		fmt.Printf("  got %s QAU (expected ~%s, gas from same balance)\n", qauDelta.String(), expQauOut.String())

@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"math/big"
@@ -636,16 +637,8 @@ func (e *ExternalChainAdapter) VerifyMessage(ctx context.Context, msg *BridgeMes
 		publicKey.Unpack(pubKeyBytes)
 	}()
 
-	msgHash := computeMessageHash(msg)
-	// audit-fix H-BRIDGE-2: panic recovery for malicious signature verify.
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				valid = false
-			}
-		}()
-		valid = mode3.Verify(&publicKey, msgHash, msg.QuantumSignature)
-	}()
+	// Audit 2026-12-15: V2 hash with bounded V1 fallback for legacy empty fields.
+	valid = verifyBridgeMessageSignature(&publicKey, msg.QuantumSignature, msg)
 
 	if !valid {
 		return false, fmt.Errorf("Dilithium3 signature verification failed")
@@ -1909,50 +1902,55 @@ func (e *ExternalChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainI
 // hash collision from variable-length field concatenation ambiguity.
 func computeMessageHash(msg *BridgeMessage) []byte {
 	h := sha3.New256()
+	// Audit 2026-12-15: V2 domain separates the BlockHash/TxHash-bound format
+	// from legacy V1 signatures.
+	h.Write([]byte("QAU-BRIDGE-MSG-V2"))
+	writeBridgeMessageFields(h, msg)
+	// Audit 2026-12-15: bind BlockHash and TxHash consumed by SPV/burn paths.
+	writeBridgeFieldLP(h, []byte(msg.BlockHash))
+	writeBridgeFieldLP(h, []byte(msg.TxHash))
+	return h.Sum(nil)
+}
 
-	// Domain separator to prevent cross-protocol hash collision
+// computeLegacyMessageHash is the pre-audit V1 hash (no BlockHash/TxHash
+// binding). It is only consulted for messages with both fields empty so an
+// attacker cannot strip or mutate the bound fields of a V2 message.
+func computeLegacyMessageHash(msg *BridgeMessage) []byte {
+	h := sha3.New256()
 	h.Write([]byte("QAU-BRIDGE-MSG-V1"))
+	writeBridgeMessageFields(h, msg)
+	return h.Sum(nil)
+}
 
-	// Length-prefixed write for variable-length fields
-	writeLP := func(data []byte) {
-		lenBuf := make([]byte, 4)
-		binary.BigEndian.PutUint32(lenBuf, uint32(len(data))) // #nosec G115 -- safe conversion: value range verified or bit-shift extraction
-		h.Write(lenBuf)
-		h.Write(data)
-	}
+func writeBridgeFieldLP(h hash.Hash, data []byte) {
+	lenBuf := make([]byte, 4)
+	binary.BigEndian.PutUint32(lenBuf, uint32(len(data))) // #nosec G115
+	h.Write(lenBuf)
+	h.Write(data)
+}
 
-	writeLP([]byte(msg.ID)) // #nosec G115 -- safe conversion: value range verified or bit-shift extraction
-	writeLP([]byte(msg.SourceChain))
-	writeLP([]byte(msg.TargetChain))
-	writeLP([]byte(msg.SourceAddress))
-	writeLP([]byte(msg.TargetAddress))
-	writeLP([]byte(msg.AssetType))
-	writeLP([]byte(msg.AssetID))
-	writeLP([]byte(msg.Amount))
-	writeLP([]byte(msg.TokenID))
-	writeLP(msg.Data)
+func writeBridgeMessageFields(h hash.Hash, msg *BridgeMessage) {
+	writeBridgeFieldLP(h, []byte(msg.ID))
+	writeBridgeFieldLP(h, []byte(msg.SourceChain))
+	writeBridgeFieldLP(h, []byte(msg.TargetChain))
+	writeBridgeFieldLP(h, []byte(msg.SourceAddress))
+	writeBridgeFieldLP(h, []byte(msg.TargetAddress))
+	writeBridgeFieldLP(h, []byte(msg.AssetType))
+	writeBridgeFieldLP(h, []byte(msg.AssetID))
+	writeBridgeFieldLP(h, []byte(msg.Amount))
+	writeBridgeFieldLP(h, []byte(msg.TokenID))
+	writeBridgeFieldLP(h, msg.Data)
 
 	nonceBuf := make([]byte, 8)
 	binary.BigEndian.PutUint64(nonceBuf, msg.Nonce)
 	h.Write(nonceBuf)
 
 	timestampBuf := make([]byte, 8)
-	binary.BigEndian.PutUint64(timestampBuf, uint64(msg.Timestamp)) // #nosec G115 -- safe conversion: value range verified or bit-shift extraction
+	binary.BigEndian.PutUint64(timestampBuf, uint64(msg.Timestamp)) // #nosec G115
 	h.Write(timestampBuf)
 
-	writeLP([]byte(msg.MessageType))
-
-	// BRIDGE-SIG-01 FIX (deep-audit 2026-07-12): bind the user-protection and
-	// execution-control fields to the signature. These were previously excluded
-	// from the signed hash, so a malicious relayer or a MITM on the submission
-	// path could strip or weaken them (e.g. zero SlippageTolerance, clear
-	// MaxAmount, extend Deadline, or alter BlockNumber which feeds the
-	// confirmation-depth check) without invalidating the Dilithium3 signature,
-	// defeating the R63/R64/R69 protections. computeMessageHash is the single
-	// hash used for both signing and verification, so this is internally
-	// consistent. Appended at the end to preserve compatibility with the
-	// existing field ordering above.
-	writeLP([]byte(msg.MaxAmount))
+	writeBridgeFieldLP(h, []byte(msg.MessageType))
+	writeBridgeFieldLP(h, []byte(msg.MaxAmount))
 
 	u64Buf := make([]byte, 8)
 	binary.BigEndian.PutUint64(u64Buf, msg.SlippageTolerance)
@@ -1961,36 +1959,33 @@ func computeMessageHash(msg *BridgeMessage) []byte {
 	h.Write(u64Buf)
 	binary.BigEndian.PutUint64(u64Buf, msg.GasLimit)
 	h.Write(u64Buf)
-	binary.BigEndian.PutUint64(u64Buf, uint64(msg.Expiration)) // #nosec G115 -- freshness/expiry field, non-negative
+	binary.BigEndian.PutUint64(u64Buf, uint64(msg.Expiration)) // #nosec G115
 	h.Write(u64Buf)
 	binary.BigEndian.PutUint64(u64Buf, msg.BlockNumber)
 	h.Write(u64Buf)
-
-	// Audit 2026-12-15: BlockHash and TxHash are consumed by the SPV reorg
-	// check (VerifyMessage) and the burn/event paths, but were not covered by
-	// the signature. Anyone holding a validator-signed message could swap
-	// BlockHash for the canonical hash at the same height and pass SPV even
-	// though the event never existed on the canonical chain. Bind both.
-	writeLP([]byte(msg.BlockHash))
-	writeLP([]byte(msg.TxHash))
-
-	return h.Sum(nil)
 }
 
-// ComputePayloadCommitment computes the on-chain payload commitment used as the
-// quorum / processed key by QuantaureumBridge.confirmLock / mintWrappedToken and
-// EthereumBridge.confirmLock / unlockETH / unlockERC20.
-//
-// BRDG- fix: relayers MUST submit this commitment (not the bare lockTxHash)
-// when calling confirmLock on-chain. The commitment binds
-// (sourceChainId, lockTxHash, recipient, token, amount, nonce) so that M-of-N
-// attestation proves the exact payload, preventing the unlimited-mint / drain
-// attack that existed when confirmations were keyed on the bare tx hash.
-//
-// The encoding MUST match the on-chain keccak256(abi.encode(...)) byte-for-byte.
-// abi.encode pads each field to 32 bytes (uint256, bytes32, address, uint256,
-// uint64 → padded to 32). We reproduce that here so the Go relayer and the
-// Solidity contract compute identical commitments.
+// verifyBridgeMessageSignature verifies a bridge message signature under the
+// V2 hash, with a bounded legacy V1 fallback only when both newly-bound SPV
+// fields are empty.
+func verifyBridgeMessageSignature(pub *mode3.PublicKey, sig []byte, msg *BridgeMessage) bool {
+	try := func(hash []byte) (ok bool) {
+		defer func() {
+			if recover() != nil {
+				ok = false
+			}
+		}()
+		return mode3.Verify(pub, hash, sig)
+	}
+	if try(computeMessageHash(msg)) {
+		return true
+	}
+	if msg.BlockHash == "" && msg.TxHash == "" {
+		return try(computeLegacyMessageHash(msg))
+	}
+	return false
+}
+
 func ComputePayloadCommitment(
 	sourceChainID uint64,
 	lockTxHash [32]byte,

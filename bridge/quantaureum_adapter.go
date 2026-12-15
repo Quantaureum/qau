@@ -747,16 +747,8 @@ func (q *QuantaureumChainAdapter) VerifyMessage(ctx context.Context, msg *Bridge
 		publicKey.Unpack(pubKeyBytes)
 	}()
 
-	msgHash := computeMessageHash(msg)
-	// audit-fix H-BRIDGE-2: panic recovery for malicious signature verify.
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				valid = false
-			}
-		}()
-		valid = mode3.Verify(&publicKey, msgHash, msg.QuantumSignature)
-	}()
+	// Audit 2026-12-15: V2 hash with bounded V1 fallback for legacy empty fields.
+	valid = verifyBridgeMessageSignature(&publicKey, msg.QuantumSignature, msg)
 
 	if !valid {
 		return false, fmt.Errorf("Dilithium3 signature verification failed for message %s", msg.ID)

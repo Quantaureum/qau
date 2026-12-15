@@ -1474,6 +1474,44 @@ func (sp *SigmaProtocol) ProveBalance(
 	}, nil
 }
 
+// VerifyPedersenBalanceOnly verifies the real transaction Pedersen
+// commitments are homomorphically balanced (ΣC_in = ΣC_out + C_fee) without
+// relying on the legacy unbound MiMC balance circuit. Confidential callers
+// must pair this with per-commitment bound range proofs (audit 2026-12-15).
+func (sp *SigmaProtocol) VerifyPedersenBalanceOnly(inputCommitments, outputCommitments [][]byte, feeCommitment []byte) error {
+	if len(inputCommitments) == 0 {
+		return ErrInvalidStatement
+	}
+	gen, err := pedersen.NewGenerator()
+	if err != nil {
+		return fmt.Errorf("pedersen generator: %w", err)
+	}
+	inputPed := make([]*pedersen.Commitment, len(inputCommitments))
+	for i, raw := range inputCommitments {
+		c, err := pedersen.CommitmentFromBytes(raw)
+		if err != nil {
+			return fmt.Errorf("%w: input Pedersen commitment %d invalid: %v", ErrInvalidStatement, i, err)
+		}
+		inputPed[i] = c
+	}
+	outputPed := make([]*pedersen.Commitment, len(outputCommitments))
+	for i, raw := range outputCommitments {
+		c, err := pedersen.CommitmentFromBytes(raw)
+		if err != nil {
+			return fmt.Errorf("%w: output Pedersen commitment %d invalid: %v", ErrInvalidStatement, i, err)
+		}
+		outputPed[i] = c
+	}
+	feePed, err := pedersen.CommitmentFromBytes(feeCommitment)
+	if err != nil {
+		return fmt.Errorf("%w: fee Pedersen commitment invalid: %v", ErrInvalidStatement, err)
+	}
+	if !gen.VerifyBalance(inputPed, outputPed, feePed) {
+		return fmt.Errorf("%w: Pedersen homomorphic balance check failed", ErrBindingVerificationFailed)
+	}
+	return nil
+}
+
 func (sp *SigmaProtocol) VerifyBalance(
 	proof *BalanceProof,
 	inputCommitments [][]byte,

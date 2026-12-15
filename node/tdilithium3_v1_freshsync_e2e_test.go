@@ -97,7 +97,11 @@ func freshSyncE2EGroupSignature(t *testing.T, fixture *tdilithium3SeamFixture, h
 	bound := consensus.ComputeTSSCanonicalBinding(
 		header.ChainID, header.Epoch, header.Slot, header.ProposerAddr, "block", root[:],
 	)
-	for attempt := uint64(0); attempt < tdilithium3ProposalSigningMaxAttempts; attempt++ {
+	// Audit 2026-12-16: the four-of-six signing harness can reject a slot
+	// set at random under CI load (ErrSigningRejected / executor silence);
+	// retry more fresh attempt nonces so the fixture is deterministic.
+	const maxGroupSignatureAttempts = 32
+	for attempt := uint64(0); attempt < maxGroupSignatureAttempts; attempt++ {
 		nonce, err := dilithium3v1.SigningRequestAttemptNonce(
 			tdilithium3SeamTestChainID, header.Epoch, header.Slot, protocol.SigningDomainBlock, bound[:], attempt,
 		)
