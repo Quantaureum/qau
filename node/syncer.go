@@ -1271,7 +1271,6 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 				// → accept it as canonical.
 
 				s.mu.Lock()
-				attempts := s.forkRecoveryAttempts[forkPoint]
 				alreadyAccepted := s.forkAccepted[forkPoint]
 				alreadyRefused := s.forkRefusedFinality[forkPoint]
 				peerCount := s.safePeerCount()
@@ -1322,7 +1321,7 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 					return ErrForkDetected
 				}
 				s.forkSeenBlocks[forkPoint][blockHash] = struct{}{}
-				attempts = s.forkRecoveryAttempts[forkPoint]
+				attempts := s.forkRecoveryAttempts[forkPoint]
 				s.forkRecoveryAttempts[forkPoint] = attempts + 1
 				s.mu.Unlock()
 
