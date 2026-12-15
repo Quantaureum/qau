@@ -729,7 +729,17 @@ func (cm *ConfidentialManager) VerifyConfidentialTx(tx *ConfidentialTransaction)
 		outputComms[i] = out.Commitment
 	}
 
-	// Verify the Pedersen balance proof that Σ(inputs) = Σ(outputs) + fee
+	// Audit 2026-12-15: enforce real-commitment Pedersen conservation
+	// directly. Together with the bound range proofs verified above for every
+	// input/output/fee commitment, this makes the legacy unbound MiMC balance
+	// circuit no longer a trust root; still require the legacy proof object
+	// for transaction-format compatibility.
+	if err := cm.protocol.VerifyPedersenBalanceOnly(inputComms, outputComms, tx.FeeCommitment); err != nil {
+		return fmt.Errorf("balance proof verification failed: %w", err)
+	}
+	if tx.BalanceProof == nil {
+		return ErrBalanceProofFailed
+	}
 	if err := cm.VerifyPedersenBalanceProof(tx.BalanceProof, inputComms, outputComms, tx.FeeCommitment); err != nil {
 		return fmt.Errorf("balance proof verification failed: %w", err)
 	}

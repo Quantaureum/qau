@@ -2587,6 +2587,22 @@ func (v *BlockValidator) computeVRFInput(seed types.Hash, slot, epoch uint64) []
 }
 
 // ValidateSignature validates the block signature using Dilithium3.
+// ValidateProposerEligibility checks that the header proposer was elected for
+// the header's slot/epoch when an election verifier is configured (audit
+// 2026-12-15: skeleton header import previously checked only the signature).
+func (v *BlockValidator) ValidateProposerEligibility(header *encoding.BlockHeader) error {
+	if header == nil {
+		return fmt.Errorf("nil header")
+	}
+	v.mu.RLock()
+	ev := v.electionVerifier
+	v.mu.RUnlock()
+	if ev == nil {
+		return nil
+	}
+	return ev.VerifyProposer(header.ProposerAddr, header.Slot, header.Epoch)
+}
+
 func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 	if len(header.Signature) == 0 {
 		return ErrInvalidSignature

@@ -60,6 +60,7 @@ var vkMagic = []byte("QVK1")
 
 var (
 	ErrVKBadPayload     = errors.New("validator-key: malformed payload")
+	ErrVKReplay         = errors.New("validator-key: op height is not strictly newer than the last applied op")
 	ErrVKNotValidator   = errors.New("validator-key: target is not a registered validator")
 	ErrVKUnauthorized   = errors.New("validator-key: unauthorized caller")
 	ErrVKBadActivation  = errors.New("validator-key: activation epoch must be in the future")
@@ -122,6 +123,10 @@ func (q *QPOS) ApplyValidatorKeyTx(from types.Address, data []byte, height, curr
 		// validator identity back. This is deliberate: revocation is the
 		// "primary compromised" nuclear option.
 		return ErrVKValidatorDown
+	}
+	// Audit 2026-12-15: make application idempotent across replay/recovery.
+	if entry.LastOpHeight != 0 && height <= entry.LastOpHeight {
+		return ErrVKReplay
 	}
 
 	switch op {

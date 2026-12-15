@@ -5577,6 +5577,11 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 					hdr.Height, resp.RequestID, sigErr)
 				break
 			}
+			if eligErr := s.blockValidator.ValidateProposerEligibility(hdr); eligErr != nil {
+				syncLog.Warn("HandleHeaderResponse: rejecting header %d with ineligible proposer (reqID=%d): %v",
+					hdr.Height, resp.RequestID, eligErr)
+				break
+			}
 		}
 		if i > 0 {
 			if hdr.Height != prevHeight+step {
@@ -5588,15 +5593,23 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 				syncLog.Warn("HandleHeaderResponse: parent hash mismatch at height %d (reqID=%d) — peer served an inconsistent chain", hdr.Height, resp.RequestID)
 				break
 			}
-		} else if hdr.Height > 1 && s.blockStore != nil {
-			// Anchor the first header of the response to the canonical block
-			// we already hold one height below, when available.
-			if prevBlk, err := s.blockStore.GetBlockByHeight(hdr.Height - 1); err == nil && prevBlk != nil && prevBlk.Header != nil {
-				if want := block.ComputeBlockHash(prevBlk.Header); hdr.ParentHash != want {
-					syncLog.Warn("HandleHeaderResponse: first header %d parent %x does not link to stored block %x (reqID=%d)",
-						hdr.Height, hdr.ParentHash[:8], want[:8], resp.RequestID)
-					break
-				}
+		} else {
+			// Audit 2026-12-15: anchor the first header of every response to
+			// the canonical block at height-1 we already hold (fail-closed when
+			// the store is unavailable or the parent is missing).
+			if s.blockStore == nil || hdr.Height == 0 {
+				syncLog.Warn("HandleHeaderResponse: cannot anchor first header %d without block store (reqID=%d)", hdr.Height, resp.RequestID)
+				break
+			}
+			prevBlk, err := s.blockStore.GetBlockByHeight(hdr.Height - 1)
+			if err != nil || prevBlk == nil || prevBlk.Header == nil {
+				syncLog.Warn("HandleHeaderResponse: first header %d has no stored parent block (reqID=%d): %v", hdr.Height, resp.RequestID, err)
+				break
+			}
+			if want := block.ComputeBlockHash(prevBlk.Header); hdr.ParentHash != want {
+				syncLog.Warn("HandleHeaderResponse: first header %d parent %x does not link to stored block %x (reqID=%d)",
+					hdr.Height, hdr.ParentHash[:8], want[:8], resp.RequestID)
+				break
 			}
 		}
 		prevHash = block.ComputeBlockHash(hdr)

@@ -578,6 +578,10 @@ func (sm *StateManager) SimulateBatch(prevStateRoot types.Hash, txs []*RollupTra
 	// ProcessBatch. snapshotLocked/restoreLocked operate without locking
 	// (caller holds the lock).
 	snap := sm.snapshotLocked()
+	// Audit 2026-12-15: processBatchLocked/computeStateRoot replace sm.smt;
+	// save and restore it on the fallback path too.
+	savedSMT := sm.smt
+	defer func() { sm.smt = savedSMT }()
 	newRoot, gasUsed, err := sm.processBatchLocked(prevStateRoot, txs)
 	if err != nil {
 		sm.restoreLocked(snap)
@@ -612,8 +616,13 @@ func (sm *StateManager) snapshotLocked() map[types.Address]struct {
 			codeHash types.Hash
 			storage  map[types.Hash]types.Hash
 		}{
-			nonce:    acc.Nonce,
-			balance:  new(big.Int).Set(acc.Balance),
+			nonce: acc.Nonce,
+			balance: func() *big.Int {
+				if acc.Balance == nil {
+					return new(big.Int)
+				}
+				return new(big.Int).Set(acc.Balance)
+			}(),
 			codeHash: acc.CodeHash,
 			storage:  storageCopy,
 		}

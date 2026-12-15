@@ -3944,6 +3944,11 @@ func (bp *BlockProducer) postCommitBlock(
 	// Store block on disk
 	if bp.node.blockStore != nil {
 		if err := bp.node.blockStore.PutBlock(newBlock); err != nil {
+			// Audit 2026-12-15: drop staged receipts on any PutBlock failure.
+			bp.mu.Lock()
+			bp.pendingReceipts = nil
+			bp.pendingReceiptsBlock = types.Hash{}
+			bp.mu.Unlock()
 			// P3-CHAIN-INTEGRITY FIX (2026-08-07): PutBlock now refuses to
 			// overwrite a canonical block with a different hash. This happens
 			// when a peer's block at the same height was stored first (race
