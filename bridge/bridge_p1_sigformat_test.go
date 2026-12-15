@@ -15,13 +15,16 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"strings"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	"github.com/quantaureum/qau/types"
+	"golang.org/x/crypto/sha3"
 )
 
 // p1TestMessage returns the shared base message with the PR#48-era in-flight
@@ -360,4 +363,101 @@ func equalHashes(a, b []byte) bool {
 		}
 	}
 	return true
+}
+
+// referencePR48MessageHash is a FROZEN copy of the PR#48-era
+// computeMessageHash (bridge/ethereum_adapter.go at merge commit 84cfb19 —
+// the algorithm the currently deployed fleet binary signs in-flight claims
+// with: "QAU-BRIDGE-MSG-V1" domain, full field set, plus length-prefixed
+// BlockHash/TxHash). It exists ONLY as an independent cross-check: its
+// digest must stay byte-identical to computeIntermediateMessageHash so
+// in-flight claims keep verifying across the V2 upgrade. Do NOT refactor
+// or "fix" this function — it is a historical artifact by design; if the
+// two drift apart, the intermediate format is broken and in-flight
+// redemptions would brick.
+func referencePR48MessageHash(msg *BridgeMessage) []byte {
+	h := sha3.New256()
+
+	h.Write([]byte("QAU-BRIDGE-MSG-V1"))
+
+	writeFrozenLP := func(data []byte) {
+		lenBuf := make([]byte, 4)
+		binary.BigEndian.PutUint32(lenBuf, uint32(len(data)))
+		h.Write(lenBuf)
+		h.Write(data)
+	}
+
+	writeFrozenLP([]byte(msg.ID))
+	writeFrozenLP([]byte(msg.SourceChain))
+	writeFrozenLP([]byte(msg.TargetChain))
+	writeFrozenLP([]byte(msg.SourceAddress))
+	writeFrozenLP([]byte(msg.TargetAddress))
+	writeFrozenLP([]byte(msg.AssetType))
+	writeFrozenLP([]byte(msg.AssetID))
+	writeFrozenLP([]byte(msg.Amount))
+	writeFrozenLP([]byte(msg.TokenID))
+	writeFrozenLP(msg.Data)
+
+	nonceBuf := make([]byte, 8)
+	binary.BigEndian.PutUint64(nonceBuf, msg.Nonce)
+	h.Write(nonceBuf)
+
+	timestampBuf := make([]byte, 8)
+	binary.BigEndian.PutUint64(timestampBuf, uint64(msg.Timestamp))
+	h.Write(timestampBuf)
+
+	writeFrozenLP([]byte(msg.MessageType))
+	writeFrozenLP([]byte(msg.MaxAmount))
+
+	u64Buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(u64Buf, msg.SlippageTolerance)
+	h.Write(u64Buf)
+	binary.BigEndian.PutUint64(u64Buf, msg.Deadline)
+	h.Write(u64Buf)
+	binary.BigEndian.PutUint64(u64Buf, msg.GasLimit)
+	h.Write(u64Buf)
+	binary.BigEndian.PutUint64(u64Buf, uint64(msg.Expiration))
+	h.Write(u64Buf)
+	binary.BigEndian.PutUint64(u64Buf, msg.BlockNumber)
+	h.Write(u64Buf)
+
+	writeFrozenLP([]byte(msg.BlockHash))
+	writeFrozenLP([]byte(msg.TxHash))
+
+	return h.Sum(nil)
+}
+
+// TestP1A_IntermediateHashMatchesPR48FrozenReference closes the last
+// verification gap of the P1-a review: the intermediate hash must be
+// RUNTIME-identical to the algorithm the deployed PR#48 binary actually
+// signs with (frozen independent copy above), and a Dilithium3 signature
+// over the frozen-reference digest must verify through the multi-format
+// verifier as hashFormatV1Bound. Byte-level code comparison alone cannot
+// prove this — the digests must be equal at runtime.
+func TestP1A_IntermediateHashMatchesPR48FrozenReference(t *testing.T) {
+	pub, priv, err := mode3.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("mode3.GenerateKey: %v", err)
+	}
+	msg := p1TestMessage("p1a-frozen-ref")
+	msg.AssetID = "0xToken"
+	msg.TokenID = "0x7"
+	msg.Data = []byte{0x01, 0x02}
+	msg.MaxAmount = "500"
+	msg.SlippageTolerance = 30
+	msg.Deadline = 1_800_000_000
+	msg.GasLimit = 90_000
+	msg.Expiration = 1_900_000_000
+
+	frozen := referencePR48MessageHash(msg)
+	intermediate := computeIntermediateMessageHash(msg)
+	if !bytes.Equal(frozen, intermediate) {
+		t.Fatalf("intermediate hash drifted from the frozen PR#48 reference: frozen=%x intermediate=%x", frozen, intermediate)
+	}
+
+	sig := p1Sign(t, priv, frozen)
+	gotFormat, ok := verifyBridgeMessageSignature(pub, sig, msg)
+	if !ok || gotFormat != hashFormatV1Bound {
+		t.Fatalf("signature over frozen PR#48 digest must verify as hashFormatV1Bound, got format=%d ok=%v", gotFormat, ok)
+	}
 }
