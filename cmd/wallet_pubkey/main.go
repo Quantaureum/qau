@@ -7,13 +7,17 @@
 package main
 
 import (
-	"crypto/sha512"
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 
+	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	"github.com/quantaureum/qau/crypto"
-	"golang.org/x/crypto/pbkdf2"
+	"golang.org/x/crypto/hkdf"
 )
 
 func main() {
@@ -22,11 +26,36 @@ func main() {
 		os.Exit(1)
 	}
 	mnemonic := os.Args[1]
-	seed := pbkdf2.Key([]byte(mnemonic), []byte("mnemonic"), 2048, 64, sha512.New)
-	seed32 := seed[:32] // index 0: first 32 bytes of BIP-39 seed
-	kp, err := crypto.GenerateKeyPairFromSeed(seed32)
+	// Canonical derivation (sdks/DERIVATION.md): HKDF-SHA256 over
+	// le32(len(mnemonic))||mnemonic||le32(len(path))||path -> mode3 seed.
+	// Audit 2026-12-15: the old PBKDF2+GenerateKeyPairFromSeed path produced
+	// an address incompatible with qau-cli / mnemonic2key / go-sdk / wallets.
+	const path = "m/44'/1668'/0'/0/0"
+	mBytes := []byte(mnemonic)
+	pBytes := []byte(path)
+	mLen := make([]byte, 4)
+	binary.LittleEndian.PutUint32(mLen, uint32(len(mBytes)))
+	pLen := make([]byte, 4)
+	binary.LittleEndian.PutUint32(pLen, uint32(len(pBytes)))
+	ikm := make([]byte, 0, 4+len(mBytes)+4+len(pBytes))
+	ikm = append(ikm, mLen...)
+	ikm = append(ikm, mBytes...)
+	ikm = append(ikm, pLen...)
+	ikm = append(ikm, pBytes...)
+	r := hkdf.New(sha256.New, ikm, []byte("quantaureum-dilithium3"), []byte("dilithium3-seed-v1"))
+	seed := make([]byte, 32)
+	if _, err := io.ReadFull(r, seed); err != nil {
+		fmt.Fprintln(os.Stderr, "HKDF seed derivation:", err)
+		os.Exit(1)
+	}
+	_, priv, err := mode3.GenerateKey(bytes.NewReader(seed))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "GenerateKeyPairFromSeed:", err)
+		fmt.Fprintln(os.Stderr, "mode3.GenerateKey:", err)
+		os.Exit(1)
+	}
+	kp, err := crypto.ImportKeyPair(priv.Bytes(), priv.Public().(*mode3.PublicKey).Bytes())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ImportKeyPair:", err)
 		os.Exit(1)
 	}
 	pub := kp.Public

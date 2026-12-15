@@ -47,19 +47,51 @@ func NewVersionManager() *VersionManager {
 	}
 }
 
+// validateVersionName rejects version strings that could escape the versions
+// directory or carry path separators (audit 2026-12-15: version is joined
+// directly into filesystem paths by Install/Switch/Remove).
+func validateVersionName(version string) error {
+	if version == "" || len(version) > 64 || version == "." || version == ".." {
+		return fmt.Errorf("invalid version %q", version)
+	}
+	for i, r := range version {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+		if !ok || (i == 0 && !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9')) {
+			return fmt.Errorf("invalid version %q", version)
+		}
+	}
+	return nil
+}
+
 // Install installs a new qaud binary version.
 // The binary is copied to the versions directory and metadata is saved.
 func (vm *VersionManager) Install(version string, binaryPath string, gitCommit string, buildTime string) error {
+	if err := validateVersionName(version); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(binaryPath)
+	if err != nil {
+		return fmt.Errorf("failed to read binary: %w", err)
+	}
+	return vm.InstallBytes(version, data, gitCommit, buildTime)
+}
+
+// InstallBytes installs an already-verified binary image (used by the upgrade
+// command to install the exact bytes whose signature was verified).
+func (vm *VersionManager) InstallBytes(version string, binaryData []byte, gitCommit string, buildTime string) error {
+	if err := validateVersionName(version); err != nil {
+		return err
+	}
 	// Create version directory
 	versionDir := filepath.Join(vm.versionsDir, version)
 	if err := os.MkdirAll(versionDir, 0755); err != nil {
 		return fmt.Errorf("failed to create version directory: %w", err)
 	}
 
-	// Copy binary to version directory
+	// Write binary to version directory
 	destBinary := filepath.Join(versionDir, "qaud")
-	if err := copyFile(binaryPath, destBinary); err != nil {
-		return fmt.Errorf("failed to copy binary: %w", err)
+	if err := os.WriteFile(destBinary, binaryData, 0755); err != nil { //nolint:gosec // G306: executable node binary
+		return fmt.Errorf("failed to write binary: %w", err)
 	}
 
 	// Make binary executable
@@ -89,6 +121,9 @@ func (vm *VersionManager) Install(version string, binaryPath string, gitCommit s
 // On Linux, uses symlink + rename for atomicity.
 // On Windows, uses file copy (non-atomic but functional for development).
 func (vm *VersionManager) Switch(version string) error {
+	if err := validateVersionName(version); err != nil {
+		return err
+	}
 	versionDir := filepath.Join(vm.versionsDir, version)
 	targetBinary := filepath.Join(versionDir, "qaud")
 
@@ -159,6 +194,9 @@ func (vm *VersionManager) GetCurrentVersion() (*VersionInfo, error) {
 
 // GetVersionInfo returns the metadata for a specific version.
 func (vm *VersionManager) GetVersionInfo(version string) (*VersionInfo, error) {
+	if err := validateVersionName(version); err != nil {
+		return nil, err
+	}
 	infoPath := filepath.Join(vm.versionsDir, version, "version.json")
 	data, err := os.ReadFile(infoPath)
 	if err != nil {
@@ -200,6 +238,9 @@ func (vm *VersionManager) ListVersions() ([]*VersionInfo, error) {
 
 // Remove removes a version from the versions directory.
 func (vm *VersionManager) Remove(version string) error {
+	if err := validateVersionName(version); err != nil {
+		return err
+	}
 	// Don't allow removing the current version
 	current, err := vm.GetCurrentVersion()
 	if err == nil && current.Version == version {
