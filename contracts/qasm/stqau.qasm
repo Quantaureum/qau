@@ -262,52 +262,86 @@ fn_deposit:
     ISZERO
     JUMPI @stqau_revert
 
-    // supply = slot2 → mem[0x80]
+    // Audit 2026-12-15: ERC-4626 style virtual +1 share / +1 asset offset
+    // is applied for small (dust) pools only; established pools keep the
+    // legacy exchange-rate math byte-for-byte to avoid changing existing
+    // payout rounding. supply -> mem[0x80]
     PUSH1 0x02
     SLOAD
     PUSH1 0x80
     MSTORE
-    // supply == 0 -> first deposit at 1:1
-    PUSH1 0x80
-    MLOAD
-    ISZERO
-    JUMPI @dep_proportional
 
     // backing_pre = SELFBALANCE − CV − queued → mem[0xa0]
-    //   (Call transfers before executing, so SELFBALANCE already includes the current CV and it must be subtracted back)
     PUSH2 @dep_cont
     JUMP @stqau_effective_backing
-    // ^ when this helper returns, stack top = backing (incl. CV), so CV must be subtracted —
-    //   but the JUMP-return brings control back to dep_cont, so the subtraction is at the start of dep_cont:
 dep_cont:
     JUMPDEST
     // stack: [backingWithCV] -> mem[0x00]; backing_pre = backing - CV
     PUSH1 0x00
     MSTORE
-    CALLVALUE               // [cv]
+    CALLVALUE
     PUSH1 0x00
-    MLOAD                   // [cv, backing] top=backing
-    SUB                     // backing - cv OK (a=top=backing, b=second=cv)
+    MLOAD
+    SUB                     // backing_pre
     PUSH1 0xa0
     MSTORE
-    // prod = CV × supply → mem[0xc0]
-    CALLVALUE                 // [cv]
+
+    // supply == 0 -> first deposit 1:1
     PUSH1 0x80
-    MLOAD                     // [cv, supply] top=supply
-    MUL                      // cv * supply OK (multiplication commutes)
+    MLOAD
+    ISZERO
+    JUMPI @dep_proportional
+
+    // virtual iff supply < 1e6 wei shares (dust pools)
+    PUSH4 0x000f4240
+    PUSH1 0x80
+    MLOAD
+    LT                      // supply < threshold
+    ISZERO
+    JUMPI @dep_legacy
+
+    // virtual: shares = CV * (supply+1) / (backing_pre+1)
+    PUSH1 0xa0
+    MLOAD
+    PUSH1 0x01
+    ADD
+    PUSH1 0xa0
+    MSTORE
+    CALLVALUE
+    PUSH1 0x80
+    MLOAD
+    PUSH1 0x01
+    ADD
+    MUL
     PUSH1 0xc0
     MSTORE
-    // shares = prod / backing_pre: push backing (second) first, then prod (top)
     PUSH1 0xa0
-    MLOAD                     // [backing]
+    MLOAD
     PUSH1 0xc0
-    MLOAD                     // [backing, prod] top=prod
-    DIV                       // prod / backing ✓
+    MLOAD
+    DIV
+    JUMP @dep_mint
+
+dep_legacy:
+    JUMPDEST
+    // legacy: shares = CV * supply / backing_pre
+    CALLVALUE
+    PUSH1 0x80
+    MLOAD
+    MUL
+    PUSH1 0xc0
+    MSTORE
+    PUSH1 0xa0
+    MLOAD
+    PUSH1 0xc0
+    MLOAD
+    DIV
     JUMP @dep_mint
 
 dep_proportional:
     JUMPDEST
     CALLVALUE                 // shares = CV (1:1)
+    JUMP @dep_mint
 
 dep_mint:
     JUMPDEST
@@ -427,21 +461,56 @@ wd_owed_backing:
     JUMPDEST
     PUSH1 0xa0
     MSTORE
-    // owed = shares × backing / supply
-    // prod = shares × backing → mem[0xc0]
-    PUSH1 0x80
-    MLOAD                     // [shares]
+    // Audit 2026-12-15: use the same dust threshold virtual ratio as
+    // deposit; legacy ratio for established pools.
+    PUSH4 0x000f4240
+    PUSH1 0x02
+    SLOAD
+    LT                      // supply < threshold
+    ISZERO
+    JUMPI @wd_legacy
+
+    // virtual: owed = shares * (backing+1) / (supply+1)
     PUSH1 0xa0
-    MLOAD                     // [shares, backing] top=backing
-    MUL                      // OK, commutative
+    MLOAD
+    PUSH1 0x01
+    ADD
+    PUSH1 0xa0
+    MSTORE
+    PUSH1 0x80
+    MLOAD
+    PUSH1 0xa0
+    MLOAD
+    MUL
     PUSH1 0xc0
     MSTORE
-    // owed = prod / supply
     PUSH1 0x02
-    SLOAD                     // [supply]
+    SLOAD
+    PUSH1 0x01
+    ADD
     PUSH1 0xc0
-    MLOAD                     // [supply, prod] top=prod
-    DIV                       // prod / supply ✓
+    MLOAD
+    DIV
+    JUMP @wd_owed_done
+
+wd_legacy:
+    JUMPDEST
+    // legacy: owed = shares * backing / supply
+    PUSH1 0x80
+    MLOAD
+    PUSH1 0xa0
+    MLOAD
+    MUL
+    PUSH1 0xc0
+    MSTORE
+    PUSH1 0x02
+    SLOAD
+    PUSH1 0xc0
+    MLOAD
+    DIV
+
+wd_owed_done:
+    JUMPDEST
     DUP1
     ISZERO
     JUMPI @stqau_revert       // R123-SEC-3: a dust redemption with owed=0 burns shares and can never be claimed -> reject

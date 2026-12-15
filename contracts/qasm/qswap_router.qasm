@@ -467,6 +467,17 @@ helper_transfer:
     REVERT
 ht_ok:
     JUMPDEST
+    // Audit 2026-12-15: token CALL must return true (bool word != 0).
+    PUSH2 0x240
+    MLOAD
+    ISZERO
+    ISZERO
+    JUMPI @ht_ret_ok
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+ht_ret_ok:
+    JUMPDEST
     JUMP
 
 // helper_transfer_from: token.transferFrom(from, to, wad)
@@ -511,6 +522,17 @@ helper_transfer_from:
     PUSH1 0x00
     REVERT
 htf_ok:
+    JUMPDEST
+    // Audit 2026-12-15: token CALL must return true (bool word != 0).
+    PUSH2 0x280
+    MLOAD
+    ISZERO
+    ISZERO
+    JUMPI @htf_ret_ok
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+htf_ret_ok:
     JUMPDEST
     JUMP
 
@@ -662,6 +684,19 @@ hsn_ok:
 //     5. pair.mint(user)  — LP goes straight to the user
 // ============================================================
 fn_add_liquidity:
+    JUMPDEST
+    // Audit 2026-12-15: deadline gate (calldata[36:68]); revert if
+    // deadline < NUMBER.
+    NUMBER
+    PUSH1 0x24
+    CALLDATALOAD
+    LT
+    ISZERO
+    JUMPI @add_dl_ok
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+add_dl_ok:
     JUMPDEST
     // paused==0?
     PUSH1 0x03
@@ -1023,6 +1058,18 @@ add_minted:
 // ============================================================
 fn_remove_liquidity:
     JUMPDEST
+    // Audit 2026-12-15: deadline gate (calldata[36:68])
+    NUMBER
+    PUSH1 0x24
+    CALLDATALOAD
+    LT
+    ISZERO
+    JUMPI @rem_dl_ok
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+rem_dl_ok:
+    JUMPDEST
     PUSH1 0x03
     SLOAD
     ISZERO
@@ -1128,6 +1175,18 @@ rem_burned:
 //         already guarantees exact output; minOut checks the formula out)
 // ============================================================
 fn_swap_qau_for_token:
+    JUMPDEST
+    // Audit 2026-12-15: deadline gate (calldata[36:68])
+    NUMBER
+    PUSH1 0x24
+    CALLDATALOAD
+    LT
+    ISZERO
+    JUMPI @sqf_dl_ok
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+sqf_dl_ok:
     JUMPDEST
     PUSH1 0x03
     SLOAD
@@ -1379,6 +1438,18 @@ sqf_swapped:
 //     6. wqau.withdraw(out) — native QAU to the user
 // ============================================================
 fn_swap_token_for_qau:
+    JUMPDEST
+    // Audit 2026-12-15: deadline gate (calldata[68:100])
+    NUMBER
+    PUSH1 0x44
+    CALLDATALOAD
+    LT
+    ISZERO
+    JUMPI @stf_dl_ok
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+stf_dl_ok:
     JUMPDEST
     PUSH1 0x03
     SLOAD
