@@ -1639,7 +1639,19 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 				v.mu.Unlock()
 			}
 		} else if electionVerifier != nil {
-			if err := electionVerifier.VerifyProposer(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch); err != nil {
+			// Audit 2026-12-15: allow the stale-accumulator heal only when
+			// the local QPOS accumulator disagrees with the accepted parent
+			// header (genuinely polluted local schedule). Otherwise a
+			// mismatching proposer block is rejected, closing the 8-reject
+			// epoch-unlock attack.
+			var verifyErr error
+			if qv, ok := electionVerifier.(*QPOSElectionVerifier); ok {
+				allowHeal := !qv.LocalAccumulatorMatchesHeader(parent)
+				verifyErr = qv.VerifyProposerWithHeal(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch, allowHeal)
+			} else {
+				verifyErr = electionVerifier.VerifyProposer(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch)
+			}
+			if err := verifyErr; err != nil {
 				// R45-PoA-FIX (2026-08-12): If the QPOS verifier reports
 				// cold-start (VRF accumulator for epoch-2 not yet
 				// repopulated after sealer restart), do NOT fail the

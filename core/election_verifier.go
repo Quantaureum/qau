@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/quantaureum/qau/consensus"
+	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -183,6 +184,33 @@ func (v *QPOSElectionVerifier) IsEpochHealed(epoch uint64) bool {
 //   - QPOS returns an error (no validator set, internal error)
 //   - The elected proposer's address does not match `proposer`
 func (v *QPOSElectionVerifier) VerifyProposer(proposer types.Address, slot, epoch uint64) error {
+	return v.verifyProposer(proposer, slot, epoch, true)
+}
+
+// VerifyProposerWithHeal is the BlockValidator-facing entry point. Audit
+// 2026-12-15: the persistent-reject heal used to fire on ANY mismatch, so an
+// unelected validator could present 8 distinct mismatching blocks in one epoch
+// and permanently unlock arbitrary proposers for that epoch. The caller now
+// computes allowHeal from chain evidence: heal is allowed only when the local
+// QPOS accumulator demonstrably differs from the already-accepted parent
+// header (a genuinely polluted local schedule), not when local state agrees
+// with the canonical chain.
+func (v *QPOSElectionVerifier) VerifyProposerWithHeal(proposer types.Address, slot, epoch uint64, allowHeal bool) error {
+	return v.verifyProposer(proposer, slot, epoch, allowHeal)
+}
+
+// LocalAccumulatorMatchesHeader reports whether the local QPOS accumulator for
+// the parent's epoch equals the accumulator carried by the accepted parent
+// header. True means local schedule state is in sync with the canonical chain,
+// so a proposer mismatch must be rejected rather than healed.
+func (v *QPOSElectionVerifier) LocalAccumulatorMatchesHeader(parent *encoding.BlockHeader) bool {
+	if v == nil || v.qpos == nil || parent == nil {
+		return true
+	}
+	return v.qpos.GetEpochVRFAccumulator(parent.Epoch) == parent.VRFAccumulator
+}
+
+func (v *QPOSElectionVerifier) verifyProposer(proposer types.Address, slot, epoch uint64, allowHeal bool) error {
 	if v.qpos == nil {
 		return fmt.Errorf("QPOSElectionVerifier: qpos engine not configured")
 	}
@@ -307,6 +335,15 @@ func (v *QPOSElectionVerifier) VerifyProposer(proposer types.Address, slot, epoc
 	}
 
 	if expected.Address != proposer {
+		if !allowHeal {
+			v.mu.Lock()
+			v.rejectSlot = slot
+			v.rejectEpoch = epoch
+			v.rejectCount = 0
+			v.mu.Unlock()
+			return fmt.Errorf("proposer mismatch: expected %x, got %x (slot %d epoch %d, heal disabled: local accumulator matches canonical chain)",
+				expected.Address[:4], proposer[:4], slot, epoch)
+		}
 		// R61-ELEC-DIVERGE-HEAL (2026-08-18): persistent-reject heal path.
 		// A sealer node whose local per-epoch VRF accumulator diverged
 		// from the canonical chain (R45-SYNC-TRUST-FIX scenario where the

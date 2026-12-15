@@ -162,3 +162,32 @@ func TestR61_ElectionVerifier_SetHealThresholdRejectsZeroOrNegative(t *testing.T
 		t.Fatalf("after SetHealThreshold(42): got %d, want 42", v.healThreshold)
 	}
 }
+
+// TestAudit_ElectionHealDisabledWhenAccumulatorMatchesChain is the audit
+// 2026-12-15 regression: the heal must not fire when the local accumulator
+// agrees with the canonical chain (otherwise 8 mismatching blocks from an
+// unelected validator permanently unlock the epoch).
+func TestAudit_ElectionHealDisabledWhenAccumulatorMatchesChain(t *testing.T) {
+	q := r58NewTestQPOS(t)
+	q.SetEpochVRFAccumulator(1, types.Hash{0x01})
+	v := NewQPOSElectionVerifier(q)
+	v.SetHealThreshold(1) // would heal immediately if allowed
+	expected, err := q.GetProposerForSlot(96)
+	if err != nil || expected == nil {
+		t.Fatalf("GetProposerForSlot: %v", err)
+	}
+	wrong := types.Address{0xEE}
+	if wrong == expected.Address {
+		wrong = types.Address{0xED}
+	}
+	for i := 0; i < 10; i++ {
+		err := v.VerifyProposerWithHeal(wrong, 96, 3, false)
+		if err == nil || errors.Is(err, ErrProposerScheduleNotReady) {
+			t.Fatalf("attempt %d: mismatch accepted/healed with heal disabled: %v", i+1, err)
+		}
+	}
+	// With heal allowed (polluted local accumulator), threshold still heals.
+	if err := v.VerifyProposerWithHeal(wrong, 96, 3, true); !errors.Is(err, ErrProposerScheduleNotReady) {
+		t.Fatalf("heal enabled: expected ErrProposerScheduleNotReady, got %v", err)
+	}
+}

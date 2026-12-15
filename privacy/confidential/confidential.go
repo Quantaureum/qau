@@ -75,12 +75,18 @@ type ConfidentialAmount struct {
 }
 
 type ConfidentialTransaction struct {
-	TxHash         types.Hash
-	Inputs         []*ConfidentialAmount
-	Outputs        []*ConfidentialAmount
-	Fee            *big.Int
-	FeeCommitment  []byte
-	FeeBlinding    []byte
+	TxHash        types.Hash
+	Inputs        []*ConfidentialAmount
+	Outputs       []*ConfidentialAmount
+	Fee           *big.Int
+	FeeCommitment []byte
+	FeeBlinding   []byte
+	// FeeRangeProof binds tx.FeeCommitment to a range-checked fee amount
+	// (audit 2026-12-15). Without it the fee commitment was the only
+	// Pedersen commitment with no range proof, so an attacker could choose
+	// an arbitrary/negative fee opening and mint confidential value while
+	// satisfying the homomorphic balance equation.
+	FeeRangeProof  *qzkp.RangeProof
 	BalanceProof   *qzkp.BalanceProof
 	NullifierProof *NullifierProof
 }
@@ -631,6 +637,15 @@ func (cm *ConfidentialManager) CreateConfidentialTx(inputAmounts []*big.Int, out
 	feeBlindingInt.SetInt64(0) // zero temp to avoid lingering sensitive material
 	feeCommitment := pg.Commit(fee, feeBlinding)
 
+	// Audit 2026-12-15: range-prove the fee commitment like every other
+	// commitment. All amounts (inputs, outputs, fee) are now bound to
+	// [0, 2^PolicyTxValueBitLength) and the Pedersen homomorphic balance
+	// forces integer conservation.
+	feeRangeProof, err := cm.GenerateRangeProofWithBlinding(fee, PolicyTxValueBitLength, feeCommitment, feeBlinding)
+	if err != nil {
+		return nil, fmt.Errorf("fee range proof: %w", err)
+	}
+
 	// Generate proper Pedersen balance proof that proves:
 	// Σ(committed inputs) = Σ(committed outputs) + fee in homomorphic sense
 	balanceProof, err := cm.GeneratePedersenBalanceProof(
@@ -671,6 +686,7 @@ func (cm *ConfidentialManager) CreateConfidentialTx(inputAmounts []*big.Int, out
 		Fee:            fee,
 		FeeCommitment:  feeCommitment,
 		FeeBlinding:    feeBlinding,
+		FeeRangeProof:  feeRangeProof,
 		BalanceProof:   balanceProof,
 		NullifierProof: nullifierProof,
 	}, nil
@@ -696,6 +712,12 @@ func (cm *ConfidentialManager) VerifyConfidentialTx(tx *ConfidentialTransaction)
 		if err := cm.VerifyRangeProof(out.RangeProof, out.Commitment); err != nil {
 			return err
 		}
+	}
+
+	// Audit 2026-12-15: the fee commitment must also be range-proven and
+	// bound to its Pedersen commitment, closing the unbalanced-fee mint.
+	if err := cm.VerifyRangeProof(tx.FeeRangeProof, tx.FeeCommitment); err != nil {
+		return err
 	}
 
 	inputComms := make([][]byte, len(tx.Inputs))
