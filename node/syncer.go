@@ -3908,6 +3908,9 @@ func (s *Syncer) buildStatusMessage() *p2p.StatusMessage {
 		ValidatorAddress: s.validatorAddress,
 		ForkID:           forkID,
 	}
+	if s.p2pHost != nil {
+		status.SenderPeerID = string(s.p2pHost.ID())
+	}
 
 	// TSS-R7-09 (2026-09): sign the status so peers register the
 	// validator↔PeerID mapping (host.go only trusts a status carrying a valid
@@ -3938,12 +3941,17 @@ func (s *Syncer) buildStatusMessage() *p2p.StatusMessage {
 			status.SessionNonce = nonce
 			base := p2p.EncodeStatusMessage(status) // no sig yet
 			if len(base) >= 104 {
-				signed := make([]byte, 0, 104+8+16)
+				signed := make([]byte, 0, 104+8+16+64)
 				signed = append(signed, base[:104]...)
 				var tsBytes [8]byte
 				binary.BigEndian.PutUint64(tsBytes[:], status.Timestamp)
 				signed = append(signed, tsBytes[:]...)
 				signed = append(signed, nonce[:]...)
+				// V4 (audit 2026-12-15): bind the signature to our transport
+				// PeerID so peers cannot relay the status as their own.
+				if len(status.SenderPeerID) > 0 {
+					signed = append(signed, []byte(status.SenderPeerID)...)
+				}
 				if sig, serr := s.validatorSignKey.Sign(signed); serr == nil {
 					status.ValidatorSignature = sig
 				} else {
@@ -5292,6 +5300,30 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		}
 		s.requestSnapStorage(addr, startKey)
 		return
+	}
+	// Audit 2026-12-15: verify the complete imported storage set against the
+	// account record's StorageRoot (the account record itself is bound by the
+	// rebuilt state root). Fail closed on mismatch exactly like truncation.
+	if s.stateDB != nil {
+		if verr := s.stateDB.VerifyImportedStorage(addr); verr != nil {
+			syncLog.Error("Snap sync: ABORTING — imported storage for account %x failed storage-root verification: %v", addr[:8], verr)
+			s.mu.Lock()
+			if cerr := s.stateDB.ClearSnapImport(); cerr != nil {
+				syncLog.Error("Snap sync: failed to clear imported state: %v", cerr)
+			} else {
+				syncLog.Warn("Snap sync: discarded imported state — storage root mismatch, falling back to FULL sync (fail-closed)")
+			}
+			s.snapSyncing = false
+			s.snapAccounts = nil
+			s.snapCodeWanted = nil
+			s.snapStorageWanted = nil
+			s.snapDataPhase = false
+			s.snapServerChosen = false
+			s.snapServerPeer = ""
+			s.SetFullSyncMode(true)
+			s.mu.Unlock()
+			return
+		}
 	}
 	// Final page for this account: drop it from the wanted set and close the
 	// phase once all requested storage/code has arrived.

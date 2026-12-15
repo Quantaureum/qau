@@ -77,6 +77,56 @@ func (n *Node) runTDilithium3DKGActivationExchange(
 	)
 }
 
+// verifyTDilithium3DKGActivationPacket authenticates one activation
+// acknowledgement against the session roster before it is allowed to count
+// toward the collection quorum (audit 2026-12-15). Previously the collection
+// loop only compared envelope session headers and accepted unauthenticated
+// packets; an anyone peer could fill the quorum with junk and abort assembly.
+func verifyTDilithium3DKGActivationPacket(packet []byte, session dilithium3v1.DKGSession, share *dilithium3v1.LocalShare, verifier dilithium3v1.DKGIdentityVerifier) (uint32, bool) {
+	if verifier == nil || share == nil {
+		return 0, false
+	}
+	env, derr := protocol.DecodeEnvelope(packet)
+	if derr != nil {
+		return 0, false
+	}
+	sessDigest, derr := session.Digest()
+	if derr != nil {
+		return 0, false
+	}
+	if env.SessionID != sessDigest || env.KeyGeneration != session.KeyGeneration ||
+		env.CommitteeVersion != session.Committee.Version {
+		return 0, false
+	}
+	envelope, err := validateTDilithium3DKGStructure(p2p.MsgTypeTDilithium3DKGActivation, packet, session, nil)
+	if err != nil || len(envelope.Payload) != 64 {
+		return 0, false
+	}
+	if _, ok := tdilithium3DKGCommitteePosition(session.Committee, envelope.SenderID); !ok {
+		return 0, false
+	}
+	var keyBytes [1952]byte
+	copy(keyBytes[:], share.Key.PublicKey)
+	key := protocolThresholdKey(keyBytes, session.KeyGeneration)
+	var receiptTranscript, candidateDigest [32]byte
+	copy(receiptTranscript[:], envelope.Payload[:32])
+	copy(candidateDigest[:], envelope.Payload[32:])
+	ack := dilithium3v1.DKGActivationAcknowledgement{
+		SessionDigest:     sessDigest,
+		ActivationEpoch:   session.ActivationEpoch,
+		Key:               key.Clone(),
+		Committee:         session.Committee.Clone(),
+		TranscriptDigest:  receiptTranscript,
+		ParticipantID:     envelope.SenderID,
+		CandidateDigest:   candidateDigest,
+		IdentitySignature: envelope.IdentitySignature,
+	}
+	if err := ack.Verify(verifier); err != nil {
+		return 0, false
+	}
+	return envelope.SenderID, true
+}
+
 // runTDilithium3ActivationExchange is the share-level core of the activation
 // exchange: the DKG ceremony hands it a finalized candidate and the same-key
 // reshare ceremony (R77) hands it the rotated store-candidate share.
@@ -116,7 +166,11 @@ func (n *Node) runTDilithium3ActivationExchange(
 	// rebroadcast our own acknowledgement every second until every member is
 	// collected, so late-starting nodes still converge on the full set.
 	memberCount := len(session.Committee.Participants)
-	colslected := map[string][]byte{string(own): own}
+	ownSender, ownOK := verifyTDilithium3DKGActivationPacket(own, session, share, verifier)
+	if !ownOK {
+		return fmt.Errorf("Dilithium3 v1 activation exchange: own acknowledgement failed identity verification")
+	}
+	colslected := map[uint32][]byte{ownSender: own}
 	// R76: size the buffer for the whole committee, not a fixed six. The legacy
 	// tdilithium3DKGActivationSinkCapacity of 6 is enough only for the fixed
 	// six-member committee. A burst that lands every member's distinct
@@ -164,11 +218,15 @@ func (n *Node) runTDilithium3ActivationExchange(
 					continue
 				}
 			}
-			// Dedup by content; a retransmitted packet is identical. Packets
-			// from another session are dropped above; an invalid same-session
-			// packet is rejected by the verifier at assembly time.
-			if _, exists := colslected[string(packet)]; !exists {
-				colslected[string(packet)] = packet
+			// Audit 2026-12-15: authenticate the packet against the session
+			// roster and count it by verified sender position only.
+			senderID, ok := verifyTDilithium3DKGActivationPacket(packet, session, share, verifier)
+			if !ok {
+				nodeLog.Debug("Dilithium3 v1 activation exchange: dropping unauthenticated activation packet")
+				continue
+			}
+			if _, exists := colslected[senderID]; !exists {
+				colslected[senderID] = packet
 			}
 		case <-ticker.C:
 			// If a gossip adoption committed the active share for this
@@ -192,15 +250,9 @@ func (n *Node) runTDilithium3ActivationExchange(
 			// window, so a stable N-1 means exactly one committee member's
 			// acknowledgement never reaches this node; name that id so a
 			// committee-change JOIN devnet stall pins down which peer is lost.
-			got := map[uint32]bool{}
-			for _, pkt := range colslected {
-				if env, derr := protocol.DecodeEnvelope(pkt); derr == nil {
-					got[env.SenderID] = true
-				}
-			}
 			var missing []string
 			for _, wantID := range session.Committee.Participants {
-				if !got[wantID] {
+				if _, ok := colslected[wantID]; !ok {
 					missing = append(missing, fmt.Sprintf("%d", wantID))
 				}
 			}

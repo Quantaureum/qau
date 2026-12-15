@@ -304,10 +304,11 @@ func triggerE2EFixture(t *testing.T) (*Node, []byte, p2p.PeerID, types.Address, 
 	const triggerE2EAttempt = uint64(1)
 	proposerPeer := p2p.PeerID("")
 	proposerAddr := types.Address{}
-	slot := uint64(64)
+	epochStartSlot := consensus.EpochStartSlot(triggerE2EActivationEpoch)
+	slot := epochStartSlot + 1 // epoch boundary slots keep the individual anchor carrier
 	var firstErr error
 	subsetMiss := 0
-	for ; slot < 64+128; slot++ {
+	for ; slot < epochStartSlot+consensus.SlotsPerEpoch; slot++ {
 		proposer, propErr := qpos.GetProposerForSlot(slot)
 		if propErr != nil || proposer == nil {
 			if firstErr == nil {
@@ -428,17 +429,20 @@ func TestTDilithium3ProposalTriggerHandlerEndToEnd(t *testing.T) {
 	// records); without it the fresh-sync bootstrap gates would refuse every
 	// start, which is the correct behavior for a key that is not on the chain.
 	node.recordTDilithium3CanonicalAnchor(triggerE2EActivationEpoch, groupKey)
+	var triggerRoot [32]byte
+	for i := range triggerRoot {
+		triggerRoot[i] = byte(0x60 + i)
+	}
+	bound := consensus.ComputeTSSCanonicalBinding(0, triggerE2EActivationEpoch, triggerSlot, proposerAddr, "block", triggerRoot[:])
 	capture := &triggerE2ELogBuffer{}
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(capture, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	bound := triggerTestBound()
-
 	// Phase A: an accepted attempt reaches the schedule and cleans up. The
 	// announced ordinal is 1 (see the fixture's subset scan above).
 	node.handleTDilithium3ProposalTrigger(p2p.PeerMessage{
 		From: proposerPeer, Type: p2p.MsgTypeTDilithium3ProposalTrigger,
-		Payload: tdilithium3ProposalTriggerPayload(triggerE2EActivationEpoch, triggerSlot, bound, 1),
+		Payload: tdilithium3ProposalTriggerPayload(triggerE2EActivationEpoch, triggerSlot, bound, 1, triggerRoot, 0),
 	})
 	if !waitFor(5*time.Second, func() bool {
 		present, attempt := runningTriggerAttempt(node, triggerSlot)
@@ -469,7 +473,7 @@ func TestTDilithium3ProposalTriggerHandlerEndToEnd(t *testing.T) {
 		t.Helper()
 		node.handleTDilithium3ProposalTrigger(p2p.PeerMessage{
 			From: proposerPeer, Type: p2p.MsgTypeTDilithium3ProposalTrigger,
-			Payload: tdilithium3ProposalTriggerPayload(triggerE2EActivationEpoch, triggerSlot, bound, attempt),
+			Payload: tdilithium3ProposalTriggerPayload(triggerE2EActivationEpoch, triggerSlot, bound, attempt, triggerRoot, 0),
 		})
 	}
 	// The ordinals advance: phase A's attempt-1 session consumed its journal
@@ -512,7 +516,10 @@ func TestTDilithium3ProposalTriggerHandlerEndToEnd(t *testing.T) {
 	consensus.ResetGenesisTimeForTesting()
 	defer consensus.ResetGenesisTimeForTesting()
 	futureSlot := uint64(0)
-	for candidate := triggerSlot + 1; candidate < triggerSlot+256; candidate++ {
+	for candidate := triggerSlot + 1; candidate < triggerSlot+256 && consensus.SlotToEpoch(candidate) == triggerE2EActivationEpoch; candidate++ {
+		if candidate%consensus.SlotsPerEpoch == 0 {
+			continue
+		}
 		if _, _, _, shareErr := node.tdilithium3ActiveShareIdentityCached(); shareErr != nil {
 			t.Fatalf("active share identity: %v", shareErr)
 		}
@@ -538,9 +545,10 @@ func TestTDilithium3ProposalTriggerHandlerEndToEnd(t *testing.T) {
 	if err := consensus.SetGenesisTime(genesis.Unix()); err != nil {
 		t.Skipf("genesis time frozen by a prior test; phase C skipped: %v", err)
 	}
+	futureBound := consensus.ComputeTSSCanonicalBinding(0, triggerE2EActivationEpoch, futureSlot, proposerAddr, "block", triggerRoot[:])
 	node.handleTDilithium3ProposalTrigger(p2p.PeerMessage{
 		From: proposerPeer, Type: p2p.MsgTypeTDilithium3ProposalTrigger,
-		Payload: tdilithium3ProposalTriggerPayload(triggerE2EActivationEpoch, futureSlot, bound, 1),
+		Payload: tdilithium3ProposalTriggerPayload(triggerE2EActivationEpoch, futureSlot, futureBound, 1, triggerRoot, 0),
 	})
 	if !waitFor(5*time.Second, func() bool { return registeredInboxCount(node) == 0 }) {
 		t.Fatalf("the refused future-slot trigger left %d inbox shells behind", registeredInboxCount(node))

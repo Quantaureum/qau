@@ -4947,6 +4947,35 @@ func (s *StateDB) ImportStorage(addr types.Address, key, value types.Hash) error
 	return s.db.Put(storageKey, value[:])
 }
 
+// VerifyImportedStorage verifies that the storage entries currently present
+// in the durable database for addr hash to the StorageRoot committed in the
+// account record (audit 2026-12-15). Snap sync imports storage after the
+// account-phase root check, so without this a pinned peer could write
+// arbitrary storage slots for requested accounts during the storage phase.
+func (s *StateDB) VerifyImportedStorage(addr types.Address) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	accountKey := append(accountPrefix, addr[:]...)
+	data, err := s.db.Get(accountKey)
+	if err != nil {
+		return fmt.Errorf("VerifyImportedStorage: account %x not found: %w", addr[:8], err)
+	}
+	acc, err := DecodeAccount(data)
+	if err != nil {
+		return fmt.Errorf("VerifyImportedStorage: decode account %x: %w", addr[:8], err)
+	}
+	root, err := s.computeStorageRoot(addr, nil)
+	if err != nil {
+		return fmt.Errorf("VerifyImportedStorage: compute storage root %x: %w", addr[:8], err)
+	}
+	if root != acc.StorageRoot {
+		return fmt.Errorf("VerifyImportedStorage: account %x storage root mismatch: computed=%x account=%x",
+			addr[:8], root[:8], acc.StorageRoot[:8])
+	}
+	return nil
+}
+
 // ImportCode imports contract bytecode.
 func (s *StateDB) ImportCode(codeHash types.Hash, code []byte) error {
 	s.mu.Lock()
