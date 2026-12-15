@@ -425,7 +425,13 @@ func (fp *FraudProver) verifyStateTransitionFraud(proof *FraudProof) error {
 		return ErrFraudProofInvalid
 	}
 
-	expectedRoot, _, err := fp.stateManager.SimulateBatch(proof.PreStateRoot, []*RollupTransaction{batchTx})
+	// Audit 2026-12-15: re-simulate the ENTIRE batch, not just the offending
+	// transaction. A batch can hold up to 500 txs; simulating a single tx
+	// against the batch's PreStateRoot yields a root that differs from the
+	// multi-tx PostStateRoot for every honest batch with >= 2 transactions,
+	// so any honest batch could be falsely challenged and frozen forever.
+	_ = batchTx // membership already proven by content hash above
+	expectedRoot, _, err := fp.stateManager.SimulateBatch(proof.PreStateRoot, batch.Transactions)
 	if err != nil {
 		return ErrFraudProofInvalid
 	}

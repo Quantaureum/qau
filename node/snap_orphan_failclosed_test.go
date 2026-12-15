@@ -29,6 +29,9 @@ func snapOrphan_stageSession(s *Syncer, peer p2p.PeerID) {
 	s.snapSyncing = true
 	s.snapServerChosen = true
 	s.snapServerPeer = peer
+	// Audit 2026-12-15: storage/bytecode handlers now require the active
+	// post-account data phase.
+	s.snapDataPhase = true
 	s.mu.Unlock()
 }
 

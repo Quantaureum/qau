@@ -2943,6 +2943,48 @@ func isLoopbackConn(conn net.Conn) bool {
 	return parsed != nil && parsed.IsLoopback()
 }
 
+// connAuthenticatedPeerIDs extracts the identity that completed the
+// post-quantum encrypted transport handshake for conn. Both the claimed
+// PeerID in performHandshake and the identity used for status routing must
+// match this transport-authenticated ID (audit 2026-12-15: previously any
+// peer could claim an arbitrary PeerID/QNR at the host layer while the
+// encrypted transport authenticated a different key, enabling PeerID/validator
+// impersonation via a challenge-signing relay).
+func connAuthenticatedPeerIDs(conn net.Conn) (localID, remoteID PeerID, ok bool) {
+	for conn != nil {
+		if ec, isEnc := conn.(*encryptedConn); isEnc {
+			return ec.localID, ec.remoteID, true
+		}
+		type netConner interface{ NetConn() net.Conn }
+		if nc, isTLS := conn.(netConner); isTLS {
+			conn = nc.NetConn()
+			continue
+		}
+		break
+	}
+	return "", "", false
+}
+
+// challengeDomain separates handshake challenge signatures from every other
+// Dilithium3 signing use (audit 2026-12-15: raw challenge signing was an
+// arbitrary-message signing oracle usable to forge QNRs).
+const challengeDomain = "QAU-P2P-CHALLENGEv1\x00"
+
+func challengeSignedMessage(verifierID, responderID PeerID, challenge []byte) []byte {
+	msg := make([]byte, 0, len(challengeDomain)+4+len(verifierID)+4+len(responderID)+4+len(challenge))
+	msg = append(msg, challengeDomain...)
+	appendLP := func(b []byte) {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(b))) // #nosec G115 -- small fixed PeerID/challenge lengths
+		msg = append(msg, l[:]...)
+		msg = append(msg, b...)
+	}
+	appendLP([]byte(verifierID))
+	appendLP([]byte(responderID))
+	appendLP(challenge)
+	return msg
+}
+
 // performHandshake performs the handshake with a peer
 // Implements bidirectional challenge-response protocol with replay attack protection
 func (h *Host) performHandshake(conn net.Conn, dir Direction) (PeerID, error) {
@@ -3005,6 +3047,18 @@ func (h *Host) performHandshake(conn net.Conn, dir Direction) (PeerID, error) {
 	}
 
 	peerID := PeerID(decoded.Payload[8:])
+
+	// Audit 2026-12-15: the host-layer PeerID must equal the identity that
+	// authenticated in the encrypted transport handshake. Without this any
+	// peer could claim a victim's PeerID/QNR and impersonate it.
+	if localID, remoteID, ok := connAuthenticatedPeerIDs(conn); ok {
+		if localID != "" && localID != h.id {
+			return "", fmt.Errorf("%w: transport local ID %s does not match host ID %s", ErrIdentityMismatch, localID, h.id)
+		}
+		if remoteID == "" || peerID != remoteID {
+			return "", fmt.Errorf("%w: claimed peer ID %s does not match encrypted transport identity %s", ErrIdentityMismatch, peerID, remoteID)
+		}
+	}
 
 	// CRITICAL SECURITY FIX: Verify ProofOfWork for Sybil resistance
 	// Exchange and verify PoW nonces after ID exchange
@@ -3377,8 +3431,8 @@ func (h *Host) sendAndReceiveChallenge(conn net.Conn, peerID PeerID) error {
 		return fmt.Errorf("unexpected message type: %d, expected challenge response", response.Type)
 	}
 
-	// Verify the peer's response against our challenge
-	if !verifyChallengeResponse(challenge, response.Payload, peerID) {
+	// Verify the peer's response against our challenge (bound to both IDs).
+	if !verifyChallengeResponse(challenge, response.Payload, peerID, h.id) {
 		return ErrInvalidSignature
 	}
 
@@ -3393,7 +3447,7 @@ func (h *Host) sendAndReceiveChallenge(conn net.Conn, peerID PeerID) error {
 	}
 
 	// audit-fix R3-L6: Send our response (Dilithium3 signature)
-	responseData := h.signChallenge(peerChallenge.Payload)
+	responseData := h.signChallenge(peerID, peerChallenge.Payload)
 	// audit-fix R3-L3: guard against nil if Dilithium3 signing fails.
 	if responseData == nil {
 		return fmt.Errorf("failed to sign challenge: signing returned nil")
@@ -3423,7 +3477,7 @@ func (h *Host) receiveAndRespondChallenge(conn net.Conn, peerID PeerID) error {
 	}
 
 	// audit-fix R3-L6: Send our response (Dilithium3 signature)
-	responseData := h.signChallenge(challenge.Payload)
+	responseData := h.signChallenge(peerID, challenge.Payload)
 	// audit-fix R3-L3: guard against nil if Dilithium3 signing fails.
 	if responseData == nil {
 		return fmt.Errorf("failed to sign challenge: signing returned nil")
@@ -3462,8 +3516,8 @@ func (h *Host) receiveAndRespondChallenge(conn net.Conn, peerID PeerID) error {
 		return fmt.Errorf("unexpected message type: %d, expected challenge response", response.Type)
 	}
 
-	// Verify the peer's response against our challenge
-	if !verifyChallengeResponse(ourChallenge, response.Payload, peerID) {
+	// Verify the peer's response against our challenge (bound to both IDs).
+	if !verifyChallengeResponse(ourChallenge, response.Payload, peerID, h.id) {
 		return ErrInvalidSignature
 	}
 
@@ -3474,8 +3528,14 @@ func (h *Host) receiveAndRespondChallenge(conn net.Conn, peerID PeerID) error {
 // audit-fix R2-H1: replaces HMAC scheme with Dilithium3 signature-based authentication.
 // Returns: signature (3293 bytes) || publicKey (1952 bytes)
 // The verifier can then check the signature and derive PeerID from the public key.
-func (h *Host) signChallenge(challenge []byte) []byte {
-	sig, err := crypto.Sign(h.nodeKeyPair.Private, challenge)
+func (h *Host) signChallenge(peerID PeerID, challenge []byte) []byte {
+	if len(challenge) != 32 {
+		return nil
+	}
+	// Responder signs message bound to (verifier=remote peer, responder=us):
+	// a relay cannot reuse this response for a different verifier/connection.
+	msg := challengeSignedMessage(peerID, h.id, challenge)
+	sig, err := crypto.Sign(h.nodeKeyPair.Private, msg)
 	if err != nil {
 		return nil
 	}
@@ -3492,7 +3552,10 @@ func (h *Host) signChallenge(challenge []byte) []byte {
 // audit-fix R2-H1: replaces the no-op HMAC length check with real cryptographic
 // verification. The peer must possess the Dilithium3 private key corresponding
 // to its claimed identity.
-func verifyChallengeResponse(challenge, response []byte, peerID PeerID) bool {
+func verifyChallengeResponse(challenge, response []byte, peerID, verifierID PeerID) bool {
+	if len(challenge) != 32 {
+		return false
+	}
 	// Response format: signature (3293 bytes) || publicKey (1952 bytes)
 	expectedLen := crypto.Dilithium3SignatureSize + crypto.Dilithium3PublicKeySize
 	if len(response) != expectedLen {
@@ -3508,8 +3571,9 @@ func verifyChallengeResponse(challenge, response []byte, peerID PeerID) bool {
 		return false
 	}
 
-	// Verify the signature over the challenge
-	if !crypto.Verify(pubKey, challenge, sig) {
+	// Verify the signature over the domain-separated, identity-bound challenge.
+	msg := challengeSignedMessage(verifierID, peerID, challenge)
+	if !crypto.Verify(pubKey, msg, sig) {
 		return false
 	}
 
@@ -4395,18 +4459,20 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 						// bogus Timestamp/SessionNonce to defeat the freshness
 						// + replay checks below.
 						signedPayload := basePayload
-						if status.Timestamp > 0 || status.SessionNonce != ([16]byte{}) {
+						if status.Timestamp > 0 || status.SessionNonce != ([16]byte{}) || status.SenderPeerID != "" {
 							// Find the offset of the V2 extension's value bytes
 							// (Timestamp||SessionNonce) by skipping the length-
-							// prefixed pk and sig blocks. We mirror
-							// DecodeStatusMessage's offset bookkeeping so the
-							// signed range exactly matches what the V2 sender
-							// signed: base[:104] || Timestamp[8] || Nonce[16].
-							extStart, ok := findV2ExtensionValueOffset(msg.Payload)
+							// prefixed pk and sig blocks. V4 appends the 64-byte
+							// SenderPeerID after Timestamp+Nonce+ForkID and
+							// includes it in the signed domain.
+							extStart, extLen, ok := statusExtensionBounds(msg.Payload)
 							if ok && extStart+24 <= len(msg.Payload) {
-								extended := make([]byte, 0, 104+24)
+								extended := make([]byte, 0, 104+24+64)
 								extended = append(extended, basePayload...)
 								extended = append(extended, msg.Payload[extStart:extStart+24]...)
+								if status.SenderPeerID != "" && extLen > 56 && extStart+extLen <= len(msg.Payload) {
+									extended = append(extended, msg.Payload[extStart+56:extStart+extLen]...)
+								}
 								signedPayload = extended
 							}
 						}
@@ -4422,6 +4488,19 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 						// the signing key exactly like stake/unstake bindings.
 						if verified && pubKey.Address() != status.ValidatorAddress {
 							verified = false
+						}
+						// Audit 2026-12-15: bind the signed status to the
+						// sending transport PeerID. A relayed valid status
+						// carries the original sender's PeerID in its signed
+						// V4 domain and can no longer register the relayer.
+						if verified && status.Timestamp > 0 {
+							if status.SenderPeerID == "" {
+								verified = false
+								hostLog.Warnf("R38-P2-01 V4: signed status without SenderPeerID rejected (validator %x peer %s)", status.ValidatorAddress[:4], msg.From)
+							} else if status.SenderPeerID != string(msg.From) {
+								verified = false
+								hostLog.Warnf("R38-P2-01 V4: status SenderPeerID %s does not match transport peer %s (validator %x)", status.SenderPeerID, msg.From, status.ValidatorAddress[:4])
+							}
 						}
 						// R38-P2-01 DEEP FIX (Protocol V2, 2026-08-02):
 						// Active-set membership verification. When an
@@ -6616,37 +6695,44 @@ func (h *Host) EnableSessionNoncePersistence(path string) error {
 // signed range we construct in the status handler EXACTLY matches what the
 // V2 sender signed (base[:104] || Timestamp || SessionNonce).
 func findV2ExtensionValueOffset(payload []byte) (int, bool) {
+	off, _, ok := statusExtensionBounds(payload)
+	return off, ok
+}
+
+// statusExtensionBounds returns the start offset and declared length of the
+// status extension block (Timestamp||SessionNonce||[ForkID]||[SenderPeerID]).
+func statusExtensionBounds(payload []byte) (int, int, bool) {
 	if len(payload) < 104 {
-		return 0, false
+		return 0, 0, false
 	}
 	offset := 104
 	if len(payload) < offset+4 {
-		return 0, false
+		return 0, 0, false
 	}
 	pkLen := int(binary.BigEndian.Uint32(payload[offset : offset+4]))
 	offset += 4
-	if len(payload) < offset+pkLen {
-		return 0, false
+	if pkLen < 0 || len(payload) < offset+pkLen {
+		return 0, 0, false
 	}
 	offset += pkLen
 	if len(payload) < offset+4 {
-		return 0, false
+		return 0, 0, false
 	}
 	sigLen := int(binary.BigEndian.Uint32(payload[offset : offset+4]))
 	offset += 4
-	if len(payload) < offset+sigLen {
-		return 0, false
+	if sigLen < 0 || len(payload) < offset+sigLen {
+		return 0, 0, false
 	}
 	offset += sigLen
 	if len(payload) < offset+4 {
-		return 0, false
+		return 0, 0, false
 	}
 	extLen := int(binary.BigEndian.Uint32(payload[offset : offset+4]))
 	offset += 4
 	if extLen < 24 || len(payload) < offset+24 {
-		return 0, false
+		return 0, 0, false
 	}
-	return offset, true
+	return offset, extLen, true
 }
 
 // MaxValidatorPeerEntries bounds the size of validatorPeerMap.

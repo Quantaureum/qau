@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"syscall"
@@ -50,6 +51,13 @@ Use --skip-verify only for development/testing (NOT for production).`,
 
 			vm := visor.NewVersionManager()
 
+			// Read the staging binary once and verify/install the same bytes
+			// (audit 2026-12-15: removes verify-then-reread TOCTOU window).
+			binaryData, err := os.ReadFile(upgradeBinary)
+			if err != nil {
+				return fmt.Errorf("failed to read binary: %w", err)
+			}
+
 			// Step 1: Verify signature (unless skipped)
 			if !upgradeSkipVerify {
 				if upgradePublicKey == "" {
@@ -57,12 +65,13 @@ Use --skip-verify only for development/testing (NOT for production).`,
 				}
 
 				sigPath := upgradeBinary + ".sig"
-				if _, err := os.Stat(sigPath); err != nil {
-					return fmt.Errorf("signature file not found at %s: %w", sigPath, err)
+				sigData, sigErr := os.ReadFile(sigPath)
+				if sigErr != nil {
+					return fmt.Errorf("signature file not found at %s: %w", sigPath, sigErr)
 				}
 
 				fmt.Println("[visor] verifying Dilithium3 signature...")
-				if err := visor.VerifyBinary(upgradeBinary, sigPath, upgradePublicKey); err != nil {
+				if err := visor.VerifyBinaryData(binaryData, sigData, upgradePublicKey); err != nil {
 					return fmt.Errorf("SIGNATURE VERIFICATION FAILED: %w\n\nThis binary may be tampered or corrupted. DO NOT proceed with upgrade.", err)
 				}
 				fmt.Println("[visor] signature verified successfully")
@@ -71,15 +80,12 @@ Use --skip-verify only for development/testing (NOT for production).`,
 			}
 
 			// Step 2: Compute binary hash for integrity check
-			binaryHash, err := visor.ComputeBinaryHash(upgradeBinary)
-			if err != nil {
-				return fmt.Errorf("failed to compute binary hash: %w", err)
-			}
-			fmt.Printf("[visor] binary SHA-256: %s\n", binaryHash)
+			binaryHash := sha256.Sum256(binaryData)
+			fmt.Printf("[visor] binary SHA-256: %x\n", binaryHash)
 
-			// Step 3: Install new version
+			// Step 3: Install the exact verified bytes (no second read).
 			fmt.Printf("[visor] installing version %s...\n", upgradeVersion)
-			if err := vm.Install(upgradeVersion, upgradeBinary, upgradeGitCommit, upgradeBuildTime); err != nil {
+			if err := vm.InstallBytes(upgradeVersion, binaryData, upgradeGitCommit, upgradeBuildTime); err != nil {
 				return fmt.Errorf("failed to install version: %w", err)
 			}
 			fmt.Printf("[visor] version %s installed to %s/%s/\n", upgradeVersion, visor.VersionsDir, upgradeVersion)

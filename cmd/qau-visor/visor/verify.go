@@ -37,7 +37,13 @@ func VerifyBinary(binaryPath string, signaturePath string, publicKeyHex string) 
 	if err != nil {
 		return fmt.Errorf("failed to read signature: %w", err)
 	}
+	return VerifyBinaryData(binaryData, sigData, publicKeyHex)
+}
 
+// VerifyBinaryData verifies a Dilithium3 signature over already-read binary
+// bytes (audit 2026-12-15: lets the caller verify and install the exact same
+// bytes, removing the verify-then-reread TOCTOU window).
+func VerifyBinaryData(binaryData []byte, sigData []byte, publicKeyHex string) error {
 	if len(sigData) != mode3.SignatureSize {
 		return fmt.Errorf("invalid signature size: got %d, expected %d",
 			len(sigData), mode3.SignatureSize)

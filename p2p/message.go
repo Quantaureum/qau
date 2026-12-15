@@ -367,6 +367,15 @@ type StatusMessage struct {
 	// grant any privilege by itself (height acceptance is still gated by
 	// NetworkID + GenesisHash + block-hash validation).
 	ForkID [32]byte
+
+	// SenderPeerID (Protocol V4, audit 2026-12-15): the broadcasting node's
+	// transport-authenticated P2P PeerID (64 hex chars). It is appended to the
+	// V4 extension block (extLen=120) and included in the signed domain
+	// (base[:104] || Timestamp || SessionNonce || SenderPeerID), binding the
+	// validator status to the connection that sent it. Without this a peer
+	// could relay a fresh validator status from its own connection and
+	// hijack the validator→PeerID routing table.
+	SenderPeerID string
 }
 
 // PeerMessage wraps a payload with the sender's PeerID.
@@ -944,14 +953,18 @@ func EncodeStatusMessage(status *StatusMessage) []byte {
 	// bytes — see VerifyStatusSignature in host.go).
 	hasV2Ext := status.Timestamp > 0 || status.SessionNonce != ([16]byte{})
 	hasForkID := status.ForkID != ([32]byte{})
-	if hasV2Ext || hasForkID {
+	if hasV2Ext || hasForkID || len(status.SenderPeerID) > 0 {
 		// V3 extension block (2026-08-13): length-prefixed trailer carrying
 		// Timestamp(8) + SessionNonce(16) [+ ForkID(32)]. extLen==24 is the
 		// legacy V2 form; extLen==56 is the V3 form with fork id. Legacy
 		// decoders stop at the signature and ignore this block entirely.
+		hasSenderID := len(status.SenderPeerID) > 0
 		extLen := 24
 		if hasForkID {
 			extLen = 56
+		}
+		if hasSenderID {
+			extLen = 56 + len(status.SenderPeerID)
 		}
 		extLenBuf := make([]byte, 4)
 		binary.BigEndian.PutUint32(extLenBuf, uint32(extLen))
@@ -960,8 +973,11 @@ func EncodeStatusMessage(status *StatusMessage) []byte {
 		data = append(data, extLenBuf...)
 		data = append(data, ts...)
 		data = append(data, status.SessionNonce[:]...)
-		if hasForkID {
+		if hasForkID || hasSenderID {
 			data = append(data, status.ForkID[:]...)
+		}
+		if hasSenderID {
+			data = append(data, []byte(status.SenderPeerID)...)
 		}
 	}
 	return data
@@ -1031,6 +1047,9 @@ func DecodeStatusMessage(data []byte) (*StatusMessage, error) {
 						copy(status.SessionNonce[:], data[offset+8:offset+24])
 						if extLen >= 56 && len(data) >= offset+56 {
 							copy(status.ForkID[:], data[offset+24:offset+56])
+						}
+						if extLen > 56 && len(data) >= offset+extLen {
+							status.SenderPeerID = string(data[offset+56 : offset+extLen])
 						}
 					}
 				}

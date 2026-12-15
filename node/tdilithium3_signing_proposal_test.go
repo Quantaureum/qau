@@ -323,7 +323,7 @@ func TestTDilithium3ProposalSessionIsolatedFromSeal(t *testing.T) {
 	// signer derives from it lands on the SAME proposal session id -- the
 	// wire carries everything the session needs and nothing that would
 	// derail it into a foreign session.
-	wire := tdilithium3ProposalTriggerPayload(epoch, slot, bound, 0)
+	wire := tdilithium3ProposalTriggerPayload(epoch, slot, bound, 0, [32]byte{1}, 1669)
 	wireEpoch, wireSlot, wireBound, wireAttempt, ok := tdilithium3ProposalTriggerParse(wire)
 	if !ok || wireEpoch != epoch || wireSlot != slot || wireBound != bound || wireAttempt != 0 {
 		t.Fatalf("trigger payload round trip broken: ok=%v", ok)

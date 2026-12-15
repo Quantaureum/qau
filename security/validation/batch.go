@@ -67,6 +67,10 @@ type BatchValidator struct {
 
 	// Public key provider for signature verification
 	keyProvider PublicKeyProvider
+
+	// chainID binds signature verification to the expected chain when set
+	// (audit 2026-12-15: verifySignature hardcoded NewDefaultValidator(0)).
+	chainID uint64
 }
 
 // NewBatchValidator creates a new BatchValidator with default settings.
@@ -78,6 +82,21 @@ func NewBatchValidator(keyProvider PublicKeyProvider) *BatchValidator {
 		maxGasLimit: MaxBatchGasLimit,
 		keyProvider: keyProvider,
 	}
+}
+
+// NewBatchValidatorWithChainID creates a validator bound to a chain ID so
+// cross-chain signatures are rejected during ValidateTx.
+func NewBatchValidatorWithChainID(keyProvider PublicKeyProvider, chainID uint64) *BatchValidator {
+	bv := NewBatchValidator(keyProvider)
+	bv.chainID = chainID
+	return bv
+}
+
+// SetChainID sets the expected chain ID for signature verification.
+func (bv *BatchValidator) SetChainID(chainID uint64) {
+	bv.mu.Lock()
+	defer bv.mu.Unlock()
+	bv.chainID = chainID
 }
 
 // NewBatchValidatorWithConfig creates a new BatchValidator with custom configuration.
@@ -243,7 +262,10 @@ func (bv *BatchValidator) verifySignature(tx *encoding.Transaction) bool {
 	}
 
 	// Use DefaultValidator for unified verification
-	validator := encoding.NewDefaultValidator(0) // 0 = skip chain ID validation
+	bv.mu.RLock()
+	chainID := bv.chainID
+	bv.mu.RUnlock()
+	validator := encoding.NewDefaultValidator(chainID)
 	err := validator.ValidateTx(tx)
 	valid := err == nil
 
@@ -352,6 +374,13 @@ func (bv *BatchValidator) ValidateWithState(txs []*encoding.Transaction, state B
 	// First validate signatures in batch
 	sigResults := bv.ValidateSignatures(txs)
 
+	// Audit 2026-12-15: enforce sequential exact nonces and cumulative
+	// per-sender balance deduct across the batch (multiple full-balance
+	// transfers from one sender previously all validated against the same
+	// unchanged state balance).
+	expectedNonce := make(map[types.Address]uint64)
+	remainingBalance := make(map[types.Address]*big.Int)
+
 	// Then validate each transaction with state
 	for i, tx := range txs {
 		if tx == nil {
@@ -379,20 +408,27 @@ func (bv *BatchValidator) ValidateWithState(txs []*encoding.Transaction, state B
 			continue
 		}
 
-		// Validate nonce
-		accountNonce := state.GetNonce(tx.From)
-		if tx.Nonce < accountNonce {
+		// Validate nonce: must equal the next expected nonce exactly.
+		nonce, seen := expectedNonce[tx.From]
+		if !seen {
+			nonce = state.GetNonce(tx.From)
+		}
+		if tx.Nonce != nonce {
 			result.Error = ErrNonceNotContinuous
 			results[i] = result
 			continue
 		}
 
-		// Validate balance
-		balance := state.GetBalance(tx.From)
-		// SEC-VAL-01 FIX: treat a nil balance (unknown account) as zero; the old
-		// balance.Cmp(cost) nil-dereferenced and panicked for such accounts.
-		if balance == nil {
-			balance = big.NewInt(0)
+		// Validate balance against the remaining batch balance.
+		balance, seen := remainingBalance[tx.From]
+		if !seen {
+			balance = state.GetBalance(tx.From)
+			// SEC-VAL-01 FIX: treat a nil balance (unknown account) as zero.
+			if balance == nil {
+				balance = big.NewInt(0)
+			} else {
+				balance = new(big.Int).Set(balance)
+			}
 		}
 		cost := bv.calculateTxCost(tx)
 		if balance.Cmp(cost) < 0 {
@@ -400,6 +436,8 @@ func (bv *BatchValidator) ValidateWithState(txs []*encoding.Transaction, state B
 			results[i] = result
 			continue
 		}
+		remainingBalance[tx.From] = new(big.Int).Sub(balance, cost)
+		expectedNonce[tx.From] = nonce + 1
 
 		result.Valid = true
 		result.GasUsed = tx.GasLimit

@@ -13,6 +13,7 @@ package economics
 // left to the voters to decide during the voting period.
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -372,6 +373,12 @@ type Proposal struct {
 	Status ProposalStatus
 	// StartHeight is the block height when voting started
 	StartHeight uint64
+
+	// StakeSnapshot is the per-voter stake snapshot taken at proposal
+	// creation time (audit 2026-12-15), keyed by lowercase hex address.
+	// Vote() uses this instead of the live stake querier so stake added
+	// after the proposal can never count and the snapshot survives restarts.
+	StakeSnapshot map[string]string `json:"stakeSnapshot,omitempty"`
 	// EndHeight is the block height when voting ends
 	EndHeight uint64
 	// YesVotes is the total yes voting power
@@ -492,6 +499,14 @@ type StakeSnapshotQuerier interface {
 // integration adapts StakingManager.GetTotalStaked). The returned value
 // must reflect the staking state at the current block; error or nil or
 // negative → fail-closed (proposal creation / finalization is rejected).
+// StakeSnapshotProvider is an optional capability of StakeQuerier that
+// returns a snapshot of every account's current stake at proposal creation
+// time. Governance persists the snapshot on the proposal so Vote() remains
+// bound to creation-time stake even across node restarts.
+type StakeSnapshotProvider interface {
+	StakeSnapshotAtHeight(height uint64) (map[types.Address]*big.Int, error)
+}
+
 type TotalStakeQuerier interface {
 	// GetTotalStaked returns the total amount of QAU currently staked
 	// across all accounts (atomic units).
@@ -621,6 +636,11 @@ type GovernanceManager struct {
 	proposals map[uint64]*Proposal
 
 	votes map[uint64]map[types.Address]*Vote
+
+	// voteHistoryUnknown marks proposals loaded from a legacy state file
+	// whose tallies are non-zero but individual vote records were not
+	// persisted (audit 2026-12-15). Vote() refuses further votes on them.
+	voteHistoryUnknown map[uint64]bool
 
 	nextProposalID uint64
 
@@ -1640,21 +1660,40 @@ func (gm *GovernanceManager) CreateProposal(
 		}
 	}
 
+	// Audit 2026-12-15: snapshot every account's creation-time stake into the
+	// proposal so later stake changes (stake -> vote -> unstake) can never
+	// enlarge voting power and the snapshot survives restarts.
+	var stakeSnapshot map[string]string
+	if provider, ok := gm.stakeQuerier.(StakeSnapshotProvider); ok {
+		snap, snapErr := provider.StakeSnapshotAtHeight(currentHeight)
+		if snapErr != nil {
+			return nil, fmt.Errorf("failed to snapshot stakes for proposal: %w", snapErr)
+		}
+		stakeSnapshot = make(map[string]string, len(snap))
+		for addr, amt := range snap {
+			val := "0"
+			if amt != nil {
+				val = amt.String()
+			}
+			stakeSnapshot[fmt.Sprintf("%x", addr[:])] = val
+		}
+	}
 	proposal := &Proposal{
-		ID:           gm.nextProposalID,
-		Type:         proposalType,
-		Proposer:     proposer,
-		Title:        title,
-		Description:  description,
-		Changes:      changes,
-		Status:       ProposalStatusActive,
-		StartHeight:  currentHeight,
-		EndHeight:    currentHeight + votingPeriod,
-		YesVotes:     big.NewInt(0),
-		NoVotes:      big.NewInt(0),
-		AbstainVotes: big.NewInt(0),
-		Deposit:      new(big.Int).Set(deposit),
-		CreatedAt:    createdAt,
+		ID:            gm.nextProposalID,
+		Type:          proposalType,
+		Proposer:      proposer,
+		Title:         title,
+		Description:   description,
+		Changes:       changes,
+		Status:        ProposalStatusActive,
+		StartHeight:   currentHeight,
+		StakeSnapshot: stakeSnapshot,
+		EndHeight:     currentHeight + votingPeriod,
+		YesVotes:      big.NewInt(0),
+		NoVotes:       big.NewInt(0),
+		AbstainVotes:  big.NewInt(0),
+		Deposit:       new(big.Int).Set(deposit),
+		CreatedAt:     createdAt,
 		// R41-L3ECON-05: record the proposer's nonce on-chain so the
 		// counter survives node restart and yields a forensic audit trail.
 		ProposerNonce: proposerNonce,
@@ -1780,6 +1819,9 @@ func (gm *GovernanceManager) Vote(
 	if _, voted := gm.votes[proposalID][voter]; voted {
 		return ErrAlreadyVoted
 	}
+	if gm.voteHistoryUnknown[proposalID] {
+		return fmt.Errorf("%w: vote history for proposal %d predates persisted vote records; refusing further votes", ErrAlreadyVoted, proposalID)
+	}
 
 	if votePower == nil || votePower.Sign() <= 0 {
 		return ErrInsufficientVotePower
@@ -1812,15 +1854,32 @@ func (gm *GovernanceManager) Vote(
 			gm.stakeQuerier, voter, proposalID)
 		return fmt.Errorf("%w: stake querier does not implement StakeSnapshotQuerier (required since R35-P0-14 to prevent stake-vote-unstake attack)", ErrInsufficientVotePower)
 	}
-	actualStake, err := snapshotQuerier.GetStakeAmountAtHeight(voter, proposal.StartHeight)
-	if err != nil {
-		// Fail-closed: if we cannot retrieve the historical stake,
-		// reject the vote. This prevents an attacker from bypassing
-		// validation by causing a snapshot-query error.
-		return fmt.Errorf("%w: failed to query stake snapshot at height %d: %v", ErrInsufficientVotePower, proposal.StartHeight, err)
-	}
-	if err != nil || actualStake == nil {
-		return ErrInsufficientVotePower
+	var actualStake *big.Int
+	if proposal.StakeSnapshot != nil {
+		// Creation-time snapshot persisted with the proposal.
+		key := fmt.Sprintf("%x", voter[:])
+		raw := proposal.StakeSnapshot[key]
+		if raw == "" {
+			actualStake = big.NewInt(0)
+		} else {
+			parsed, pok := new(big.Int).SetString(raw, 10)
+			if !pok || parsed.Sign() < 0 {
+				return fmt.Errorf("%w: invalid stake snapshot value for voter", ErrInsufficientVotePower)
+			}
+			actualStake = parsed
+		}
+	} else {
+		var err error
+		actualStake, err = snapshotQuerier.GetStakeAmountAtHeight(voter, proposal.StartHeight)
+		if err != nil {
+			// Fail-closed: if we cannot retrieve the historical stake,
+			// reject the vote. This prevents an attacker from bypassing
+			// validation by causing a snapshot-query error.
+			return fmt.Errorf("%w: failed to query stake snapshot at height %d: %v", ErrInsufficientVotePower, proposal.StartHeight, err)
+		}
+		if actualStake == nil {
+			return ErrInsufficientVotePower
+		}
 	}
 	// Clamp votePower to actual stake (don't allow claiming more than staked)
 	// audit-fix MED-6: record vote power adjustment for audit trail
@@ -2398,6 +2457,7 @@ func (gm *GovernanceManager) saveUnlocked() error {
 		Parameters:     params,
 		NextProposalID: gm.nextProposalID,
 		ProposerNonces: proposerNonces,
+		Votes:          gm.collectVotesLocked(),
 	}
 
 	data, err := json.MarshalIndent(state, "", "  ")
@@ -2527,10 +2587,22 @@ func (gm *GovernanceManager) verifyProposalSignatureLocked(
 }
 
 // governanceState is the serializable state for persistence.
+// persistedVote is the JSON form of one Vote record. Audit 2026-12-15:
+// votes were previously not persisted at all, so a restart during an active
+// proposal reset gm.votes and let every voter vote again with the same stake.
+type persistedVote struct {
+	ProposalID uint64     `json:"proposalId"`
+	Voter      string     `json:"voter"`
+	Option     VoteOption `json:"option"`
+	VotePower  *big.Int   `json:"votePower"`
+	Height     uint64     `json:"height"`
+}
+
 type governanceState struct {
 	Proposals      []*Proposal       `json:"proposals"`
 	Parameters     map[string]string `json:"parameters"`
 	NextProposalID uint64            `json:"nextProposalId"`
+	Votes          []persistedVote   `json:"votes,omitempty"`
 	// R41-L3ECON-05 (2026-08-03): persist the per-proposer on-chain nonce
 	// counter so the strict-monotonic check (CreateProposal) survives
 	// node restart. Without this, a node restart would reset the
@@ -2540,6 +2612,42 @@ type governanceState struct {
 	// rebuilds an empty map (so the first proposal from any proposer
 	// must use nonce >= 1).
 	ProposerNonces map[string]uint64 `json:"proposerNonces,omitempty"`
+}
+
+// collectVotesLocked serializes gm.votes for persistence. Caller must hold
+// gm.mu (read or write).
+func (gm *GovernanceManager) collectVotesLocked() []persistedVote {
+	out := make([]persistedVote, 0)
+	ids := make([]uint64, 0, len(gm.votes))
+	for id := range gm.votes {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		voters := make([]types.Address, 0, len(gm.votes[id]))
+		for voter := range gm.votes[id] {
+			voters = append(voters, voter)
+		}
+		sort.Slice(voters, func(i, j int) bool { return bytes.Compare(voters[i][:], voters[j][:]) < 0 })
+		for _, voter := range voters {
+			v := gm.votes[id][voter]
+			if v == nil {
+				continue
+			}
+			power := new(big.Int)
+			if v.VotePower != nil {
+				power = new(big.Int).Set(v.VotePower)
+			}
+			out = append(out, persistedVote{
+				ProposalID: id,
+				Voter:      fmt.Sprintf("%x", voter[:]),
+				Option:     v.Option,
+				VotePower:  power,
+				Height:     v.Height,
+			})
+		}
+	}
+	return out
 }
 
 // Save persists governance state to disk.
@@ -2574,6 +2682,7 @@ func (gm *GovernanceManager) Save() error {
 		Parameters:     params,
 		NextProposalID: gm.nextProposalID,
 		ProposerNonces: proposerNonces,
+		Votes:          gm.collectVotesLocked(),
 	}
 
 	data, err := json.MarshalIndent(state, "", "  ")
@@ -2612,8 +2721,10 @@ func (gm *GovernanceManager) Load() error {
 		return fmt.Errorf("failed to unmarshal governance state: %w", err)
 	}
 
-	// Restore proposals
+	// Restore proposals. Audit 2026-12-15: rebuild voteHistoryUnknown from
+	// scratch so stale flags from a previous Load cannot survive.
 	gm.proposals = make(map[uint64]*Proposal)
+	gm.voteHistoryUnknown = make(map[uint64]bool)
 	for _, p := range state.Proposals {
 		// Restore nil big.Ints
 		if p.YesVotes == nil {
@@ -2667,12 +2778,47 @@ func (gm *GovernanceManager) Load() error {
 		}
 	}
 
-	// Rebuild votes map (votes are stored within proposals, not separately in JSON)
-	// Note: votes map is rebuilt empty — historical vote records are not persisted
-	// to keep the state file small. Vote counts are preserved in the Proposal fields.
+	// Rebuild votes map from persisted Vote records. Legacy files without
+	// persisted votes but with non-zero tallies cannot reconstruct who voted
+	// (audit 2026-12-15): mark those proposals so no further votes are
+	// accepted, preventing a double vote after upgrade.
 	gm.votes = make(map[uint64]map[types.Address]*Vote)
 	for id := range gm.proposals {
 		gm.votes[id] = make(map[types.Address]*Vote)
+	}
+	for _, pv := range state.Votes {
+		if _, exists := gm.proposals[pv.ProposalID]; !exists {
+			continue
+		}
+		voterBytes, derr := hex.DecodeString(pv.Voter)
+		if derr != nil || len(voterBytes) != 20 {
+			log.Printf("governance: load: skipping malformed vote voter %q for proposal %d", pv.Voter, pv.ProposalID)
+			continue
+		}
+		var voter types.Address
+		copy(voter[:], voterBytes)
+		power := pv.VotePower
+		if power == nil {
+			power = big.NewInt(0)
+		}
+		gm.votes[pv.ProposalID][voter] = &Vote{
+			ProposalID: pv.ProposalID,
+			Voter:      voter,
+			Option:     pv.Option,
+			VotePower:  new(big.Int).Set(power),
+			Height:     pv.Height,
+		}
+	}
+	for id, p := range gm.proposals {
+		anyTally := (p.YesVotes != nil && p.YesVotes.Sign() > 0) ||
+			(p.NoVotes != nil && p.NoVotes.Sign() > 0) ||
+			(p.AbstainVotes != nil && p.AbstainVotes.Sign() > 0)
+		if anyTally && len(gm.votes[id]) == 0 {
+			if gm.voteHistoryUnknown == nil {
+				gm.voteHistoryUnknown = make(map[uint64]bool)
+			}
+			gm.voteHistoryUnknown[id] = true
+		}
 	}
 
 	return nil

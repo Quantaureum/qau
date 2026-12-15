@@ -210,7 +210,21 @@ func (n *Node) reloadRPCRateLimits(old, newCfg *Config) {
 		nodeLog.Debug("Hot-reload: rate limiter not active, skipping RPC rate-limit update")
 		return
 	}
-	rl.UpdateConfig(buildRateLimitConfig(newCfg))
+	// Audit 2026-12-15: buildRateLimitConfig starts from the rpc defaults and
+	// never populated TrustedProxies, so every reload wiped the limiter's
+	// trusted-proxy list and collapsed all proxied clients onto the proxy IP.
+	// Carry the resolved list across (falling back to the previous config if
+	// the new list is malformed).
+	rlCfg := buildRateLimitConfig(newCfg)
+	if proxies, pErr := resolveRPCTrustedProxies(newCfg.RPCTrustedProxies, os.Getenv(rpcTrustedProxiesEnv)); pErr == nil {
+		rlCfg.TrustedProxies = proxies
+	} else {
+		nodeLog.Warn("Hot-reload: invalid rpcTrustedProxies (%v) — keeping previous trusted-proxy list", pErr)
+		if oldProxies, oErr := resolveRPCTrustedProxies(old.RPCTrustedProxies, os.Getenv(rpcTrustedProxiesEnv)); oErr == nil {
+			rlCfg.TrustedProxies = oldProxies
+		}
+	}
+	rl.UpdateConfig(rlCfg)
 	nodeLog.Info("Hot-reload: RPC rate limits updated (requestsPerSecond=%d, perIpRequestsPerSecond=%d, burst=%d, violationsBeforeBan=%d, banDuration=%ds, exemptIPs=%v, maxConcurrentRequests=%d, requestTimeout=%ds)",
 		newCfg.RequestsPerSecond, newCfg.PerIPRequestsPerSecond, newCfg.RateLimitBurstSize,
 		newCfg.RateLimitViolationsBeforeBan, newCfg.RateLimitBanDurationSeconds,

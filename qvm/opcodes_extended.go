@@ -7,6 +7,8 @@ import (
 	"math"
 	"math/big"
 
+	"github.com/quantaureum/qau/qvm/precompiled"
+
 	"github.com/quantaureum/qau/qvm/secp256k1"
 	"golang.org/x/crypto/sha3"
 )
@@ -892,9 +894,14 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	// read-only flag instead of a hardcoded false. AUTHCALL inside a
 	// STATICCALL chain runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, effectiveCaller, env.ctx.Origin, value, precompiled.CallKindCall); executed {
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
+		} else {
+			// R4-08 follow-up (audit 2026-12-15): successful precompile AUTHCALL
+			// frame keeps its writes — release its journal entry like opCall
+			// and opCallCode.
+			releaseFrame(env.stateDB, snapshot)
 		}
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		return err

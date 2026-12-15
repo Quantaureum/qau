@@ -8,6 +8,7 @@ import (
 
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	"github.com/quantaureum/qau/sdks/go-sdk/common"
+	"golang.org/x/crypto/sha3"
 )
 
 // TxLike is an interface for transaction-like types that can be signed.
@@ -74,12 +75,22 @@ func (a *Account) SignTransactionGeneric(tx any, chainID *big.Int) (any, error) 
 		signedTx = tx
 	}
 
-	// Get the transaction hash for signing (with EIP-155 replay protection)
-	txHash := txLike.RLPEncodeForSigning(chainID)
+	// Fill node-required protobuf signer fields on the copy.
+	if prep, ok := txLike.(interface {
+		PrepareForSigning(common.Address, []byte, uint64)
+	}); ok {
+		prep.PrepareForSigning(a.Address(), a.PublicKeyBytes(), chainID.Uint64())
+	}
+
+	// Node signing digest: SHA3-256("Quantaureum Transaction v1\x00" || proto
+	// without signature/public key). Audit 2026-12-15: previously this signed
+	// raw EIP-155 RLP bytes, which the node rejects.
+	preimage := txLike.RLPEncodeForSigning(chainID)
+	txHash := sha3.Sum256(preimage)
 
 	// Sign with Dilithium3 (produces 3293 bytes)
 	signature := make([]byte, SignatureSize)
-	mode3.SignTo(a.privateKey, txHash, signature)
+	mode3.SignTo(a.privateKey, txHash[:], signature)
 
 	// AUDIT 2026-07-12 KEYS-11 FIX: Store the raw signature bytes directly
 	// when the transaction type supports it. This preserves the exact 3293-

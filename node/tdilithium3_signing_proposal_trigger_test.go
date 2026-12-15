@@ -34,7 +34,7 @@ import (
 const triggerTestEpoch = uint64(10)
 
 // triggerTestSlot is the slot the trigger tests announce.
-const triggerTestSlot = uint64(100)
+const triggerTestSlot = uint64(325) // epoch 10 (324..351)
 
 // triggerTestBound is a distinguishable non-zero binding fixture.
 func triggerTestBound() [32]byte {
@@ -43,6 +43,18 @@ func triggerTestBound() [32]byte {
 		bound[i] = byte(0x40 + i)
 	}
 	return bound
+}
+
+// triggerTestValidPayload builds a trigger payload whose canonical binding
+// matches the given proposer address (chainID 0 because bare test nodes carry
+// no chain ID; production nodes verify chainID against n.chainID).
+func triggerTestValidPayload(epoch, slot uint64, proposer types.Address, attempt uint64) []byte {
+	var root [32]byte
+	for i := range root {
+		root[i] = byte(0x30 + i)
+	}
+	bound := consensus.ComputeTSSCanonicalBinding(0, epoch, slot, proposer, "block", root[:])
+	return tdilithium3ProposalTriggerPayload(epoch, slot, bound, attempt, root, 0)
 }
 
 // triggerTestOpenNode builds a bare node whose proposal gate is OPEN (env
@@ -63,9 +75,13 @@ func triggerTestOpenNode(t *testing.T) *Node {
 // receiver-side session derivations consume the same bound bytes.
 func TestTDilithium3ProposalTriggerPayloadRoundTrip(t *testing.T) {
 	bound := triggerTestBound()
-	payload := tdilithium3ProposalTriggerPayload(7, 64, bound, 2)
-	if len(payload) != 56 {
-		t.Fatalf("payload length %d, want 56", len(payload))
+	var root [32]byte
+	for i := range root {
+		root[i] = byte(0x10 + i)
+	}
+	payload := tdilithium3ProposalTriggerPayload(7, 64, bound, 2, root, 1668)
+	if len(payload) != 96 {
+		t.Fatalf("payload length %d, want 96", len(payload))
 	}
 	if got := binary.BigEndian.Uint64(payload[0:8]); got != 7 {
 		t.Fatalf("epoch = %d, want 7", got)
@@ -80,14 +96,8 @@ func TestTDilithium3ProposalTriggerPayloadRoundTrip(t *testing.T) {
 	if !ok || epoch != 7 || slot != 64 || attempt != 2 || parsed != bound {
 		t.Fatalf("parse round trip: ok=%v epoch=%d slot=%d attempt=%d", ok, epoch, slot, attempt)
 	}
-	// Extension bytes are admitted and leave the base fields intact.
-	extended := append(append([]byte(nil), payload...), 0x01, 0x02)
-	epoch, slot, parsed, attempt, ok = tdilithium3ProposalTriggerParse(extended)
-	if !ok || epoch != 7 || slot != 64 || attempt != 2 || parsed != bound {
-		t.Fatalf("extended parse: ok=%v", ok)
-	}
-	// Outside the bound the payload is not a trigger.
-	for _, length := range []int{0, 55, 97} {
+	// Any trailing or missing bytes make the payload malformed.
+	for _, length := range []int{0, 55, 95, 97} {
 		if _, _, _, _, ok := tdilithium3ProposalTriggerParse(make([]byte, length)); ok {
 			t.Fatalf("payload of length %d parsed", length)
 		}
@@ -321,7 +331,7 @@ func TestTDilithium3ProposalTriggerHandlerDefaultPosture(t *testing.T) {
 	t.Setenv("QAU_ENABLE_TDILITHIUM3_V1_PROPOSAL", "")
 	node := &Node{config: &Config{NetworkID: TestnetNetworkID}}
 
-	payload := tdilithium3ProposalTriggerPayload(triggerTestEpoch, triggerTestSlot, triggerTestBound(), 0)
+	payload := tdilithium3ProposalTriggerPayload(triggerTestEpoch, triggerTestSlot, triggerTestBound(), 0, [32]byte{1}, 0)
 	node.handleTDilithium3ProposalTrigger(p2p.PeerMessage{
 		From: p2p.PeerID("trigger-proposer-peer"), Type: p2p.MsgTypeTDilithium3ProposalTrigger, Payload: payload,
 	})
@@ -356,8 +366,10 @@ func TestTDilithium3ProposalTriggerHandlerDefaultPosture(t *testing.T) {
 // legitimate proposer all drop -- the last because the node holds no share --
 // and none of them leaves session state behind.
 func TestTDilithium3ProposalTriggerHandlerRefusals(t *testing.T) {
-	node, _ := triggerTestElectedProposer(t)
-	bound := triggerTestBound()
+	node, proposerAddr := triggerTestElectedProposer(t)
+	validPayload := func(attempt uint64, slot uint64) []byte {
+		return triggerTestValidPayload(triggerTestEpoch, slot, proposerAddr, attempt)
+	}
 	proposerPeer := p2p.PeerID("trigger-proposer-peer")
 	otherPeer := p2p.PeerID("trigger-other-peer")
 	deliver := func(from p2p.PeerID, payload []byte) {
@@ -378,12 +390,12 @@ func TestTDilithium3ProposalTriggerHandlerRefusals(t *testing.T) {
 	assertNoSession("malformed payload")
 
 	// Zero binding: refused after the gate.
-	deliver(proposerPeer, tdilithium3ProposalTriggerPayload(triggerTestEpoch, triggerTestSlot, [32]byte{}, 0))
+	deliver(proposerPeer, tdilithium3ProposalTriggerPayload(triggerTestEpoch, triggerTestSlot, [32]byte{}, 0, [32]byte{1}, 0))
 	assertNoSession("zero binding")
 
 	// Non-proposer sender: refused at the B-5 check.
 	capture := captureLogs(t)
-	deliver(otherPeer, tdilithium3ProposalTriggerPayload(triggerTestEpoch, triggerTestSlot, bound, 0))
+	deliver(otherPeer, validPayload(0, triggerTestSlot))
 	if out := capture.String(); !strings.Contains(out, "not the proposer (B-5)") {
 		t.Fatalf("the non-proposer trigger did not fail the B-5 check: %s", out)
 	}
@@ -392,7 +404,7 @@ func TestTDilithium3ProposalTriggerHandlerRefusals(t *testing.T) {
 	// A legitimate proposer on a node without a share: the auth passes and
 	// the start fails closed on the missing session inputs.
 	capture.buf.Reset()
-	deliver(proposerPeer, tdilithium3ProposalTriggerPayload(triggerTestEpoch, triggerTestSlot, bound, 0))
+	deliver(proposerPeer, validPayload(0, triggerTestSlot))
 	if out := capture.String(); !strings.Contains(out, "active share") {
 		t.Fatalf("the proposer trigger did not reach the start's share gate: %s", out)
 	}
@@ -402,10 +414,13 @@ func TestTDilithium3ProposalTriggerHandlerRefusals(t *testing.T) {
 	// rest of its quota with distinct slots, then the next trigger from that
 	// peer must be refused before any session work.
 	for i := 1; i < tdilithium3ProposalTriggerPerPeerMax; i++ {
-		deliver(otherPeer, tdilithium3ProposalTriggerPayload(triggerTestEpoch, uint64(200+i), bound, 0))
+		// Use slots in epoch 10 so the epoch/slot check passes before B-5;
+		// the payload is permitted to be invalid for otherPeer since B-5
+		// rejects it first (rate limiting is checked before B-5).
+		deliver(otherPeer, tdilithium3ProposalTriggerPayload(triggerTestEpoch, uint64(325+i), triggerTestBound(), 0, [32]byte{1}, 0))
 	}
 	capture.buf.Reset()
-	deliver(otherPeer, tdilithium3ProposalTriggerPayload(triggerTestEpoch, triggerTestSlot, bound, 0))
+	deliver(otherPeer, validPayload(0, triggerTestSlot))
 	if out := capture.String(); !strings.Contains(out, "rate-limited") {
 		t.Fatalf("the over-quota trigger was not rate-limited: %s", out)
 	}
@@ -450,7 +465,8 @@ func TestTDilithium3ProposalTriggerChannelConvergence(t *testing.T) {
 	// path retries.
 	var signature []byte
 	for attempt := uint64(0); attempt < tdilithium3ProposalSigningMaxAttempts && signature == nil; attempt++ {
-		wire := tdilithium3ProposalTriggerPayload(epoch, header.Slot, bound, attempt)
+		root := [32]byte(signingRoot)
+		wire := tdilithium3ProposalTriggerPayload(epoch, header.Slot, bound, attempt, root, header.ChainID)
 		wireEpoch, wireSlot, wireBound, wireAttempt, ok := tdilithium3ProposalTriggerParse(wire)
 		if !ok || wireEpoch != epoch || wireSlot != header.Slot || wireBound != bound || wireAttempt != attempt {
 			t.Fatalf("trigger payload round trip broken: ok=%v", ok)

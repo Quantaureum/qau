@@ -627,11 +627,17 @@ func (n *Node) runDeferredTDilithium3SealStart(slot uint64, ordinal uint64) {
 		expired := time.Now().After(entry.deadline)
 		n.tdilithium3SealDeferredMu.Unlock()
 		if expired {
+			var staleInboxes []*tdilithium3SigningInbox
 			n.tdilithium3SealDeferredMu.Lock()
 			if cur, ok := n.tdilithium3SealDeferred[slot]; ok && cur.ordinal == ordinal {
+				staleInboxes = cur.inboxes
 				delete(n.tdilithium3SealDeferred, slot)
 			}
 			n.tdilithium3SealDeferredMu.Unlock()
+			// Audit 2026-12-15: expiry used to drop the latch without
+			// unregistering its prebuilt inboxes, leaking up to
+			// params.ParallelSlots entries per (slot, blockHash) forever.
+			n.unregisterTDilithium3SealShells(staleInboxes)
 			tdilithium3SealTrace("slot %d: deferred seal start expired", slot)
 			return
 		}
@@ -650,6 +656,10 @@ func (n *Node) runDeferredTDilithium3SealStart(slot uint64, ordinal uint64) {
 		delete(n.tdilithium3SealDeferred, slot)
 		n.tdilithium3SealDeferredMu.Unlock()
 		if !n.tdilithium3SealSigningStart(slot, entry.blockHash, ordinal) {
+			// The latch is gone; do not strand its prebuilt inboxes. (On the
+			// success path the signing run re-registers/consumes the same
+			// session IDs.)
+			n.unregisterTDilithium3SealShells(entry.inboxes)
 			tdilithium3SealTrace("slot %d: deferred seal start refused", slot)
 		}
 		return

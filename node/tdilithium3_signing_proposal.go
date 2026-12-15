@@ -299,7 +299,7 @@ func (n *Node) tdilithium3V1ProposalHeaderSignature(header *encoding.BlockHeader
 		// start their session on the trigger, and a host never receives its
 		// own broadcast, so the proposer must run its own attempt locally
 		// (the seal request's broadcast-plus-local-start shape).
-		n.broadcastTDilithium3ProposalTrigger(epoch, slot, bound, attempt)
+		n.broadcastTDilithium3ProposalTrigger(epoch, slot, bound, attempt, signingData, header.ChainID)
 		signature, err := n.tdilithium3ProposalAttemptRun(ctx, activationEpoch, epoch, slot, bound, attempt)
 		if err == nil {
 			tdilithium3ProposalTrace("epoch %d slot %d: signed by attempt %d", epoch, slot, attempt)
@@ -530,9 +530,13 @@ func (n *Node) releaseTDilithium3ProposalSigning() {
 // ---------------------------------------------------------------------------
 
 const (
-	// tdilithium3ProposalTriggerPayloadLen is the base trigger payload:
-	// epoch(8) | slot(8) | bound(32) | attempt(8), all big endian.
-	tdilithium3ProposalTriggerPayloadLen = 56
+	// tdilithium3ProposalTriggerPayloadLen is the V2 trigger payload:
+	// epoch(8) | slot(8) | bound(32) | attempt(8) | signingRoot(32) | chainID(8),
+	// all big endian. Audit 2026-12-15: the V1 56-byte trigger carried an
+	// opaque bound with no way for signers to verify it matched the announced
+	// block header, making the committee a signing oracle for arbitrary
+	// 32-byte block bindings.
+	tdilithium3ProposalTriggerPayloadLen = 96
 
 	// tdilithium3ProposalTriggerPayloadMaxLen bounds appended future fields,
 	// mirroring the seal request's 40/48 dual-length precedent.
@@ -583,14 +587,24 @@ type tdilithium3ProposalTriggerSession struct {
 // tuple. A payload shorter than the base layout (or beyond the extension
 // bound) is not a trigger the executor can act on.
 func tdilithium3ProposalTriggerParse(payload []byte) (epoch, slot uint64, bound [32]byte, attempt uint64, ok bool) {
-	if len(payload) < tdilithium3ProposalTriggerPayloadLen || len(payload) > tdilithium3ProposalTriggerPayloadMaxLen {
-		return 0, 0, [32]byte{}, 0, false
+	epoch, slot, bound, attempt, _, _, ok = tdilithium3ProposalTriggerParseV2(payload)
+	return epoch, slot, bound, attempt, ok
+}
+
+// tdilithium3ProposalTriggerParseV2 parses the bound trigger payload,
+// including the block signing root and chain ID that let signers recompute
+// the canonical block binding locally.
+func tdilithium3ProposalTriggerParseV2(payload []byte) (epoch, slot uint64, bound [32]byte, attempt uint64, signingRoot [32]byte, chainID uint64, ok bool) {
+	if len(payload) != tdilithium3ProposalTriggerPayloadLen {
+		return 0, 0, [32]byte{}, 0, [32]byte{}, 0, false
 	}
 	epoch = binary.BigEndian.Uint64(payload[0:8])
 	slot = binary.BigEndian.Uint64(payload[8:16])
 	copy(bound[:], payload[16:48])
 	attempt = binary.BigEndian.Uint64(payload[48:56])
-	return epoch, slot, bound, attempt, true
+	copy(signingRoot[:], payload[56:88])
+	chainID = binary.BigEndian.Uint64(payload[88:96])
+	return epoch, slot, bound, attempt, signingRoot, chainID, true
 }
 
 // broadcastTDilithium3ProposalTrigger announces one attempt of one proposal
@@ -603,20 +617,27 @@ func tdilithium3ProposalTriggerParse(payload []byte) (epoch, slot uint64, bound 
 // exact inverse of tdilithium3ProposalTriggerParse, and the sender-side and
 // receiver-side session derivations consume the same bound bytes, so both
 // ends derive one session id.
-func tdilithium3ProposalTriggerPayload(epoch, slot uint64, bound [32]byte, attempt uint64) []byte {
+func tdilithium3ProposalTriggerPayload(epoch, slot uint64, bound [32]byte, attempt uint64, signingRoot [32]byte, chainID uint64) []byte {
 	msg := make([]byte, tdilithium3ProposalTriggerPayloadLen)
 	binary.BigEndian.PutUint64(msg[0:8], epoch)
 	binary.BigEndian.PutUint64(msg[8:16], slot)
 	copy(msg[16:48], bound[:])
 	binary.BigEndian.PutUint64(msg[48:56], attempt)
+	copy(msg[56:88], signingRoot[:])
+	binary.BigEndian.PutUint64(msg[88:96], chainID)
 	return msg
 }
 
-func (n *Node) broadcastTDilithium3ProposalTrigger(epoch, slot uint64, bound [32]byte, attempt uint64) {
+func (n *Node) broadcastTDilithium3ProposalTrigger(epoch, slot uint64, bound [32]byte, attempt uint64, signingRoot []byte, chainID uint64) {
 	if n == nil || n.p2pHost == nil {
 		return
 	}
-	if err := n.p2pHost.BroadcastTDilithium3ProposalTrigger(tdilithium3ProposalTriggerPayload(epoch, slot, bound, attempt)); err != nil {
+	if len(signingRoot) != 32 {
+		return
+	}
+	var root [32]byte
+	copy(root[:], signingRoot)
+	if err := n.p2pHost.BroadcastTDilithium3ProposalTrigger(tdilithium3ProposalTriggerPayload(epoch, slot, bound, attempt, root, chainID)); err != nil {
 		tdilithium3ProposalTrace("slot %d attempt %d: trigger broadcast failed: %v", slot, attempt, err)
 	}
 }
@@ -940,7 +961,7 @@ func (n *Node) tdilithium3ProposalTriggerSenderAuthed(slot uint64, sender p2p.Pe
 // inbox prebuild, start. Every refusal drops the message; none starts a
 // goroutine or leaves an inbox behind.
 func (n *Node) handleTDilithium3ProposalTrigger(msg p2p.PeerMessage) {
-	epoch, slot, bound, ordinal, ok := tdilithium3ProposalTriggerParse(msg.Payload)
+	epoch, slot, bound, ordinal, signingRoot, chainID, ok := tdilithium3ProposalTriggerParseV2(msg.Payload)
 	if !ok {
 		return
 	}
@@ -954,6 +975,15 @@ func (n *Node) handleTDilithium3ProposalTrigger(msg p2p.PeerMessage) {
 		tdilithium3ProposalTrace("slot %d: trigger with a zero binding dropped", slot)
 		return
 	}
+	// Audit 2026-12-15: epoch must match the slot and the claimed chain.
+	if epoch != consensus.SlotToEpoch(slot) {
+		tdilithium3ProposalTrace("slot %d: trigger epoch %d does not match SlotToEpoch(slot)=%d", slot, epoch, consensus.SlotToEpoch(slot))
+		return
+	}
+	if n.chainID != 0 && chainID != n.chainID {
+		tdilithium3ProposalTrace("slot %d: trigger chainID %d does not match node chainID %d", slot, chainID, n.chainID)
+		return
+	}
 	// Per-peer rate limit before any expensive work (the proposer resolution
 	// and the roster read), the NODE-R12-H01 posture.
 	if !n.allowTDilithium3ProposalTriggerFromPeer(msg.From) {
@@ -965,6 +995,18 @@ func (n *Node) handleTDilithium3ProposalTrigger(msg p2p.PeerMessage) {
 	// has no delegate announcer. An unresolvable sender is refused too.
 	if !n.tdilithium3ProposalTriggerSenderAuthed(slot, msg.From) {
 		tdilithium3ProposalTrace("slot %d: trigger sender is not the proposer (B-5)", slot)
+		return
+	}
+	// Bind the trigger to the announced block: recompute the canonical TSS
+	// binding from the sender-proposer address and the carried header signing
+	// root; reject any opaque/forged bound.
+	if senderAddr, found := n.resolveSenderAddress(msg.From); found {
+		want := consensus.ComputeTSSCanonicalBinding(chainID, epoch, slot, senderAddr, "block", signingRoot[:])
+		if want != bound {
+			tdilithium3ProposalTrace("slot %d: trigger bound does not match canonical block binding", slot)
+			return
+		}
+	} else {
 		return
 	}
 	// Duplicate suppression before the prebuild: an attempt that is not

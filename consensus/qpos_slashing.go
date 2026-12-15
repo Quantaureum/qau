@@ -644,6 +644,12 @@ func (q *QPOS) SlashValidator(validatorIndex int, reason string, caller types.Ad
 		Permanent: permanent,
 		JailUntil: jailUntil,
 	}
+	if permanent && validator != nil {
+		if q.permanentlySlashedAddrs == nil {
+			q.permanentlySlashedAddrs = make(map[types.Address]bool)
+		}
+		q.permanentlySlashedAddrs[validator.Address] = true
+	}
 
 	// Clean up investigation count entry to prevent unbounded map growth.
 	// The validator is now slashed and cannot be investigated again.
@@ -762,6 +768,10 @@ func (q *QPOS) MarkValidatorSlashedByAddress(addr types.Address, permanent bool,
 		if permanent {
 			existing.Permanent = true
 			existing.JailUntil = 0
+			if q.permanentlySlashedAddrs == nil {
+				q.permanentlySlashedAddrs = make(map[types.Address]bool)
+			}
+			q.permanentlySlashedAddrs[addr] = true
 		} else if jailUntil > existing.JailUntil {
 			existing.JailUntil = jailUntil
 		}
@@ -778,6 +788,12 @@ func (q *QPOS) MarkValidatorSlashedByAddress(addr types.Address, permanent bool,
 		Epoch:     currentEpoch,
 		Permanent: permanent,
 		JailUntil: jailUntil,
+	}
+	if permanent {
+		if q.permanentlySlashedAddrs == nil {
+			q.permanentlySlashedAddrs = make(map[types.Address]bool)
+		}
+		q.permanentlySlashedAddrs[addr] = true
 	}
 
 	// Deactivate the validator in the validator set

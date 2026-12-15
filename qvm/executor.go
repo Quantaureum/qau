@@ -358,9 +358,22 @@ func (e *Executor) executeWithJIT(ctx *ExecutionContext, stateDB StateDB) (resul
 			// dirty transientStorage writes (EIP-1153 violation) and the
 			// parent's reentrancy locks could be in an inconsistent state.
 			if ctx.ParentEnv != nil && tsSnapshot != nil {
-				ctx.ParentEnv.transientStorage = tsSnapshot
-				ctx.ParentEnv.txCreatedContracts = tccSnapshot
-				ctx.ParentEnv.reentryCounts = rcSnapshot
+				// Audit 2026-12-15 blocker: restore maps IN PLACE so other
+				// frames holding the pre-panic map reference observe the
+				// rollback (pointer reassignment leaked transient writes).
+				restoreTransientStorageInPlace(ctx.ParentEnv.transientStorage, tsSnapshot)
+				for k := range ctx.ParentEnv.txCreatedContracts {
+					delete(ctx.ParentEnv.txCreatedContracts, k)
+				}
+				for k, v := range tccSnapshot {
+					ctx.ParentEnv.txCreatedContracts[k] = v
+				}
+				for k := range ctx.ParentEnv.reentryCounts {
+					delete(ctx.ParentEnv.reentryCounts, k)
+				}
+				for k, v := range rcSnapshot {
+					ctx.ParentEnv.reentryCounts[k] = v
+				}
 			}
 
 			result = &ExecutionResult{
@@ -828,7 +841,7 @@ func (e *Executor) CallWithRollback(
 				valueT = new(big.Int).Set(value)
 			}
 			output, gasUsed, err := executePrecompiledAtomicV2(e.precompiled, calleeTypes, stateDB,
-				callerT, originT, valueT, blockCtx.Timestamp, blockCtx.ChainID, false, input, gas)
+				callerT, originT, valueT, blockCtx.Timestamp, blockCtx.ChainID, precompiled.CallKindCall, input, gas)
 			if err != nil {
 				stateDB.RevertToSnapshot(snapshot)
 				return &ExecutionResult{
@@ -914,6 +927,10 @@ func (e *Executor) CallWithRollback(
 	if value != nil && value.Sign() > 0 {
 		callerBalance := stateDB.GetBalance(caller)
 		if callerBalance.Cmp(value) < 0 {
+			// R4-08 follow-up (audit 2026-12-15): nothing was modified, so
+			// drop the frame entry instead of leaking it (same handling as
+			// the precompile and plain-transfer branches).
+			releaseFrame(stateDB, snapshot)
 			return &ExecutionResult{
 				Err:     ErrInsufficientBalance,
 				GasUsed: gas,
@@ -1045,7 +1062,7 @@ func (e *Executor) StaticCall(
 		callerT := typesAddr(caller)
 		originT := callerT
 		output, gasUsed, err := executePrecompiledAtomicV2(e.precompiled, typesAddr(callee), stateDB,
-			callerT, originT, nil, blockCtx.Timestamp, blockCtx.ChainID, true, input, gas)
+			callerT, originT, nil, blockCtx.Timestamp, blockCtx.ChainID, precompiled.CallKindStaticCall, input, gas)
 		if err != nil {
 			return &ExecutionResult{
 				Err:     err,

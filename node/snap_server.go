@@ -303,7 +303,8 @@ func (s *SnapServer) serveStorage(pm p2p.PeerMessage) {
 	}
 	height := s.stateDB.LastCommittedHeight()
 
-	slotCh, errCh := s.stateDB.ExportStorage(addr, limit)
+	// Audit 2026-12-15: honor the continuation StartKey sent by the client.
+	slotCh, errCh := s.stateDB.ExportStorageFrom(addr, req.StartKey, limit)
 	batch := make([]p2p.SnapStorageEntry, 0, limit)
 
 	// AUDIT-FULL C-2: drain the export channel on exit (see serveAccounts).
@@ -323,8 +324,12 @@ func (s *SnapServer) serveStorage(pm p2p.PeerMessage) {
 		if len(batch) == 0 && moreComing {
 			return
 		}
+		respHeight := req.BlockHeight
+		if respHeight == 0 {
+			respHeight = height
+		}
 		resp := &p2p.SnapStorageResponse{
-			BlockHeight: height,
+			BlockHeight: respHeight,
 			AccountHash: req.AccountHash,
 			Entries:     batch,
 			MoreComing:  moreComing,
@@ -398,8 +403,12 @@ func (s *SnapServer) serveBytecode(pm p2p.PeerMessage) {
 		entries = append(entries, p2p.SnapBytecodeEntry{Hash: h, Code: code})
 	}
 
+	respHeight := req.BlockHeight
+	if respHeight == 0 {
+		respHeight = s.stateDB.LastCommittedHeight()
+	}
 	resp := &p2p.SnapBytecodeResponse{
-		BlockHeight: s.stateDB.LastCommittedHeight(),
+		BlockHeight: respHeight,
 		Entries:     entries,
 		MoreComing:  false,
 	}

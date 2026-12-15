@@ -96,7 +96,7 @@ func TestH01_V2StatusRegistersMapping(t *testing.T) {
 	encoded := r38P2_01Deep_buildSignedStatusPayload(
 		t, 1, 1668, 42, [32]byte{0xBB}, [32]byte{0x47},
 		addr, honestKey.Public, honestKey.Private,
-		uint64(time.Now().Unix()), nonce,
+		uint64(time.Now().Unix()), nonce, "victim-peer",
 	)
 
 	h := h01HostForTest(t)
@@ -127,7 +127,7 @@ func TestH01_V2ReplayFromDifferentPeerRejected(t *testing.T) {
 	encoded := r38P2_01Deep_buildSignedStatusPayload(
 		t, 1, 1668, 42, [32]byte{0xBB}, [32]byte{0x47},
 		addr, honestKey.Public, honestKey.Private,
-		uint64(time.Now().Unix()), nonce,
+		uint64(time.Now().Unix()), nonce, "victim-peer",
 	)
 
 	h := h01HostForTest(t)

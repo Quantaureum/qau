@@ -88,6 +88,7 @@ func r38P2_01Deep_buildSignedStatusPayload(
 	validatorAddress types.Address,
 	pubKey *crypto.PublicKey, privKey *crypto.PrivateKey,
 	timestamp uint64, nonce [16]byte,
+	senderPeerID string,
 ) []byte {
 	t.Helper()
 	// Base payload (104 bytes).
@@ -99,13 +100,16 @@ func r38P2_01Deep_buildSignedStatusPayload(
 	copy(base[52:84], genesisHash[:])
 	copy(base[84:104], validatorAddress[:])
 
-	// Signed range: base[:104] + Timestamp[8] + Nonce[16].
-	signedRange := make([]byte, 0, 128)
+	// Signed range: base[:104] + Timestamp[8] + Nonce[16] (+ SenderPeerID V4).
+	signedRange := make([]byte, 0, 128+len(senderPeerID))
 	signedRange = append(signedRange, base...)
 	ts := make([]byte, 8)
 	binary.BigEndian.PutUint64(ts, timestamp)
 	signedRange = append(signedRange, ts...)
 	signedRange = append(signedRange, nonce[:]...)
+	if senderPeerID != "" {
+		signedRange = append(signedRange, []byte(senderPeerID)...)
+	}
 	sig, err := privKey.Sign(signedRange)
 	if err != nil {
 		t.Fatalf("privKey.Sign: %v", err)
@@ -125,12 +129,20 @@ func r38P2_01Deep_buildSignedStatusPayload(
 	data = append(data, pk...)
 	data = append(data, sigLen...)
 	data = append(data, sig...)
-	// V2 extension block.
+	// V2/V4 extension block.
+	extLenVal := 24
+	if senderPeerID != "" {
+		extLenVal = 56 + len(senderPeerID) // ts+nonce + zero forkID + sender
+	}
 	extLen := make([]byte, 4)
-	binary.BigEndian.PutUint32(extLen, 24)
+	binary.BigEndian.PutUint32(extLen, uint32(extLenVal))
 	data = append(data, extLen...)
 	data = append(data, ts...)
 	data = append(data, nonce[:]...)
+	if senderPeerID != "" {
+		data = append(data, make([]byte, 32)...)
+		data = append(data, []byte(senderPeerID)...)
+	}
 	return data
 }
 
@@ -360,7 +372,7 @@ func TestR38P2_01_Deep_FindV2ExtensionValueOffset(t *testing.T) {
 	payload := r38P2_01Deep_buildSignedStatusPayload(t,
 		2, 1333, 1, [32]byte{0xAA}, [32]byte{0xBB},
 		pub.Address(), pub, priv,
-		1700000000, nonce)
+		1700000000, nonce, "")
 
 	off, ok := findV2ExtensionValueOffset(payload)
 	if !ok {
@@ -496,7 +508,7 @@ func TestR38P2_01_Deep_SignedDomainIncludesTimestampAndNonce(t *testing.T) {
 	good := r38P2_01Deep_buildSignedStatusPayload(t,
 		2, 1333, 1, [32]byte{0xAA}, [32]byte{0xBB},
 		pub.Address(), pub, priv,
-		1700000000, nonce)
+		1700000000, nonce, "")
 
 	// Verify against the V2 signed range the host would reconstruct.
 	off, ok := findV2ExtensionValueOffset(good)

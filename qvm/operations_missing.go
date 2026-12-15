@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+
+	"github.com/quantaureum/qau/qvm/precompiled"
 )
 
 // Arithmetic operations - ADDMOD and MULMOD
@@ -706,7 +708,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	// read-only flag instead of a hardcoded false. CALLCODE inside a
 	// STATICCALL chain runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCallCode); executed {
 		// R5-P3-2 FIX: Use the success return value instead of Peek-ing the stack.
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
@@ -1679,7 +1681,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		env.stateDB.RevertToSnapshot(snapshot)
 		// R38-P1-07 FIX: Restore the parent environment's transient storage
 		// to undo any TSTORE performed by the failed constructor.
-		env.transientStorage = transientSnapshot
+		restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
 		return env.stack.Push(AddressToWord(Address{}))
 	}
 
@@ -1697,7 +1699,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// Check code size limit
 	if len(deployedCode) > MaxCodeSize {
 		env.stateDB.RevertToSnapshot(snapshot)
-		env.transientStorage = transientSnapshot
+		restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
 		return env.stack.Push(AddressToWord(Address{}))
 	}
 
@@ -1709,12 +1711,12 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		codeDepositCost, derr := SafeMulGas(uint64(len(deployedCode)), GasCodeDeposit)
 		if derr != nil {
 			env.stateDB.RevertToSnapshot(snapshot)
-			env.transientStorage = transientSnapshot
+			restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
 			return env.stack.Push(AddressToWord(Address{}))
 		}
 		if err := env.gas.Consume(codeDepositCost); err != nil {
 			env.stateDB.RevertToSnapshot(snapshot)
-			env.transientStorage = transientSnapshot
+			restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
 			return env.stack.Push(AddressToWord(Address{}))
 		}
 	}
@@ -1727,7 +1729,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		translatedRuntime, terr := TranslateEVMBytecode(deployedCode)
 		if terr != nil {
 			env.stateDB.RevertToSnapshot(snapshot)
-			env.transientStorage = transientSnapshot
+			restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
 			return env.stack.Push(AddressToWord(Address{}))
 		}
 		deployedCode = translatedRuntime
@@ -1738,7 +1740,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// no validator field, we do the critical EIP-3541 check inline.
 	if len(deployedCode) > 0 && deployedCode[0] == 0xEF {
 		env.stateDB.RevertToSnapshot(snapshot)
-		env.transientStorage = transientSnapshot
+		restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
 		return env.stack.Push(AddressToWord(Address{}))
 	}
 	env.stateDB.SetCode(contractAddr, deployedCode)
@@ -1777,6 +1779,27 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 // constructor execution so it can be restored if CREATE/CREATE2 fails.
 // R38-P1-07: Without this, a failed constructor's TSTORE would persist into
 // the parent frame, violating EIP-1153 revert semantics.
+
+// restoreTransientStorageInPlace rewrites dst to match snapshot without
+// reassigning the map pointer. Ancestor call environments share the same map,
+// so pointer reassignment (the old opCreateGeneric restore) left them reading
+// the failed constructor's transient writes (audit 2026-12-15).
+func restoreTransientStorageInPlace(dst, snapshot map[Address]map[Hash]Hash) {
+	if dst == nil {
+		return
+	}
+	for addr := range dst {
+		delete(dst, addr)
+	}
+	for addr, slots := range snapshot {
+		inner := make(map[Hash]Hash, len(slots))
+		for k, v := range slots {
+			inner[k] = v
+		}
+		dst[addr] = inner
+	}
+}
+
 func copyTransientStorage(ts map[Address]map[Hash]Hash) map[Address]map[Hash]Hash {
 	if ts == nil {
 		return nil

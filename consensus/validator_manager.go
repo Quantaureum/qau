@@ -348,6 +348,11 @@ func (vm *ValidatorManager) addValidatorInternal(caller, addr types.Address, pub
 		// Genesis validators can bootstrap with 0 stake
 		log.Printf("[WARN] Genesis validator bootstrapping with stake below MinStakeAmount: %s", addr.String())
 	}
+	// Audit 2026-12-15: registration path previously skipped MaxStakeAmount
+	// (only UpdateStake enforced it). Allow genesis bootstrap exceptions.
+	if !isGenesis && stake.Cmp(MaxStakeAmount) > 0 {
+		return fmt.Errorf("stake %s exceeds maximum allowed %s", stake.String(), MaxStakeAmount.String())
+	}
 	if commission > MaxCommission {
 		return ErrInvalidCommission
 	}

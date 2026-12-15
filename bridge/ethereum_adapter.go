@@ -893,7 +893,12 @@ func (e *ExternalChainAdapter) VerifyBurnTransaction(ctx context.Context, req *B
 	e.mu.RLock()
 	expected := e.bridgeContractAddress
 	e.mu.RUnlock()
-	if expected != "" && !strings.EqualFold(toAddr, expected) {
+	// Audit 2026-12-15: an unset bridgeContractAddress used to skip this
+	// check entirely. Fail closed instead of accepting any target contract.
+	if expected == "" {
+		return false, fmt.Errorf("bridge contract address is not configured for chain adapter (fail-closed)")
+	}
+	if !strings.EqualFold(toAddr, expected) {
 		return false, fmt.Errorf("transaction targets %s, not bridge contract %s", toAddr, expected)
 	}
 
@@ -908,13 +913,15 @@ func (e *ExternalChainAdapter) VerifyBurnTransaction(ctx context.Context, req *B
 	if decoded.burnAmount.Cmp(req.Amount) != 0 {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata burnAmount %s does not match request amount %s", decoded.burnAmount.String(), req.Amount.String())
 	}
-	if !isZeroAddress(req.ValidatorAddr) && decoded.validatorAddr != req.ValidatorAddr {
+	// Audit 2026-12-15: compare every decoded field unconditionally. The old
+	// zero-value skip let a request with all fields zero pass on amount alone.
+	if decoded.validatorAddr != req.ValidatorAddr {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata validatorAddr %x does not match request %x", decoded.validatorAddr, req.ValidatorAddr)
 	}
-	if req.FundingEpoch != 0 && decoded.fundingEpoch != req.FundingEpoch {
+	if decoded.fundingEpoch != req.FundingEpoch {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata fundingEpoch %d does not match request %d", decoded.fundingEpoch, req.FundingEpoch)
 	}
-	if !isZeroAddress(req.Beneficiary) && decoded.beneficiary != req.Beneficiary {
+	if decoded.beneficiary != req.Beneficiary {
 		return false, fmt.Errorf("R38-P1-11 DEEP: calldata beneficiary %x does not match request %x", decoded.beneficiary, req.Beneficiary)
 	}
 	// Ethereum adapters don't currently Dilithium3-verify burn-intent
@@ -1958,6 +1965,14 @@ func computeMessageHash(msg *BridgeMessage) []byte {
 	h.Write(u64Buf)
 	binary.BigEndian.PutUint64(u64Buf, msg.BlockNumber)
 	h.Write(u64Buf)
+
+	// Audit 2026-12-15: BlockHash and TxHash are consumed by the SPV reorg
+	// check (VerifyMessage) and the burn/event paths, but were not covered by
+	// the signature. Anyone holding a validator-signed message could swap
+	// BlockHash for the canonical hash at the same height and pass SPV even
+	// though the event never existed on the canonical chain. Bind both.
+	writeLP([]byte(msg.BlockHash))
+	writeLP([]byte(msg.TxHash))
 
 	return h.Sum(nil)
 }

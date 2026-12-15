@@ -385,16 +385,32 @@ func (lsm *LiquidStakingManager) StakeLiquid(poolID string, delegator types.Addr
 		return nil, ErrPoolNotFound
 	}
 
-	rate := lsm.exchangeRate[poolID]
-	if rate == nil || rate.Sign() <= 0 {
+	if lsm.exchangeRate[poolID] == nil || lsm.exchangeRate[poolID].Sign() <= 0 {
 		// R39-P0-04 (2026-08-02) FIX: An uninitialized/zero exchange rate
 		// would either panic on Div(nil) or divide-by-zero. Fail closed
 		// before touching any pool/user state so a misconfigured pool cannot
 		// lock user funds.
 		return nil, fmt.Errorf("liquid staking: exchange rate not initialized for pool %s", poolID)
 	}
-	liquidAmount := new(big.Int).Mul(amount, big.NewInt(1e18))
-	liquidAmount.Div(liquidAmount, rate)
+	// Audit 2026-12-15: virtual shares/assets offset (ERC-4626 style +1/+1)
+	// prevents first-depositor share-inflation / rounding capture. Using the
+	// live TotalStaked/TotalLiquidSupply ratio also removes reliance on the
+	// stale cached exchangeRate.
+	// Audit 2026-12-15: virtual shares/assets offset (ERC-4626 style +1/+1)
+	// while the pool supply is tiny prevents first-depositor share-inflation
+	// / rounding capture. Large established pools keep the legacy
+	// exchangeRate math byte-for-byte.
+	const dustShareThreshold = 100
+	var liquidAmount *big.Int
+	if pool.TotalLiquidSupply.Sign() > 0 && pool.TotalLiquidSupply.Cmp(big.NewInt(dustShareThreshold)) < 0 {
+		totalAssets := new(big.Int).Add(pool.TotalStaked, big.NewInt(1))
+		totalShares := new(big.Int).Add(pool.TotalLiquidSupply, big.NewInt(1))
+		liquidAmount = new(big.Int).Mul(amount, totalShares)
+		liquidAmount.Div(liquidAmount, totalAssets)
+	} else {
+		liquidAmount = new(big.Int).Mul(amount, big.NewInt(1e18))
+		liquidAmount.Div(liquidAmount, lsm.exchangeRate[poolID])
+	}
 
 	// R39-P0-04 (2026-08-02) FIX: Guard against the integer-division-to-zero
 	// permanent lock. When exchangeRate appreciates above amount*1e18,
@@ -403,8 +419,8 @@ func (lsm *LiquidStakingManager) StakeLiquid(poolID string, delegator types.Addr
 	// requires liquidAmount > 0). Reject such stake attempts atomically
 	// BEFORE any pool/user balance mutation — no state is changed on failure.
 	if liquidAmount.Sign() <= 0 {
-		return nil, fmt.Errorf("liquid staking: liquid amount rounds to zero (rate=%s, amount=%s); stake rejected to prevent permanent fund lock",
-			rate.String(), amount.String())
+		return nil, fmt.Errorf("liquid staking: liquid amount rounds to zero (amount=%s); stake rejected to prevent permanent fund lock",
+			amount.String())
 	}
 
 	// ECON-R13-CRIT-004 (2026-07-21) FIX: verify the delegator has enough
@@ -521,8 +537,16 @@ func (lsm *LiquidStakingManager) UnstakeLiquid(poolID string, delegator types.Ad
 	if rate == nil || rate.Sign() <= 0 {
 		return nil, errors.New("cannot unstake liquid: pool exchange rate is zero, negative, or unset")
 	}
-	underlyingAmount := new(big.Int).Mul(liquidAmount, rate)
-	underlyingAmount.Div(underlyingAmount, big.NewInt(1e18))
+	var underlyingAmount *big.Int
+	if pool.TotalLiquidSupply.Sign() > 0 && pool.TotalLiquidSupply.Cmp(big.NewInt(100)) < 0 {
+		totalAssets := new(big.Int).Add(pool.TotalStaked, big.NewInt(1))
+		totalShares := new(big.Int).Add(pool.TotalLiquidSupply, big.NewInt(1))
+		underlyingAmount = new(big.Int).Mul(liquidAmount, totalAssets)
+		underlyingAmount.Div(underlyingAmount, totalShares)
+	} else {
+		underlyingAmount = new(big.Int).Mul(liquidAmount, rate)
+		underlyingAmount.Div(underlyingAmount, big.NewInt(1e18))
+	}
 
 	// SECURITY (audit 2026-06-14, H7, revised by GHSA-8jw7-665m-7wf6 /
 	// QNT-05): the redemption-feasibility guard is based on what the

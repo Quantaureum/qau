@@ -6807,7 +6807,10 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 				// is idempotent and at-most-once (an existing key wins), so calling it on an
 				// already-bound entry is a safe no-op.
 				if len(tx.PublicKey) > 0 {
-					if qpos := n.blockProducer.QPOS(); qpos != nil {
+					// Audit 2026-12-15: nil guard for SyncOnlyMode nodes,
+					// where blockProducer is nil (panic on every stake tx
+					// with a public key).
+					if qpos := n.qposForVK(); qpos != nil {
 						if qpos.AttachValidatorPublicKey(tx.From, tx.PublicKey) {
 							nodeLog.Info("🔏 Validator identity key attached to QPOS set: addr=%x", tx.From[:8])
 						}
@@ -11841,6 +11844,26 @@ func (a *stakeQuerierAdapter) GetStakeAmount(addr types.Address) (*big.Int, erro
 		return big.NewInt(0), nil
 	}
 	return info.Amount, nil
+}
+
+// StakeSnapshotAtHeight captures every account's current stake for a new
+// governance proposal. Audit 2026-12-15: proposals persist this snapshot so
+// vote power is bound to creation-time stake (previously this adapter
+// returned live stake, allowing stake -> vote -> unstake amplification).
+func (a *stakeQuerierAdapter) StakeSnapshotAtHeight(height uint64) (map[types.Address]*big.Int, error) {
+	stakes := a.sm.GetAllStakes()
+	out := make(map[types.Address]*big.Int, len(stakes))
+	for _, st := range stakes {
+		if st == nil {
+			continue
+		}
+		amt := big.NewInt(0)
+		if st.Amount != nil {
+			amt = new(big.Int).Set(st.Amount)
+		}
+		out[st.Address] = amt
+	}
+	return out, nil
 }
 
 // GetStakeAmountAtHeight returns the stake amount for addr at the given

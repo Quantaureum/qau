@@ -161,11 +161,14 @@ func recoverECDSAPubKey(hash []byte, v, r, s *big.Int) ([]byte, error) {
 	z := new(big.Int).SetBytes(hash)
 	z.Mod(z, secp256k1N)
 
-	sInvZ := new(big.Int).Mul(s, z)
-	sInvZ.Mod(sInvZ, secp256k1N)
-	sInvZ.Neg(sInvZ)
-	sInvZ.Mod(sInvZ, secp256k1N)
-	u1 := new(big.Int).Mul(sInvZ, rInv)
+	// Audit 2026-12-15: ECDSA recovery is Q = r^{-1}(sR - zG), so
+	// u1 = (-z * r^{-1}) mod N and u2 = s * r^{-1} mod N. The old code
+	// multiplied u1 by an extra s, yielding (s/r)(R - zG) — which rejected
+	// every valid signature and let anyone forge recovery of a chosen public
+	// key.
+	negZ := new(big.Int).Neg(z)
+	negZ.Mod(negZ, secp256k1N)
+	u1 := new(big.Int).Mul(negZ, rInv)
 	u1.Mod(u1, secp256k1N)
 
 	u2 := new(big.Int).Mul(s, rInv)

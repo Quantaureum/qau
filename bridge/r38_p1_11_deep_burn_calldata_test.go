@@ -37,8 +37,8 @@ import (
 //     byte change in any field produces a different digest.
 func TestR38P1_11_Deep_CalldataRoundTripsFields(t *testing.T) {
 	// Construct a burn() calldata:
-	// selector 4 bytes — we use 0xdeadbeef as a stand-in (decodeBurnCalldata
-	// strips the first 4 bytes regardless of value).
+	// selector 4 bytes — must be the canonical burn() selector
+	// keccak256("burn(uint256,address,uint64,bytes,address)")[:4].
 	// args (5 × 32-byte words + dynamic signature):
 	//   [0] burnAmount = 1_000_000_000_000 (1e12)
 	//   [1] validatorAddr = types.Address{0xAA, 0xBB, ...}
@@ -66,8 +66,8 @@ func TestR38P1_11_Deep_CalldataRoundTripsFields(t *testing.T) {
 		args = append(args, 0)
 	}
 
-	// Prepend selector 0xdeadbeef.
-	selector := []byte{0xde, 0xad, 0xbe, 0xef}
+	// Prepend the canonical burn() selector.
+	selector := []byte{0x17, 0xb3, 0x08, 0x8f}
 	calldata := "0x" + hex.EncodeToString(append(selector, args...))
 
 	decoded, err := decodeBurnCalldata(calldata)
@@ -283,4 +283,16 @@ func appendUint64(b []byte, value uint64) []byte {
 	v := new(big.Int).SetUint64(value)
 	v.FillBytes(out)
 	return append(b, out...)
+}
+
+// TestR38P1_11_Deep_CalldataWrongSelectorRejected is the audit 2026-12-15
+// regression: a non-burn transaction to the bridge contract whose calldata
+// happens to start with the lock amount must be rejected by the selector check.
+func TestR38P1_11_Deep_CalldataWrongSelectorRejected(t *testing.T) {
+	args := make([]byte, 5*32)
+	args[31] = 100 // burnAmount = 100 in word 0
+	calldata := "0xdeadbeef" + hex.EncodeToString(args)
+	if decoded, err := decodeBurnCalldata(calldata); err == nil || decoded != nil {
+		t.Fatalf("non-burn selector accepted: decoded=%+v err=%v", decoded, err)
+	}
 }

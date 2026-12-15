@@ -869,7 +869,17 @@ func (q *QPOS) AddStakingValidator(addr types.Address, stake *big.Int) bool {
 	if q.validators == nil {
 		return false
 	}
-
+	// Audit 2026-12-15: a permanently slashed validator must not re-enter
+	// consensus at a fresh index (unstake -> dust restake previously cleared
+	// its index-keyed slash entry).
+	if q.permanentlySlashedAddrs[addr] {
+		return false
+	}
+	// Audit 2026-12-15: enforce the consensus anti-dominance stake cap at the
+	// same single chokepoint as MaxValidators.
+	if stake != nil && stake.Cmp(MaxStakeAmount) > 0 {
+		return false
+	}
 	vs := q.validators
 	// R39-P1-03 (2026-08-02) FIX: enforce the protocol MaxValidators cap
 	// BEFORE mutating the set. Size() includes both active and any
@@ -921,8 +931,23 @@ func (q *QPOS) RemoveStakingValidator(addr types.Address) bool {
 	if q.validators == nil {
 		return false
 	}
+	removedIdx := q.validators.GetValidatorIndex(addr)
+	if removedIdx >= 0 {
+		if entry := q.slashedValidators[removedIdx]; entry != nil && entry.Permanent {
+			if q.permanentlySlashedAddrs == nil {
+				q.permanentlySlashedAddrs = make(map[types.Address]bool)
+			}
+			q.permanentlySlashedAddrs[addr] = true
+		}
+	}
 
 	removed := q.validators.RemoveValidatorByAddr(addr)
+	if removed && removedIdx >= 0 {
+		// Audit 2026-12-15: slashedValidators/validatorAttestations/randaoCommits
+		// are keyed by live slice index; removal shifts every later validator
+		// down by one, so remap those entries (dropping the removed one).
+		q.shiftValidatorIndexedStateLocked(removedIdx)
+	}
 
 	// Always invalidate the caches, even when nothing was removed: a caller
 	// that reaches this path is reacting to a validator-set-affecting
@@ -933,6 +958,53 @@ func (q *QPOS) RemoveStakingValidator(addr types.Address) bool {
 	q.committeeCache = make(map[uint64][]*Validator)
 
 	return removed
+}
+
+// shiftValidatorIndexedStateLocked re-keys the per-index slashing,
+// attestation and RANDAO maps after validator slice index removedIdx was
+// removed. Caller must hold q.mu.
+func (q *QPOS) shiftValidatorIndexedStateLocked(removedIdx int) {
+	if len(q.slashedValidators) > 0 {
+		next := make(map[int]*SlashedEntry, len(q.slashedValidators))
+		for idx, entry := range q.slashedValidators {
+			switch {
+			case idx < removedIdx:
+				next[idx] = entry
+			case idx > removedIdx:
+				next[idx-1] = entry
+			}
+		}
+		q.slashedValidators = next
+	}
+	if len(q.validatorAttestations) > 0 {
+		next := make(map[int]map[uint64]*Attestation, len(q.validatorAttestations))
+		for idx, slots := range q.validatorAttestations {
+			switch {
+			case idx < removedIdx:
+				next[idx] = slots
+			case idx > removedIdx:
+				next[idx-1] = slots
+			}
+		}
+		q.validatorAttestations = next
+	}
+	if len(q.randaoCommits) > 0 {
+		for epoch, commits := range q.randaoCommits {
+			if len(commits) == 0 {
+				continue
+			}
+			next := make(map[int]types.Hash, len(commits))
+			for idx, h := range commits {
+				switch {
+				case idx < removedIdx:
+					next[idx] = h
+				case idx > removedIdx:
+					next[idx-1] = h
+				}
+			}
+			q.randaoCommits[epoch] = next
+		}
+	}
 }
 
 // AttachValidatorPublicKey records the base Dilithium3 identity key for a

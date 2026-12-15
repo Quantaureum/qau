@@ -4816,6 +4816,14 @@ func (s *StateDB) ExportAccounts(batchSize int) (<-chan SnapAccountExport, <-cha
 // 5s per entry). Now collects batchSize entries under the lock, releases it,
 // sends from the batch, then re-acquires for the next batch.
 func (s *StateDB) ExportStorage(addr types.Address, batchSize int) (<-chan SnapStorageExport, <-chan error) {
+	return s.ExportStorageFrom(addr, types.Hash{}, batchSize)
+}
+
+// ExportStorageFrom streams storage slots whose key is strictly greater than
+// startKey (or all slots when startKey is zero), in ascending key order.
+// Audit 2026-12-15: serveStorage previously ignored StartKey, so continuation
+// pages re-served the first page forever.
+func (s *StateDB) ExportStorageFrom(addr types.Address, fromKey types.Hash, batchSize int) (<-chan SnapStorageExport, <-chan error) {
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
@@ -4845,6 +4853,9 @@ func (s *StateDB) ExportStorage(addr types.Address, batchSize int) (<-chan SnapS
 		// goroutine's recover) left s.mu permanently RLock'd, freezing all
 		// StateDB writers.
 		var startKey []byte
+		if fromKey != (types.Hash{}) {
+			startKey = append(append([]byte{}, prefix...), fromKey[:]...)
+		}
 		for {
 			batch := make([]SnapStorageExport, 0, batchSize)
 			var lastKey []byte
@@ -4945,6 +4956,35 @@ func (s *StateDB) ImportStorage(addr types.Address, key, value types.Hash) error
 	// delete exactly what this session imported.
 	s.snapImportedKeys = append(s.snapImportedKeys, storageKey)
 	return s.db.Put(storageKey, value[:])
+}
+
+// VerifyImportedStorage verifies that the storage entries currently present
+// in the durable database for addr hash to the StorageRoot committed in the
+// account record (audit 2026-12-15). Snap sync imports storage after the
+// account-phase root check, so without this a pinned peer could write
+// arbitrary storage slots for requested accounts during the storage phase.
+func (s *StateDB) VerifyImportedStorage(addr types.Address) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	accountKey := append(accountPrefix, addr[:]...)
+	data, err := s.db.Get(accountKey)
+	if err != nil {
+		return fmt.Errorf("VerifyImportedStorage: account %x not found: %w", addr[:8], err)
+	}
+	acc, err := DecodeAccount(data)
+	if err != nil {
+		return fmt.Errorf("VerifyImportedStorage: decode account %x: %w", addr[:8], err)
+	}
+	root, err := s.computeStorageRoot(addr, nil)
+	if err != nil {
+		return fmt.Errorf("VerifyImportedStorage: compute storage root %x: %w", addr[:8], err)
+	}
+	if root != acc.StorageRoot {
+		return fmt.Errorf("VerifyImportedStorage: account %x storage root mismatch: computed=%x account=%x",
+			addr[:8], root[:8], acc.StorageRoot[:8])
+	}
+	return nil
 }
 
 // ImportCode imports contract bytecode.

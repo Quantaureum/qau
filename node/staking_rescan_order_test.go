@@ -448,15 +448,9 @@ func TestStakingRescanOrder_FourOpInterleaveWithMidBlockClaim(t *testing.T) {
 }
 
 // TestStakingRescanOrder_MaxValidatorsCapacityMatchesLive pins the capacity
-// corner: with MaxValidators=1 the second staker would be rejected IF the
-// transaction-mirroring path enforced capacity. It does not — AddStakeFromTx
-// (the function the live block path calls) has no capacity gate; capacity is
-// enforced at the staking state-transition entry Stake(), reached via the
-// RPC/executor adapter, so the replay inherits exactly the live behavior:
-// both stakers are accounted. The assertion of record is that observed live
-// behavior, NOT a fabricated rejection; because both paths call the same
-// function, any future capacity gate added to AddStakeFromTx reaches live and
-// rescan simultaneously and this test tracks it.
+// corner after the audit 2026-12-15 cap enforcement: with MaxValidators=1
+// AddStakeFromTx rejects the second staker, and both the live block path and
+// the chain rescan must land on the identical state (only v1 admitted).
 func TestStakingRescanOrder_MaxValidatorsCapacityMatchesLive(t *testing.T) {
 	env := newStakingScanEnv(t)
 	v1, pk1 := env.validator("cap-v1")
@@ -480,22 +474,21 @@ func TestStakingRescanOrder_MaxValidatorsCapacityMatchesLive(t *testing.T) {
 	}
 	rescanned.syncQPOSValidatorsFromStaking()
 
-	// Both stakers are accounted on both sides: capacity is not a property of
-	// the mirroring path, and live behavior is the contract.
+	// Only v1 is admitted on both sides; v2 is rejected by MaxValidators=1.
 	requireEqualStates(t,
 		takeStakingSnapshot(t, live.stakingManager, v1, v2),
 		takeStakingSnapshot(t, rescanned.stakingManager, v1, v2))
 	wantStake(t, live, v1, stakingTestQAU(32))
-	wantStake(t, live, v2, stakingTestQAU(40))
 	wantStake(t, rescanned, v1, stakingTestQAU(32))
-	wantStake(t, rescanned, v2, stakingTestQAU(40))
-	if got := live.stakingManager.GetTotalStaked().String(); got != stakingTestQAU(72).String() {
-		t.Fatalf("live total staked = %s, want 72 QAU (both admitted)", got)
+	for label, n := range map[string]*Node{"live": live, "rescan": rescanned} {
+		if _, err := n.stakingManager.GetStake(v2); err == nil {
+			t.Fatalf("%s admitted v2 despite MaxValidators=1", label)
+		}
+		if got := n.stakingManager.GetTotalStaked().String(); got != stakingTestQAU(32).String() {
+			t.Fatalf("%s total staked = %s, want 32 QAU (capacity capped)", label, got)
+		}
 	}
-	if got := rescanned.stakingManager.GetTotalStaked().String(); got != stakingTestQAU(72).String() {
-		t.Fatalf("rescan total staked = %s, want 72 QAU (both admitted)", got)
-	}
-	// The consensus set mirrors both stakers on both sides.
+	// The consensus set mirrors only v1 on both sides.
 	for _, tc := range []struct {
 		label string
 		qpos  *consensus.QPOS
@@ -503,13 +496,16 @@ func TestStakingRescanOrder_MaxValidatorsCapacityMatchesLive(t *testing.T) {
 		want  *big.Int
 	}{
 		{"live", live.blockProducer.QPOS(), v1, stakingTestQAU(32)},
-		{"live", live.blockProducer.QPOS(), v2, stakingTestQAU(40)},
 		{"rescan", rescanned.blockProducer.QPOS(), v1, stakingTestQAU(32)},
-		{"rescan", rescanned.blockProducer.QPOS(), v2, stakingTestQAU(40)},
 	} {
 		v := tc.qpos.GetValidatorSet().GetValidator(tc.addr)
 		if v == nil || v.Stake.Cmp(tc.want) != 0 {
 			t.Fatalf("%s QPOS for %x = %+v, want stake %s", tc.label, tc.addr[:8], v, tc.want)
+		}
+	}
+	for label, n := range map[string]*Node{"live": live, "rescan": rescanned} {
+		if v := n.blockProducer.QPOS().GetValidatorSet().GetValidator(v2); v != nil {
+			t.Fatalf("%s QPOS admitted v2 despite MaxValidators=1: %+v", label, v)
 		}
 	}
 }

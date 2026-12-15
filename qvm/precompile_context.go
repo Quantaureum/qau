@@ -199,19 +199,14 @@ func executePrecompiledAtomic(reg *precompiled.Registry, addr types.Address, sta
 // caller is the immediate invoker of the precompile (the executor's `caller`
 // param for top-level Call; env.ctx.Address for a nested call). origin is
 // the outermost EOA (preserved across nested calls). value is the call
-// value. isStatic reports whether the frame is a STATICALL.
+// value. kind is the call flavor (CALL/STATICCALL/DELEGATECALL/CALLCODE).
 func executePrecompiledAtomicV2(reg *precompiled.Registry, addr types.Address, stateDB StateDB,
 	caller, origin types.Address, value *big.Int, blockTime int64, chainID uint64,
-	isStatic bool, input []byte, callGas uint64) ([]byte, uint64, error) {
+	kind precompiled.CallKind, input []byte, callGas uint64) ([]byte, uint64, error) {
 
 	var bt uint64
 	if blockTime > 0 {
 		bt = uint64(blockTime)
-	}
-
-	kind := precompiled.CallKindCall
-	if isStatic {
-		kind = precompiled.CallKindStaticCall
 	}
 
 	ctx := precompiled.PrecompileContext{

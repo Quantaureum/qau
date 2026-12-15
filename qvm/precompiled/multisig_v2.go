@@ -86,6 +86,13 @@ func newMultisigV2Precompiled() *MultisigV2Precompiled {
 // Address returns the V2 contract address (0x67).
 func (c *MultisigV2Precompiled) Address() types.Address { return c.contract }
 
+// IsStateful implements StatefulPrecompiledContract (audit 2026-12-15).
+// 0x67 mutates wallet/proposal storage and can transfer balances; without
+// this declaration STATICCALL chains and eth_call accepted it as "pure".
+func (c *MultisigV2Precompiled) IsStateful() bool { return true }
+
+var _ StatefulPrecompiledContract = (*MultisigV2Precompiled)(nil)
+
 // RequiredGas reports the gas schedule for a given calldata prefix. Mirrors
 // the legacy semantics: the first byte selects the action; <4 bytes is a
 // query and only charged the cheap query cost.
@@ -123,6 +130,11 @@ func (c *MultisigV2Precompiled) Run(input []byte) ([]byte, error) {
 func (c *MultisigV2Precompiled) RunWithContextV2(ctx PrecompileContext, stateDB MultisigStateDB, input []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Audit 2026-12-15: defense in depth — never mutate state under a
+	// STATICCALL context even if a caller bypasses the registry guard.
+	if ctx.CallKind == CallKindStaticCall {
+		return nil, errors.New("multisig v2: stateful precompile forbidden in static call")
+	}
 	c.stateDB = stateDB
 	c.ctx = ctx
 	if len(input) < 1 {

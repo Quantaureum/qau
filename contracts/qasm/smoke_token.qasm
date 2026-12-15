@@ -78,6 +78,13 @@ dispatch:
     EQ
     JUMPI @fn_transfer
 
+    // Unknown selector: revert instead of falling through into fn_ping
+    // (audit 2026-12-15).
+    POP
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+
 // ---- ping() -> returns 42 (0x2a) ----
 fn_ping:
     JUMPDEST

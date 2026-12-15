@@ -188,11 +188,19 @@ func TestSnapSkeletonDefect_ForkRollbackNoStateLoopsAreBounded(t *testing.T) {
 		s.mu.Unlock()
 	}
 
+	deliverSeq := uint64(0)
 	deliver := func() {
 		// Errors other than ErrForkDetected (e.g. ErrParentNotFound while the
 		// fork point is temporarily absent) are part of the cycle; only the
 		// rollback count and the final store state are load-bearing here.
-		_ = s.ProcessBlock(forkBlk)
+		// Audit 2026-12-15: fork acceptance counts DISTINCT block hashes, so
+		// simulate distinct peer responses rather than replaying one block.
+		deliverSeq++
+		clone := *forkBlk
+		hdr := *forkBlk.Header
+		hdr.Timestamp += int64(deliverSeq)
+		clone.Header = &hdr
+		_ = s.ProcessBlock(&clone)
 	}
 
 	// Cycle 1: tip re-stored, three detections (peerCount floor = 3) →
@@ -262,8 +270,12 @@ func TestSnapSkeletonDefect_ForkRollbackNormalPathUnaffected(t *testing.T) {
 		rollbackCalls++
 	})
 
-	for i := 0; i < 3; i++ {
-		_ = s.ProcessBlock(forkBlk)
+	for i := uint64(1); i <= 3; i++ {
+		clone := *forkBlk
+		hdr := *forkBlk.Header
+		hdr.Timestamp += int64(i)
+		clone.Header = &hdr
+		_ = s.ProcessBlock(&clone)
 	}
 	if rollbackCalls != 1 {
 		t.Fatalf("rollbackCalls = %d, want 1 — the normal fork acceptance must still run", rollbackCalls)
@@ -437,5 +449,37 @@ func TestSnapSyncWaitForPivot_FastPathStillProgresses(t *testing.T) {
 	}
 	if got.Header.Height != 6 {
 		t.Fatalf("takeNextBlock returned height %d, want 6", got.Header.Height)
+	}
+}
+
+// TestAudit_ForkAcceptanceRejectsRepeatedSameBlock is the audit 2026-12-15
+// regression: one peer replaying the same signed conflicting block three
+// times used to satisfy the peerCount threshold and force a rollback.
+func TestAudit_ForkAcceptanceRejectsRepeatedSameBlock(t *testing.T) {
+	s, bs, _ := r38p1_08_newSyncerWithStore(t)
+	blocks := snapDefect_chainWithTx(t, s, bs, 5)
+	s.mu.Lock()
+	s.currentHeight = 5
+	s.syncing = true
+	s.mu.Unlock()
+	atomic.StoreInt32(&s.syncActive, 1)
+
+	fork := r38p1_08_makeValidChildHeader(blocks[4].Header)
+	fork.ParentHash = types.Hash{0xEE}
+	fork.Signature = make([]byte, 3293)
+	fork.StateRoot = types.Hash{0xAA}
+	fork.ReceiptRoot = types.Hash{0xBB}
+	forkBlk := &encoding.Block{Header: fork, Transactions: nil}
+
+	rollbackCalls := 0
+	s.SetOnForkRollback(func(forkHeight uint64) { rollbackCalls++ })
+	for i := 0; i < 5; i++ {
+		_ = s.ProcessBlock(forkBlk)
+	}
+	if rollbackCalls != 0 {
+		t.Fatalf("repeated identical fork block accepted: rollbackCalls = %d, want 0", rollbackCalls)
+	}
+	if got := s.CurrentHeight(); got != 5 {
+		t.Fatalf("currentHeight = %d, want 5 (no rollback)", got)
 	}
 }

@@ -605,6 +605,11 @@ func (sm *StakingManager) Stake(addr types.Address, amount *big.Int, commission 
 		if sm.config.MaxStakeAmount.Sign() > 0 && newAmount.Cmp(sm.config.MaxStakeAmount) > 0 {
 			return errors.New("stake exceeds maximum allowed")
 		}
+		// Audit 2026-12-15: a 1-wei top-up after a full unstake must not
+		// reactivate a below-minimum validator.
+		if sm.config.MinStakeAmount.Sign() > 0 && newAmount.Cmp(sm.config.MinStakeAmount) < 0 {
+			return ErrInsufficientStake
+		}
 
 		// FIX: Before resetting StakeHeight, calculate and accumulate
 		// pending rewards so they are not lost. Uses the same 5% APY formula
@@ -1049,6 +1054,9 @@ func (sm *StakingManager) SyncFromChain(txs []ChainTransaction) error {
 			if sm.config.MaxStakeAmount.Sign() > 0 && newAmount.Cmp(sm.config.MaxStakeAmount) > 0 {
 				continue // skip: would exceed max stake
 			}
+			if sm.config.MinStakeAmount.Sign() > 0 && newAmount.Cmp(sm.config.MinStakeAmount) < 0 {
+				continue // skip: dust top-up below minimum
+			}
 			// SECURITY (reward-amplification fix): see AddStakeFromTx. Reset
 			// StakeHeight so the added principal accrues from the current block
 			// instead of from the original stake time (which would let a user
@@ -1063,6 +1071,9 @@ func (sm *StakingManager) SyncFromChain(txs []ChainTransaction) error {
 			// audit-fix R3-F13: enforce MaxValidators
 			if uint32(len(sm.stakes)) >= sm.config.MaxValidators { //nolint:gosec,G115
 				continue // skip: max validators reached
+			}
+			if sm.config.MaxStakeAmount != nil && sm.config.MaxStakeAmount.Sign() > 0 && tx.Value.Cmp(sm.config.MaxStakeAmount) > 0 {
+				continue // skip: exceeds max stake
 			}
 			sm.stakes[tx.From] = &StakeInfo{
 				Address: tx.From,
@@ -1300,6 +1311,11 @@ func (sm *StakingManager) AddStakeFromTx(from types.Address, value *big.Int, blo
 		if sm.config.MaxStakeAmount.Sign() > 0 && newAmount.Cmp(sm.config.MaxStakeAmount) > 0 {
 			return errors.New("stake exceeds maximum allowed")
 		}
+		// Audit 2026-12-15: reject dust top-ups that would reactivate a
+		// below-minimum validator.
+		if sm.config.MinStakeAmount.Sign() > 0 && newAmount.Cmp(sm.config.MinStakeAmount) < 0 {
+			return ErrInsufficientStake
+		}
 		// FIX: Before resetting StakeHeight, calculate and accumulate
 		// pending rewards so they are not lost (same as Stake()).
 		if existingStake.PendingRewards == nil {
@@ -1336,6 +1352,14 @@ func (sm *StakingManager) AddStakeFromTx(from types.Address, value *big.Int, blo
 		// audit-fix R3-M3: check MinStakeAmount for new validators (mirrors Stake())
 		if value.Cmp(sm.config.MinStakeAmount) < 0 {
 			return ErrInsufficientStake
+		}
+		// Audit 2026-12-15: the tx-driven new-validator branch skipped both
+		// the anti-dominance MaxStakeAmount and the MaxValidators cap.
+		if sm.config.MaxStakeAmount != nil && sm.config.MaxStakeAmount.Sign() > 0 && value.Cmp(sm.config.MaxStakeAmount) > 0 {
+			return errors.New("stake exceeds maximum allowed")
+		}
+		if sm.config.MaxValidators > 0 && uint32(len(sm.stakes)) >= sm.config.MaxValidators { //nolint:gosec,G115
+			return errors.New("maximum validators reached")
 		}
 		sm.stakes[from] = &StakeInfo{
 			Address:        from,

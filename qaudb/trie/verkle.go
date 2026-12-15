@@ -1003,6 +1003,13 @@ func (p *VerkleProof) verifyInclusion(root types.Hash) bool {
 				return false
 			}
 			pathIndex := int(stem[depth]) // #nosec G115 -- byte value 0..255 fits in int
+			// Audit 2026-12-15: recomputeParent lets a sibling overwrite the
+			// path-child slot at pathIndex. A proof carrying such a sibling
+			// can keep the real parent hash while substituting a forged
+			// leaf/value in Path. Reject it before recomputation.
+			if siblingOccupiesPathSlot(p.Siblings[i], pathIndex) {
+				return false
+			}
 			parent = recomputeParent(child, p.Siblings[i], pathIndex)
 			depth++
 		}
@@ -1095,6 +1102,11 @@ func (p *VerkleProof) verifyExclusion(root types.Hash) bool {
 				return false
 			}
 			pathIndex := int(stem[depth]) // #nosec G115 -- byte value 0..255 fits in int
+			// Audit 2026-12-15: reject a sibling that targets the path slot
+			// (see verifyInclusion).
+			if siblingOccupiesPathSlot(p.Siblings[i], pathIndex) {
+				return false
+			}
 			parent = recomputeParent(child, p.Siblings[i], pathIndex)
 			depth++
 		}
@@ -1204,6 +1216,19 @@ func (p *VerkleProof) verifyExclusionEvidence(forkDepth int) bool {
 // For a 256-ary tree, siblings must include all 256 child hashes at their correct indices.
 // Empty slots are represented as zero hashes.
 // The pathIndex indicates where the child is positioned.
+// siblingOccupiesPathSlot reports whether any sibling claims the same child
+// index as the path child. Such a sibling would overwrite the path child
+// inside recomputeParent, allowing a forged leaf/value to hash up to the
+// real parent.
+func siblingOccupiesPathSlot(siblings []SiblingWithIdx, pathIndex int) bool {
+	for _, sib := range siblings {
+		if sib.Idx == pathIndex {
+			return true
+		}
+	}
+	return false
+}
+
 func recomputeParent(child types.Hash, siblings []SiblingWithIdx, pathIndex int) types.Hash {
 	// Build full children array with 256 entries
 	var children [BranchingFactor]types.Hash

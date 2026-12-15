@@ -20,10 +20,15 @@ import (
 )
 
 // appliedValidatorKeyBlocks dedupes per-block side effects, same contract as
-// markStakingBlockApplied (R81-STAKING-DEDUPE).
+// markStakingBlockApplied (R81-STAKING-DEDUPE). Bounded like the staking map:
+// the unrestricted map retained one entry per canonical block for the whole
+// process lifetime (audit 2026-12-15).
+const maxAppliedVKBlocks = 4096
+
 var (
-	appliedVKBlocks   = make(map[[32]byte]struct{})
-	appliedVKBlocksMu sync.Mutex
+	appliedVKBlocks      = make(map[[32]byte]struct{})
+	appliedVKBlocksOrder [][32]byte
+	appliedVKBlocksMu    sync.Mutex
 )
 
 func (n *Node) markVKBlockApplied(hash [32]byte) bool {
@@ -33,6 +38,12 @@ func (n *Node) markVKBlockApplied(hash [32]byte) bool {
 		return false
 	}
 	appliedVKBlocks[hash] = struct{}{}
+	appliedVKBlocksOrder = append(appliedVKBlocksOrder, hash)
+	if len(appliedVKBlocksOrder) > maxAppliedVKBlocks {
+		evict := appliedVKBlocksOrder[0]
+		appliedVKBlocksOrder = appliedVKBlocksOrder[1:]
+		delete(appliedVKBlocks, evict)
+	}
 	return true
 }
 
@@ -70,7 +81,11 @@ func (n *Node) syncValidatorKeysFromBlock(blk *encoding.Block) {
 			*tx.To != economics.ValidatorKeyRegistryAddress {
 			continue
 		}
-		epoch := qpos.GetCurrentSlot() / 32 // SlotsPerEpoch
+		// Audit 2026-12-15: bind the activation-epoch check to the block's
+		// own epoch. GetCurrentSlot() is wall-clock based, so live processing
+		// and later replay/restart disagreed on rotate_session acceptance
+		// (actEpoch > currentEpoch), diverging the session-key registry.
+		epoch := blk.Header.Epoch
 		if err := qpos.ApplyValidatorKeyTx(tx.From, tx.Data, blk.Header.Height, epoch); err != nil {
 			nodeLog.Warn("validator-key op rejected: height=%d from=%x err=%v",
 				blk.Header.Height, tx.From, err)
@@ -146,7 +161,8 @@ func (n *Node) loadVKSnapshots() {
 				*tx.To != economics.ValidatorKeyRegistryAddress {
 				continue
 			}
-			epoch := qpos.GetCurrentSlot() / 32
+			// Same deterministic per-block epoch as the live path.
+			epoch := blk.Header.Epoch
 			if err := qpos.ApplyValidatorKeyTx(tx.From, tx.Data, height, epoch); err != nil {
 				nodeLog.Warn("vk replay op rejected: h=%d err=%v", height, err)
 				continue

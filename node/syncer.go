@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"crypto/sha256"
@@ -123,6 +124,7 @@ type pendingBlockEntry struct {
 // (eth/66 request-response pairing) instead of relying on polling.
 type pendingHeaderRequest struct {
 	fromHeight uint64
+	toHeight   uint64
 	step       uint64 // Skip+1
 	deadline   time.Time
 }
@@ -267,17 +269,26 @@ type Syncer struct {
 	// and attributable (matches Ethereum's one-server-per-snap model).
 	snapServerPeer   p2p.PeerID
 	snapServerChosen bool
+	// Audit 2026-12-15: storage/bytecode phase state. Wanted sets gate
+	// responses to exactly what the completed account phase requested and
+	// snapDataPhase closes the handlers once both phases are done, so a
+	// pinned peer cannot keep writing state after the session ends.
+	snapCodeWanted map[types.Hash]bool
+	snapDataPhase  bool
+	// Audit 2026-12-15: cumulative byte budget for storage/bytecode responses
+	// in one snap session (entry-count caps alone are not enough).
+	snapDataBytes uint64
 
 	// ETHEREUM-PARITY SYNC (2026-08-13): extended sync protocol client state.
-	forkID             [32]byte                         // cached fork id broadcast in status (genesis+networkID derived)
-	fullSyncMode       int32                            // atomic; 1 = re-execute every block during sync (--sync.mode=full)
-	nextSyncReqID      uint64                           // monotonic request IDs for header/receipt requests (eth/66 style)
-	pendingHeaderReqs  map[uint64]*pendingHeaderRequest // in-flight HeaderReq by RequestID
-	skeletonHeaders    map[uint64]*encoding.BlockHeader // header-first verified skeleton headers by height
-	skeletonTip        uint64                           // highest skeleton-verified height
-	skeletonReqNext    uint64                           // next height to request for the skeleton
-	pendingReceiptReqs map[uint64]bool                  // in-flight ReceiptReq IDs
-	receiptSyncHeight  uint64                           // highest height whose receipts were requested
+	forkID             [32]byte                           // cached fork id broadcast in status (genesis+networkID derived)
+	fullSyncMode       int32                              // atomic; 1 = re-execute every block during sync (--sync.mode=full)
+	nextSyncReqID      uint64                             // monotonic request IDs for header/receipt requests (eth/66 style)
+	pendingHeaderReqs  map[uint64]*pendingHeaderRequest   // in-flight HeaderReq by RequestID
+	skeletonHeaders    map[uint64]*encoding.BlockHeader   // header-first verified skeleton headers by height
+	skeletonTip        uint64                             // highest skeleton-verified height
+	skeletonReqNext    uint64                             // next height to request for the skeleton
+	pendingReceiptReqs map[uint64]map[types.Hash]struct{} // in-flight ReceiptReq IDs -> requested block hashes
+	receiptSyncHeight  uint64                             // highest height whose receipts were requested
 
 	onForkRollback func(forkHeight uint64)
 	// R87-STATE-TRUST (2026-08-29): reports the outcome of every state-root
@@ -334,6 +345,12 @@ type Syncer struct {
 	// consensus determines the canonical chain, not a local counter).
 	// This replaces the old hardcoded forkRollbackCount limit.
 	forkRecoveryAttempts map[uint64]int
+	forkSeenBlocks       map[uint64]map[types.Hash]struct{} // distinct conflicting block hashes counted per fork point
+	// Audit 2026-12-15: storage continuation state (requested StartKey and
+	// page count per account) to reject out-of-order/replayed pages and cap
+	// infinite continuation loops.
+	snapStorageReqStart map[types.Address]types.Hash
+	snapStoragePages    map[types.Address]uint32
 
 	// forkAbandonedHash records, per accepted fork height, the hash of OUR
 	// block at that height at the moment we rolled back — i.e. the branch we
@@ -548,7 +565,7 @@ func NewSyncer(host *p2p.Host, blockStore *block.BlockStore, stateDB *state.Stat
 		// ETHEREUM-PARITY SYNC (2026-08-13): extended sync client maps.
 		pendingHeaderReqs:    make(map[uint64]*pendingHeaderRequest),
 		skeletonHeaders:      make(map[uint64]*encoding.BlockHeader),
-		pendingReceiptReqs:   make(map[uint64]bool),
+		pendingReceiptReqs:   make(map[uint64]map[types.Hash]struct{}),
 		forkRecoveryAttempts: make(map[uint64]int),
 		forkAccepted:         make(map[uint64]bool),
 		forkAbandonedHash:    make(map[uint64]types.Hash),
@@ -1254,7 +1271,6 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 				// → accept it as canonical.
 
 				s.mu.Lock()
-				attempts := s.forkRecoveryAttempts[forkPoint]
 				alreadyAccepted := s.forkAccepted[forkPoint]
 				alreadyRefused := s.forkRefusedFinality[forkPoint]
 				peerCount := s.safePeerCount()
@@ -1285,8 +1301,27 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 					return ErrForkDetected
 				}
 
-				// Increment attempt counter
+				// Increment attempt counter. Audit 2026-12-15: perform the
+				// duplicate check and increment in one critical section (the
+				// old read-modify-write used a stale lock-outside attempts
+				// value) and bound the per-fork-point seen set.
 				s.mu.Lock()
+				if s.forkSeenBlocks == nil {
+					s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
+				}
+				if s.forkSeenBlocks[forkPoint] == nil {
+					s.forkSeenBlocks[forkPoint] = make(map[types.Hash]struct{})
+				}
+				if _, dup := s.forkSeenBlocks[forkPoint][blockHash]; dup {
+					s.mu.Unlock()
+					return ErrForkDetected
+				}
+				if len(s.forkSeenBlocks[forkPoint]) >= 1024 {
+					s.mu.Unlock()
+					return ErrForkDetected
+				}
+				s.forkSeenBlocks[forkPoint][blockHash] = struct{}{}
+				attempts := s.forkRecoveryAttempts[forkPoint]
 				s.forkRecoveryAttempts[forkPoint] = attempts + 1
 				s.mu.Unlock()
 
@@ -1358,6 +1393,7 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 						// we abandoned, so only its descendants are dropped.
 						s.forkAbandonedHash[forkPoint] = ourHash
 						s.forkRecoveryAttempts = make(map[uint64]int)
+						s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
 						// Fast cascade: pre-set next 100 lower heights to peerCount-1
 						// so they are accepted on the first attempt. This avoids the
 						// slow 15s-per-level cascade that can take hours for deep forks.
@@ -1440,6 +1476,7 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 						// branch above — remember which branch we abandoned.
 						s.forkAbandonedHash[forkPoint] = ourHash
 						s.forkRecoveryAttempts = make(map[uint64]int)
+						s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
 						for i := uint64(1); i <= 100 && forkPoint > i; i++ {
 							s.forkRecoveryAttempts[forkPoint-i] = peerCount - 1
 						}
@@ -3887,6 +3924,9 @@ func (s *Syncer) buildStatusMessage() *p2p.StatusMessage {
 		ValidatorAddress: s.validatorAddress,
 		ForkID:           forkID,
 	}
+	if s.p2pHost != nil {
+		status.SenderPeerID = string(s.p2pHost.ID())
+	}
 
 	// TSS-R7-09 (2026-09): sign the status so peers register the
 	// validator↔PeerID mapping (host.go only trusts a status carrying a valid
@@ -3917,12 +3957,17 @@ func (s *Syncer) buildStatusMessage() *p2p.StatusMessage {
 			status.SessionNonce = nonce
 			base := p2p.EncodeStatusMessage(status) // no sig yet
 			if len(base) >= 104 {
-				signed := make([]byte, 0, 104+8+16)
+				signed := make([]byte, 0, 104+8+16+64)
 				signed = append(signed, base[:104]...)
 				var tsBytes [8]byte
 				binary.BigEndian.PutUint64(tsBytes[:], status.Timestamp)
 				signed = append(signed, tsBytes[:]...)
 				signed = append(signed, nonce[:]...)
+				// V4 (audit 2026-12-15): bind the signature to our transport
+				// PeerID so peers cannot relay the status as their own.
+				if len(status.SenderPeerID) > 0 {
+					signed = append(signed, []byte(status.SenderPeerID)...)
+				}
 				if sig, serr := s.validatorSignKey.Sign(signed); serr == nil {
 					status.ValidatorSignature = sig
 				} else {
@@ -4583,7 +4628,13 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	s.snapAccountCh = make(chan struct{}, 1)
 	// AUDIT-FULL IN-05: new snap session — forget the previous server pin.
 	s.snapServerChosen = false
+	s.snapServerPeer = ""
 	s.snapStorageWanted = make(map[types.Address]bool)
+	s.snapCodeWanted = make(map[types.Hash]bool)
+	s.snapDataPhase = false
+	s.snapDataBytes = 0
+	s.snapStorageReqStart = make(map[types.Address]types.Hash)
+	s.snapStoragePages = make(map[types.Address]uint32)
 	// R58-SNAP-FALLBACK (2026-08-18): reset the stateDB key ledger so a later
 	// ClearSnapImport only deletes keys written by THIS snap session.
 	if s.stateDB != nil {
@@ -4711,7 +4762,14 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 					}
 				}
 				s.snapSyncing = false
+				s.snapSyncCompleted = false
 				s.snapAccounts = nil
+				s.snapCodeWanted = nil
+				s.snapStorageWanted = nil
+				s.snapDataPhase = false
+				s.snapDataBytes = 0
+				s.snapServerChosen = false
+				s.snapServerPeer = ""
 				s.SetFullSyncMode(true)
 				s.mu.Unlock()
 				return
@@ -4747,7 +4805,14 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 			}
 		}
 		s.snapSyncing = false
+		s.snapSyncCompleted = false
 		s.snapAccounts = nil
+		s.snapCodeWanted = nil
+		s.snapStorageWanted = nil
+		s.snapDataPhase = false
+		s.snapDataBytes = 0
+		s.snapServerChosen = false
+		s.snapServerPeer = ""
 		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
@@ -4862,41 +4927,57 @@ func (s *Syncer) completeSnapSync() {
 		s.snapSyncing = false
 		s.snapSyncCompleted = false
 		s.snapAccounts = nil
+		s.snapCodeWanted = nil
 		s.snapStorageWanted = nil
+		s.snapDataPhase = false
+		s.snapDataBytes = 0
 		s.snapServerChosen = false
+		s.snapServerPeer = ""
 		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
 	}
 	// every block instead of trusting downloaded state.
-	if s.blockValidator != nil {
-		computedRoot := s.stateDB.Root()
-		// Get the expected state root from the snap target block header
-		if s.snapTargetHeader != nil {
-			expectedRoot := s.snapTargetHeader.StateRoot
-			if computedRoot != expectedRoot {
-				syncLog.Error("Snap sync: STATE ROOT MISMATCH after import! computed=%x expected=%x — snap sync data may be from a malicious or corrupted peer",
-					computedRoot[:8], expectedRoot[:8])
-				// 1. Discard ALL state imported by this snap session.
-				if s.stateDB != nil {
-					if err := s.stateDB.ClearSnapImport(); err != nil {
-						syncLog.Error("Snap sync: failed to clear imported state: %v", err)
-					} else {
-						syncLog.Warn("Snap sync: discarded imported state — falling back to FULL sync (geth-style state-sync abort)")
-					}
+	if s.blockValidator != nil && s.snapTargetHeader != nil {
+		// Audit 2026-12-15: verify the REBUILT trie root over the durable
+		// accounts, not stateDB.Root() — ImportAccount only writes raw DB
+		// keys and never updates the in-memory trie, so the old comparison
+		// was vacuously true for any header whose StateRoot equalled the
+		// stale pre-snap root.
+		computedRoot := types.Hash{}
+		var rebuildErr error
+		if s.stateDB != nil {
+			computedRoot, rebuildErr = s.stateDB.RebuildTrieFromAccounts()
+		} else {
+			rebuildErr = fmt.Errorf("stateDB is nil")
+		}
+		expectedRoot := s.snapTargetHeader.StateRoot
+		if rebuildErr != nil || computedRoot != expectedRoot {
+			syncLog.Error("Snap sync: STATE ROOT MISMATCH after import! computed=%x expected=%x err=%v — snap sync data may be from a malicious or corrupted peer",
+				computedRoot[:8], expectedRoot[:8], rebuildErr)
+			// 1. Discard ALL state imported by this snap session.
+			if s.stateDB != nil {
+				if err := s.stateDB.ClearSnapImport(); err != nil {
+					syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+				} else {
+					syncLog.Warn("Snap sync: discarded imported state — falling back to FULL sync (geth-style state-sync abort)")
 				}
-				// 2. Reset every snap session flag so no stale snap state leaks.
-				s.snapSyncing = false
-				s.snapSyncCompleted = false
-				s.snapAccounts = nil
-				s.snapStorageWanted = nil
-				s.snapServerChosen = false
-				// 3. Force full sync: re-execute every block from the last
-				//    verified height instead of trusting downloaded state.
-				s.SetFullSyncMode(true)
-				s.mu.Unlock()
-				return
 			}
+			// 2. Reset every snap session flag so no stale snap state leaks.
+			s.snapSyncing = false
+			s.snapSyncCompleted = false
+			s.snapAccounts = nil
+			s.snapStorageWanted = nil
+			s.snapServerChosen = false
+			s.snapCodeWanted = nil
+			s.snapDataPhase = false
+			s.snapDataBytes = 0
+			s.snapServerPeer = ""
+			// 3. Force full sync: re-execute every block from the last
+			//    verified height instead of trusting downloaded state.
+			s.SetFullSyncMode(true)
+			s.mu.Unlock()
+			return
 		}
 	}
 
@@ -4974,8 +5055,14 @@ func (s *Syncer) completeSnapSync() {
 				s.snapSyncing = false
 				s.snapSyncCompleted = false
 				s.snapAccounts = nil
+				s.snapCodeWanted = nil
 				s.snapStorageWanted = nil
+				s.snapDataPhase = false
+				s.snapDataBytes = 0
+				s.snapStorageReqStart = nil
+				s.snapStoragePages = nil
 				s.snapServerChosen = false
+				s.snapServerPeer = ""
 				if s.stateDB != nil {
 					if err := s.stateDB.ClearSnapImport(); err != nil {
 						syncLog.Error("Snap sync: failed to clear imported state after failed pivot install: %v", err)
@@ -5067,6 +5154,28 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 
 	syncLog.Info("Snap sync phases: %d distinct code hashes, %d accounts with storage", len(codeHashes), len(storageAddrs))
 
+	// Audit 2026-12-15: register the exact code-hash/account sets and open
+	// the data phase BEFORE sending requests, so responses are accepted only
+	// for requested items and the handlers close when both phases finish.
+	s.mu.Lock()
+	s.snapCodeWanted = make(map[types.Hash]bool, len(codeHashes))
+	for _, h := range codeHashes {
+		s.snapCodeWanted[h] = true
+	}
+	s.snapStorageWanted = make(map[types.Address]bool, len(storageAddrs))
+	for _, addr := range storageAddrs {
+		s.snapStorageWanted[addr] = true
+	}
+	s.snapDataPhase = len(codeHashes) > 0 || len(storageAddrs) > 0
+	s.snapDataBytes = 0
+	s.snapStorageReqStart = make(map[types.Address]types.Hash)
+	s.snapStoragePages = make(map[types.Address]uint32)
+	if !s.snapDataPhase {
+		s.snapServerChosen = false
+		s.snapServerPeer = ""
+	}
+	s.mu.Unlock()
+
 	// Bytecode phase: batched requests of up to MaxSnapBytecodePerResponse.
 	for i := 0; i < len(codeHashes); i += p2p.MaxSnapBytecodePerResponse {
 		end := i + p2p.MaxSnapBytecodePerResponse
@@ -5078,31 +5187,80 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 
 	// Storage phase: one paged request per account; continuation pages are
 	// driven by MoreComing in HandleSnapStorageResponse.
-	// AUDIT H-11: record the requested account set so unsolicited storage
-	// responses can be rejected in HandleSnapStorageResponse.
-	s.mu.Lock()
-	s.snapStorageWanted = make(map[types.Address]bool, len(storageAddrs))
-	for _, addr := range storageAddrs {
-		s.snapStorageWanted[addr] = true
-	}
-	s.mu.Unlock()
-
 	var zeroKey types.Hash
 	for _, addr := range storageAddrs {
 		s.requestSnapStorage(addr, zeroKey)
 	}
 }
 
+// maybeFinishSnapDataPhaseLocked closes the post-account bytecode/storage
+// phase once every requested code hash and account has been answered. Caller
+// must hold s.mu.
+func (s *Syncer) maybeFinishSnapDataPhaseLocked() {
+	if !s.snapDataPhase {
+		return
+	}
+	if len(s.snapCodeWanted) == 0 && len(s.snapStorageWanted) == 0 {
+		s.snapDataPhase = false
+		s.snapServerChosen = false
+		s.snapServerPeer = ""
+	}
+}
+
+// maxSnapDataBytes bounds the total storage/bytecode payload imported in one
+// snap session (audit 2026-12-15).
+const maxSnapDataBytes uint64 = 2 << 30
+
+// abortSnapSession fails closed: discards imported snap data, closes the
+// session, and switches to full sync.
+func (s *Syncer) abortSnapSession(reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stateDB != nil {
+		if err := s.stateDB.ClearSnapImport(); err != nil {
+			syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+		} else {
+			syncLog.Warn("Snap sync: discarded imported state — %s, falling back to FULL sync (fail-closed)", reason)
+		}
+	}
+	s.snapSyncing = false
+	s.snapAccounts = nil
+	s.snapCodeWanted = nil
+	s.snapStorageWanted = nil
+	s.snapDataPhase = false
+	s.snapDataBytes = 0
+	s.snapStorageReqStart = nil
+	s.snapStoragePages = nil
+	s.snapServerChosen = false
+	s.snapServerPeer = ""
+	s.SetFullSyncMode(true)
+}
+
 func (s *Syncer) HandleSnapBytecodeResponse(from p2p.PeerID, resp *p2p.SnapBytecodeResponse) {
 	// AUDIT-FULL IN-05: bytecode must come from the pinned session server.
+	// Audit 2026-12-15: also require the active data phase, the session's
+	// block height, and that the hash was actually requested.
 	s.mu.RLock()
 	pinned := s.snapServerChosen && s.snapServerPeer == from
+	phase := s.snapDataPhase
+	target := s.snapTargetBlock
 	s.mu.RUnlock()
-	if !pinned {
-		syncLog.Warn("Snap sync: REJECTING bytecode response from non-pinned peer %x", from.String()[:8])
+	if !pinned || !phase {
+		syncLog.Warn("Snap sync: REJECTING bytecode response from non-pinned peer %x or outside data phase", from.String()[:8])
+		return
+	}
+	if resp.BlockHeight != target {
+		syncLog.Warn("Snap sync: REJECTING bytecode response for height %d (session target %d)", resp.BlockHeight, target)
 		return
 	}
 	for _, entry := range resp.Entries {
+		s.mu.RLock()
+		wanted := s.snapCodeWanted[entry.Hash]
+		s.mu.RUnlock()
+		if !wanted {
+			syncLog.Warn("Snap sync: REJECTING unsolicited bytecode %x (hash not requested)", entry.Hash[:8])
+			continue
+		}
 		// AUDIT H-11 (2026-08-14): verify the advertised code hash matches
 		// the actual bytecode before importing. Without this check a
 		// malicious peer could serve arbitrary code under a hash we
@@ -5112,9 +5270,23 @@ func (s *Syncer) HandleSnapBytecodeResponse(from p2p.PeerID, resp *p2p.SnapBytec
 			syncLog.Error("Snap sync: REJECTING bytecode %x — keccak256(code) mismatch (malicious or corrupt peer)", entry.Hash[:8])
 			continue
 		}
+		s.mu.Lock()
+		s.snapDataBytes += uint64(len(entry.Code))
+		overBudget := s.snapDataBytes > maxSnapDataBytes
+		s.mu.Unlock()
+		if overBudget {
+			syncLog.Error("Snap sync: ABORTING — bytecode payload exceeded session byte budget (%d bytes)", maxSnapDataBytes)
+			s.abortSnapSession("snap data byte budget exceeded")
+			return
+		}
 		if err := s.stateDB.ImportCode(entry.Hash, entry.Code); err != nil {
 			syncLog.Error("Snap sync: failed to import code %x: %v", entry.Hash[:8], err)
+			continue
 		}
+		s.mu.Lock()
+		delete(s.snapCodeWanted, entry.Hash)
+		s.maybeFinishSnapDataPhaseLocked()
+		s.mu.Unlock()
 	}
 }
 
@@ -5124,11 +5296,21 @@ func (s *Syncer) HandleSnapBytecodeResponse(from p2p.PeerID, resp *p2p.SnapBytec
 // MoreComing responses trigger a continuation request for the same account.
 func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorageResponse) {
 	// AUDIT-FULL IN-05: storage must come from the pinned session server.
+	// Audit 2026-12-15: also require the active data phase, session height
+	// and the exact requested account; the old handler stayed open after the
+	// session completed because snapServerChosen/snapStorageWanted were
+	// never cleared.
 	s.mu.RLock()
 	pinned := s.snapServerChosen && s.snapServerPeer == from
+	phase := s.snapDataPhase
+	target := s.snapTargetBlock
 	s.mu.RUnlock()
-	if !pinned {
-		syncLog.Warn("Snap sync: REJECTING storage response from non-pinned peer %x", from.String()[:8])
+	if !pinned || !phase {
+		syncLog.Warn("Snap sync: REJECTING storage response from non-pinned peer %x or outside data phase", from.String()[:8])
+		return
+	}
+	if resp.BlockHeight != target {
+		syncLog.Warn("Snap sync: REJECTING storage response for height %d (session target %d)", resp.BlockHeight, target)
 		return
 	}
 	var addr types.Address
@@ -5139,14 +5321,67 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 	// gate a malicious peer could inject arbitrary storage slots for any
 	// address (the state-root check in completeSnapSync only covers the
 	// account phase, not post-import storage writes).
-	s.mu.Lock()
+	s.mu.RLock()
 	wanted := s.snapStorageWanted[addr]
-	s.mu.Unlock()
+	expectedStart := s.snapStorageReqStart[addr]
+	pageCount := s.snapStoragePages[addr]
+	s.mu.RUnlock()
 	if !wanted {
 		syncLog.Warn("Snap sync: REJECTING unsolicited storage response for %x (not in requested account set)", addr[:8])
 		return
 	}
+	// Audit 2026-12-15: enforce monotonic keys and page continuity; reject
+	// empty MoreComing pages and cap continuation pages per account.
+	const maxSnapStoragePages = 100000
+	if resp.MoreComing && len(resp.Entries) == 0 {
+		syncLog.Error("Snap sync: ABORTING — empty MoreComing storage page for %x", addr[:8])
+		s.abortSnapSession("empty storage continuation page")
+		return
+	}
+	var prevKey types.Hash
+	hasPrev := false
+	if pageCount > 0 || expectedStart != (types.Hash{}) {
+		prevKey = expectedStart
+		hasPrev = true
+	}
+	for _, entry := range resp.Entries {
+		if hasPrev && bytes.Compare(entry.Key[:], prevKey[:]) <= 0 {
+			syncLog.Error("Snap sync: ABORTING — non-monotonic storage key for %x (pages=%d)", addr[:8], pageCount)
+			s.abortSnapSession("non-monotonic storage page")
+			return
+		}
+		prevKey = entry.Key
+		hasPrev = true
+	}
+	if pageCount >= maxSnapStoragePages {
+		syncLog.Error("Snap sync: ABORTING — storage continuation page cap exceeded for %x", addr[:8])
+		s.abortSnapSession("storage page cap exceeded")
+		return
+	}
+	s.mu.Lock()
+	if !s.snapDataPhase {
+		s.mu.Unlock()
+		return
+	}
+	if s.snapStoragePages == nil {
+		s.snapStoragePages = make(map[types.Address]uint32)
+	}
+	s.snapStoragePages[addr] = pageCount + 1
+	s.mu.Unlock()
 
+	var payloadBytes uint64
+	for _, entry := range resp.Entries {
+		payloadBytes += uint64(len(entry.Key) + len(entry.Value))
+	}
+	s.mu.Lock()
+	s.snapDataBytes += payloadBytes
+	overBudget := s.snapDataBytes > maxSnapDataBytes
+	s.mu.Unlock()
+	if overBudget {
+		syncLog.Error("Snap sync: ABORTING — storage payload exceeded session byte budget (%d bytes)", maxSnapDataBytes)
+		s.abortSnapSession("snap data byte budget exceeded")
+		return
+	}
 	imported := 0
 	for _, entry := range resp.Entries {
 		if err := s.stateDB.ImportStorage(addr, entry.Key, entry.Value); err != nil {
@@ -5187,6 +5422,11 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		}
 		s.snapSyncing = false
 		s.snapAccounts = nil
+		s.snapCodeWanted = nil
+		s.snapStorageWanted = nil
+		s.snapDataPhase = false
+		s.snapServerChosen = false
+		s.snapServerPeer = ""
 		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
@@ -5199,14 +5439,49 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 			startKey = resp.Entries[n-1].Key
 		}
 		s.requestSnapStorage(addr, startKey)
+		return
 	}
+	// Audit 2026-12-15: verify the complete imported storage set against the
+	// account record's StorageRoot (the account record itself is bound by the
+	// rebuilt state root). Fail closed on mismatch exactly like truncation.
+	if s.stateDB != nil {
+		if verr := s.stateDB.VerifyImportedStorage(addr); verr != nil {
+			syncLog.Error("Snap sync: ABORTING — imported storage for account %x failed storage-root verification: %v", addr[:8], verr)
+			s.mu.Lock()
+			if cerr := s.stateDB.ClearSnapImport(); cerr != nil {
+				syncLog.Error("Snap sync: failed to clear imported state: %v", cerr)
+			} else {
+				syncLog.Warn("Snap sync: discarded imported state — storage root mismatch, falling back to FULL sync (fail-closed)")
+			}
+			s.snapSyncing = false
+			s.snapAccounts = nil
+			s.snapCodeWanted = nil
+			s.snapStorageWanted = nil
+			s.snapDataPhase = false
+			s.snapServerChosen = false
+			s.snapServerPeer = ""
+			s.SetFullSyncMode(true)
+			s.mu.Unlock()
+			return
+		}
+	}
+	// Final page for this account: drop it from the wanted set and close the
+	// phase once all requested storage/code has arrived.
+	s.mu.Lock()
+	delete(s.snapStorageWanted, addr)
+	s.maybeFinishSnapDataPhaseLocked()
+	s.mu.Unlock()
 }
 
 // requestSnapStorage asks peers for one page of an account's storage slots.
 func (s *Syncer) requestSnapStorage(addr types.Address, startKey types.Hash) {
-	s.mu.RLock()
+	s.mu.Lock()
 	target := s.snapTargetBlock
-	s.mu.RUnlock()
+	if s.snapStorageReqStart == nil {
+		s.snapStorageReqStart = make(map[types.Address]types.Hash)
+	}
+	s.snapStorageReqStart[addr] = startKey
+	s.mu.Unlock()
 
 	var acctHash types.Hash
 	copy(acctHash[12:32], addr[:]) // address in the low 20 bytes of the wire field
@@ -5274,6 +5549,10 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 		step = 1
 	}
 
+	toHeight := pending.toHeight
+	if toHeight == 0 {
+		toHeight = pending.fromHeight + skeletonHeadersPerReq - 1
+	}
 	var prevHash types.Hash
 	var prevHeight uint64
 	imported := 0
@@ -5282,6 +5561,22 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 		if err != nil || hdr == nil {
 			syncLog.Warn("HandleHeaderResponse: bad header %d in response (reqID=%d): %v", i, resp.RequestID, err)
 			break
+		}
+		// Audit 2026-12-15: bind the response to the requested height range
+		// and require a valid proposer signature. Previously any peer could
+		// answer a broadcast request with an arbitrary unsigned header at
+		// any height (e.g. a forged snap pivot header).
+		if hdr.Height < pending.fromHeight || hdr.Height > toHeight {
+			syncLog.Warn("HandleHeaderResponse: header height %d outside requested range [%d,%d] (reqID=%d)",
+				hdr.Height, pending.fromHeight, toHeight, resp.RequestID)
+			break
+		}
+		if s.blockValidator != nil {
+			if sigErr := s.blockValidator.ValidateSignature(hdr); sigErr != nil {
+				syncLog.Warn("HandleHeaderResponse: rejecting header %d with invalid proposer signature (reqID=%d): %v",
+					hdr.Height, resp.RequestID, sigErr)
+				break
+			}
 		}
 		if i > 0 {
 			if hdr.Height != prevHeight+step {
@@ -5292,6 +5587,16 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 			if step == 1 && hdr.ParentHash != prevHash {
 				syncLog.Warn("HandleHeaderResponse: parent hash mismatch at height %d (reqID=%d) — peer served an inconsistent chain", hdr.Height, resp.RequestID)
 				break
+			}
+		} else if hdr.Height > 1 && s.blockStore != nil {
+			// Anchor the first header of the response to the canonical block
+			// we already hold one height below, when available.
+			if prevBlk, err := s.blockStore.GetBlockByHeight(hdr.Height - 1); err == nil && prevBlk != nil && prevBlk.Header != nil {
+				if want := block.ComputeBlockHash(prevBlk.Header); hdr.ParentHash != want {
+					syncLog.Warn("HandleHeaderResponse: first header %d parent %x does not link to stored block %x (reqID=%d)",
+						hdr.Height, hdr.ParentHash[:8], want[:8], resp.RequestID)
+					break
+				}
 			}
 		}
 		prevHash = block.ComputeBlockHash(hdr)
@@ -5380,6 +5685,7 @@ func (s *Syncer) requestSkeletonHeadersLocked() {
 		}
 		s.pendingHeaderReqs[reqID] = &pendingHeaderRequest{
 			fromHeight: from,
+			toHeight:   from + count - 1,
 			step:       1,
 			deadline:   now.Add(skeletonReqTimeout),
 		}
@@ -5392,7 +5698,7 @@ func (s *Syncer) requestSkeletonHeadersLocked() {
 // Receipts are keyed by transaction hash in the block store.
 func (s *Syncer) HandleReceiptResponse(resp *p2p.ReceiptResponse) {
 	s.mu.Lock()
-	_, ok := s.pendingReceiptReqs[resp.RequestID]
+	requested, ok := s.pendingReceiptReqs[resp.RequestID]
 	if ok {
 		delete(s.pendingReceiptReqs, resp.RequestID)
 	}
@@ -5401,15 +5707,99 @@ func (s *Syncer) HandleReceiptResponse(resp *p2p.ReceiptResponse) {
 		syncLog.Debug("HandleReceiptResponse: dropping unsolicited response (reqID=%d)", resp.RequestID)
 		return
 	}
+	if s.blockStore == nil {
+		return
+	}
 
 	stored := 0
 	for _, set := range resp.Sets {
+		// Audit 2026-12-15: a receipt set is accepted only when it answers
+		// a requested block, covers every transaction in that stored block
+		// exactly once with matching Hashes/Indices, and its committed
+		// receipt hashes reproduce the block header's ReceiptRoot. The old
+		// handler blindly stored any peer-supplied receipt by TxHash,
+		// allowing forged Status=1 receipts that bypass the staking gate.
+		bh := types.Hash(set.BlockHash)
+		if _, wanted := requested[bh]; !wanted {
+			syncLog.Warn("HandleReceiptResponse: rejecting set for unrequested block %x", bh[:8])
+			continue
+		}
+		blk, err := s.blockStore.GetBlock(bh)
+		if err != nil || blk == nil || blk.Header == nil {
+			syncLog.Warn("HandleReceiptResponse: block %x not found in store", bh[:8])
+			continue
+		}
+		if len(blk.Transactions) == 0 || len(set.Receipts) != len(blk.Transactions) {
+			syncLog.Warn("HandleReceiptResponse: receipt/transaction count mismatch for block %x (%d receipts, %d txs)",
+				bh[:8], len(set.Receipts), len(blk.Transactions))
+			continue
+		}
+		byIndex := make(map[uint32]*encoding.StoredReceipt, len(blk.Transactions))
+		valid := true
 		for _, raw := range set.Receipts {
-			receipt, err := encoding.UnmarshalReceipt(raw)
-			if err != nil || receipt == nil {
-				continue
+			receipt, uerr := encoding.UnmarshalReceipt(raw)
+			if uerr != nil || receipt == nil {
+				valid = false
+				break
 			}
-			if err := s.blockStore.StoreReceipt(receipt); err != nil {
+			idx := int(receipt.TxIndex)
+			if receipt.BlockHash != bh || receipt.BlockNumber != blk.Header.Height ||
+				idx < 0 || idx >= len(blk.Transactions) {
+				valid = false
+				break
+			}
+			if _, dup := byIndex[receipt.TxIndex]; dup {
+				valid = false
+				break
+			}
+			if blk.Transactions[idx].Hash() != receipt.TxHash {
+				valid = false
+				break
+			}
+			byIndex[receipt.TxIndex] = receipt
+		}
+		if !valid || len(byIndex) != len(blk.Transactions) {
+			syncLog.Warn("HandleReceiptResponse: invalid receipt set for block %x (fields/indices do not match block)", bh[:8])
+			continue
+		}
+		receiptHashes := make([]types.Hash, 0, len(blk.Transactions))
+		ordered := make([]*encoding.StoredReceipt, 0, len(blk.Transactions))
+		for i := range blk.Transactions {
+			sr := byIndex[uint32(i)]
+			if sr == nil {
+				valid = false
+				break
+			}
+			tr := &txpool.Receipt{
+				TxHash:      sr.TxHash,
+				BlockHash:   sr.BlockHash,
+				BlockNumber: sr.BlockNumber,
+				TxIndex:     sr.TxIndex,
+				Status:      sr.Status,
+				GasUsed:     sr.GasUsed,
+				Error:       sr.Error,
+			}
+			for _, lg := range sr.Logs {
+				if lg == nil {
+					continue
+				}
+				tr.Logs = append(tr.Logs, &txpool.Log{Address: lg.Address, Topics: lg.Topics, Data: lg.Data})
+			}
+			receiptHashes = append(receiptHashes, tr.Hash())
+			ordered = append(ordered, sr)
+		}
+		if !valid || len(receiptHashes) != len(blk.Transactions) {
+			continue
+		}
+		if core.ComputeReceiptRoot(receiptHashes) != blk.Header.ReceiptRoot {
+			syncLog.Warn("HandleReceiptResponse: receipt root mismatch for block %x — rejecting forged receipts", bh[:8])
+			continue
+		}
+		for _, sr := range ordered {
+			if has, _ := s.blockStore.HasReceipt(sr.TxHash); has {
+				continue // never overwrite an existing canonical receipt
+			}
+			if err := s.blockStore.StoreReceipt(sr); err != nil {
 				syncLog.Warn("HandleReceiptResponse: store receipt failed: %v", err)
 				continue
 			}
@@ -5471,7 +5861,11 @@ func (s *Syncer) requestReceiptsLocked() {
 		syncLog.Error("requestReceiptsLocked: encode failed: %v", err)
 		return
 	}
-	s.pendingReceiptReqs[reqID] = true
+	reqSet := make(map[types.Hash]struct{}, len(hashes))
+	for _, h := range hashes {
+		reqSet[types.Hash(h)] = struct{}{}
+	}
+	s.pendingReceiptReqs[reqID] = reqSet
 	s.receiptSyncHeight = to
 	s.safeBroadcastRaw(s.ctx, msg)
 }

@@ -245,19 +245,15 @@ function buildModule(realGlobal: typeof globalThis): QuantumCryptoModule {
     randomBytes: (length: number): Uint8Array => {
       const arr = new Uint8Array(length);
       // Use the Web Crypto subtle / Node webcrypto randomValues — both available
-      // on Node 18+ and all modern browsers. Falls back to Math.random if
-      // neither exists (e.g. exotic runtimes) with a warning, so the SDK still
-      // functions for non-cryptographic use. Dilithium3 seed randomness should
-      // come from a caller-controlled CSPRNG in production key generation.
+      // on Node 18+ and all modern browsers. Audit 2026-12-15: fail closed when
+      // no CSPRNG exists; the old Math.random fallback silently produced
+      // predictable Dilithium3 private-key seeds.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const c = (globalThis as any).crypto;
-      if (c && typeof c.getRandomValues === 'function') {
-        c.getRandomValues(arr);
-      } else {
-        for (let i = 0; i < length; i++) {
-          arr[i] = Math.floor(Math.random() * 256);
-        }
+      if (!c || typeof c.getRandomValues !== 'function') {
+        throw new Error('secure random source unavailable: crypto.getRandomValues is required for key generation');
       }
+      c.getRandomValues(arr);
       return arr;
     },
   };

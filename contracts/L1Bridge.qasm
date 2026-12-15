@@ -71,8 +71,14 @@
 .CODE
 code_start:
     // ===== function dispatcher =====
-    CALLDATASIZE
+    // QVM LT pops a=top, b=second and returns a < b, so push 4 BEFORE
+    // CALLDATASIZE to compute calldatasize < 4 (same pattern as the other
+    // QASM contracts). The previous CALLDATASIZE-first order computed
+    // 4 < calldatasize and sent every call longer than 4 bytes (all
+    // non-trivial calldata: recordFinalizedBatch, processWithdrawal) straight
+    // to STOP without executing the handler.
     PUSH1 0x04
+    CALLDATASIZE
     LT
     ISZERO
     JUMPI @dispatch
@@ -101,6 +107,11 @@ dispatch:
     PUSH4 0xb4d3d1a0
     EQ
     JUMPI @fn_recordFinalizedBatch
+
+    DUP1
+    PUSH4 0xd0c4f1a7
+    EQ
+    JUMPI @fn_recordWithdrawalRoot
 
     DUP1
     PUSH4 0xc5e4f2b8
@@ -180,6 +191,37 @@ fn_recordFinalizedBatch:
     PUSH1 0x00
     RETURN
 
+    // ===== recordWithdrawalRoot(uint256 batchIndex, bytes32 withdrawalRoot) =====
+    //   owner only. Records the dedicated withdrawal-tree root for the batch
+    //   in slot batchIndex + 0x2000 (state roots stay in batchIndex + 0x1000).
+    // Calldata: [4:36]=batchIndex, [36:68]=withdrawalRoot
+    // returns: uint256 1 (success)
+fn_recordWithdrawalRoot:
+    JUMPDEST
+    POP
+    CALLER
+    PUSH1 0x00
+    SLOAD
+    EQ
+    ISZERO
+    JUMPI @not_owner
+
+    PUSH1 0x04
+    CALLDATALOAD
+    PUSH2 0x2000
+    ADD
+    PUSH1 0x24
+    CALLDATALOAD
+    SWAP1
+    SSTORE
+
+    PUSH1 0x01
+    PUSH1 0x00
+    MSTORE
+    PUSH1 0x20
+    PUSH1 0x00
+    RETURN
+
     // ===== processWithdrawal(...) =====
     //   verifies a Merkle withdrawal proof and releases locked QAU.
     //
@@ -220,10 +262,11 @@ fn_processWithdrawal:
     POP
 
     //   --- step 1: verify the batch is finalized ---
-    //   load batchIndex, compute storageKey = batchIndex + 0x1000
+    //   load batchIndex, compute storageKey = batchIndex + 0x2000
+    //   (withdrawal-tree root; the state root lives in batchIndex + 0x1000)
     PUSH1 0x44              // [offset=68]
     CALLDATALOAD            // [batchIndex]
-    PUSH2 0x1000            // [batchIndex, 0x1000]
+    PUSH2 0x2000            // [batchIndex, 0x2000]
     ADD                     // [storageKey]
     SLOAD                   // [storedStateRoot]
 
@@ -244,8 +287,23 @@ fn_processWithdrawal:
     PUSH1 0xa0              // [batchIndex, 160]
     SHL                     // SHL(shift=160, value=batchIndex) = batchIndex << 160
     PUSH1 0x04              // [batchIndex<<160, offset=4]
-    CALLDATALOAD            // [batchIndex<<160, withdrawer]
+    CALLDATALOAD            // [batchIndex<<160, withdrawer word]
+    // The withdrawer calldata word must be canonical (upper 12 bytes zero).
+    // The leaf hash and the CALL recipient use only the low 20 bytes, while
+    // the dsKey below is OR-ed with the full 32-byte word: a non-canonical
+    // high prefix yields a different dsKey for the same leaf/address and
+    // lets the same Merkle proof be replayed to drain the bridge liquidity.
+    DUP1                    // [batchIndex<<160, withdrawer, withdrawer]
+    PUSH1 0xa0              // [batchIndex<<160, withdrawer, withdrawer, 160]
+    SHR                     // SHR(shift=160, value=withdrawer) = withdrawer >> 160
+    ISZERO                  // high 12 bytes zero?
+    ISZERO                  // high 12 bytes non-zero?
+    JUMPI @withdrawer_not_canonical
     OR                      // OR(a=withdrawer, b=batchIndex<<160) = dsKey
+    // Audit 2026-12-15: set the top bit so processed-withdrawal markers live
+    // in their own storage namespace (never alias owner/liquidity/root slots).
+    PUSH32 0x8000000000000000000000000000000000000000000000000000000000000000
+    OR
 
     //   check whether dsKey is already marked
     DUP1                    // [dsKey, dsKey]
@@ -310,15 +368,33 @@ fn_processWithdrawal:
     STATICCALL              // [dsKey, success]
     ISZERO                  // [dsKey, failed]
     JUMPI @leaf_hash_failed
-    POP                     // [dsKey]
+    // JUMPI consumes both the destination and the ISZERO flag, so the stack
+    // already holds [dsKey] here. (The former trailing POP popped dsKey
+    // itself and drove every later Merkle iteration into stack underflow.)
     //   mem[0x00:0x20] = leafHash (= initial currentHash, entering the Merkle loop)
     // Stack: [dsKey]
 
-    //   mem[0xa0] = withdrawer address value (loaded from calldata[4:36], used to extract bits in the loop)
+    //   mem[0x1a0] = treeKey = SHA256(withdrawer[20] || txIndex[4])
+    //   (matches rollup.ComputeWithdrawalTreeKey; the old contract extracted
+    //   the path bits from the raw withdrawer address, so honest Go proofs
+    //   never verified and multiple withdrawals per address collided)
+    PUSH1 0x64              // [dsKey, offset=100]
+    CALLDATALOAD            // [dsKey, txIndex_word]
+    PUSH2 0x0178
+    MSTORE                  // mem[0x178:0x198] = txIndex word (low 4 at 0x194)
     PUSH1 0x04              // [dsKey, offset=4]
-    CALLDATALOAD            // [dsKey, addr_value]
-    PUSH1 0xa0              // [dsKey, addr_value, 0xa0]
-    MSTORE                  // mem[0xa0] = addr_value
+    CALLDATALOAD            // [dsKey, withdrawer_word]
+    PUSH2 0x0174
+    MSTORE                  // mem[0x174:0x194] = withdrawer word (low 20 at 0x180)
+    GAS
+    PUSH1 0x02
+    PUSH2 0x0180
+    PUSH1 0x18
+    PUSH2 0x01a0
+    PUSH1 0x20
+    STATICCALL              // [dsKey, success]
+    ISZERO
+    JUMPI @leaf_hash_failed
     // Stack: [dsKey]
 
     //   mem[0xc0] = 0 (loop counter)
@@ -363,19 +439,16 @@ merkle_loop:
     SUB                     // SUB(a=159, b=i) = 159 - i
     // Stack: [dsKey, bitIndex]
 
-    //   compute byte32_index = 12 + (bitIndex / 8)
-    //   the address is left-padded with 12 zero bytes, so address byte 0 sits at byte 12 of the 32-byte value
+    //   byte32_index = bitIndex / 8 (treeKey lives at mem[0x1a0], 32-byte word)
     DUP1                    // [dsKey, bitIndex, bitIndex]
     PUSH1 0x08              // [dsKey, bitIndex, bitIndex, 8]
     SWAP1                   // [dsKey, bitIndex, 8, bitIndex]
     DIV                     // DIV(a=bitIndex, b=8) = bitIndex / 8
-    PUSH1 0x0c              // [dsKey, bitIndex, bitIndex/8, 12]
-    ADD                     // ADD(a=12, b=bitIndex/8) = 12 + bitIndex/8
     // Stack: [dsKey, bitIndex, byte32_index]
 
-    //   extract the byte: byte = BYTE(byte32_index, addr_value)
-    PUSH1 0xa0
-    MLOAD                   // [dsKey, bitIndex, byte32_index, addr_value]
+    //   extract the byte: byte = BYTE(byte32_index, treeKey)
+    PUSH2 0x01a0
+    MLOAD                   // [dsKey, bitIndex, byte32_index, treeKey]
     SWAP1                   // [dsKey, bitIndex, addr_value, byte32_index]
     BYTE                    // BYTE(i=byte32_index, x=addr_value) = byte
     // Stack: [dsKey, bitIndex, byte]
@@ -467,7 +540,9 @@ merkle_hash:
     //   check whether STATICCALL succeeded
     ISZERO                  // [dsKey, failed]
     JUMPI @hash_failed
-    POP                     // [dsKey] (drop success=1)
+    // JUMPI consumed the ISZERO flag together with the destination; the
+    // stack already holds [dsKey] (the old POP dropped dsKey and caused
+    // the next iteration's STATICCALL/ISZERO to underflow).
 
     //   copy the result to mem[0x00] (the new currentHash)
     PUSH1 0x80
@@ -576,6 +651,10 @@ batch_not_finalized:
     REVERT
 
 already_processed:
+    JUMPDEST
+    REVERT
+
+withdrawer_not_canonical:
     JUMPDEST
     REVERT
 
