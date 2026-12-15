@@ -28,8 +28,8 @@ func (c *Client) SendTransaction(ctx context.Context, tx *types.Transaction) (co
 		return common.Hash{}, errors.NewValidationError("tx", "transaction must be signed")
 	}
 
-	// Encode the transaction to RLP
-	data := tx.RLPEncode()
+	// Encode the transaction in node-compatible protobuf wire format.
+	data := tx.ProtoEncode()
 	hexData := fmt.Sprintf("0x%x", data)
 
 	var result string

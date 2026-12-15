@@ -8,8 +8,10 @@ import (
 	"math/big"
 
 	"github.com/quantaureum/qau/sdks/go-sdk/common"
-	"github.com/quantaureum/qau/sdks/go-sdk/utils"
+	"golang.org/x/crypto/sha3"
 )
+
+func sha3Sum256(data []byte) [32]byte { return sha3.Sum256(data) }
 
 // Transaction represents a blockchain transaction.
 type Transaction struct {
@@ -34,6 +36,13 @@ type Transaction struct {
 	V         *big.Int
 	R         *big.Int
 	S         *big.Int
+
+	// Node-compatible protobuf signature fields (audit 2026-12-15).
+	Version   uint32 // Wire version (0 is omitted on the wire)
+	Type      uint8  // Tx type (0 = transfer)
+	From      common.Address
+	PublicKey []byte // Sender Dilithium3 public key (1952 bytes)
+	ChainID   uint64
 
 	// Cached values
 	hash *common.Hash
@@ -176,8 +185,16 @@ func (tx *Transaction) GetSignature() []byte {
 // Copy creates a deep copy of the transaction.
 func (tx *Transaction) Copy() *Transaction {
 	cpy := &Transaction{
-		Nonce: tx.Nonce,
-		Gas:   tx.Gas,
+		Nonce:   tx.Nonce,
+		Gas:     tx.Gas,
+		Version: tx.Version,
+		Type:    tx.Type,
+		From:    tx.From,
+		ChainID: tx.ChainID,
+	}
+	if tx.PublicKey != nil {
+		cpy.PublicKey = make([]byte, len(tx.PublicKey))
+		copy(cpy.PublicKey, tx.PublicKey)
 	}
 
 	if tx.To != nil {
@@ -232,14 +249,9 @@ func (tx *Transaction) Hash() common.Hash {
 		return *tx.hash
 	}
 
-	var rlpData []byte
-	if tx.IsSigned() {
-		rlpData = tx.RLPEncode()
-	} else {
-		rlpData = tx.RLPEncodeUnsigned()
-	}
-
-	hash := utils.Keccak256Hash(rlpData)
+	encoded := tx.ProtoEncode()
+	sum := sha3Sum256(encoded)
+	hash := common.BytesToHash(sum[:])
 	tx.hash = &hash
 	return hash
 }
@@ -261,9 +273,17 @@ func (tx *Transaction) RLPEncodeUnsigned() []byte {
 // RLPEncodeForSigning returns the RLP encoding for signing with the given chain ID.
 // This implements EIP-155 replay protection.
 func (tx *Transaction) RLPEncodeForSigning(chainID *big.Int) []byte {
-	var buf bytes.Buffer
-	tx.encodeForSigningRLP(&buf, chainID)
-	return buf.Bytes()
+	// Audit 2026-12-15: node-compatible protobuf signing preimage (domain
+	// separator + protobuf bytes with empty signature/public key). ChainID is
+	// carried in the protobuf field rather than EIP-155 RLP.
+	cp := tx.Copy()
+	if chainID != nil {
+		cp.ChainID = chainID.Uint64()
+	}
+	pre := make([]byte, 0, len(signingDomainSeparator)+64)
+	pre = append(pre, signingDomainSeparator...)
+	pre = append(pre, cp.protoEncodeForSigning()...)
+	return pre
 }
 
 // EncodeRLP implements the rlp.Encoder interface.
