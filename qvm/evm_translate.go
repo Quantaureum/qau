@@ -277,7 +277,11 @@ func IsEVMBytecode(code []byte) bool {
 // protocol marker (e.g. via a versioned contract-metadata header), add
 // this marker to that header rather than replacing it. Mirrors the RLP
 // envelope versioning pattern from rollup/l1_anchor.go P3-RL-04.
-const EVMTranslatedMarker = "\xfa\xe5\xfe\x91\x4d\xe6\xe0\xe1"
+// Audit 2026-12-15: the marker bytes are eight QVM NOPs (0x05) rather than
+// invalid-opcode bytes. Every execution path (interpreter, JIT, QuickValidate,
+// ValidateDeployedCode) skips NOPs, so translated EVM bytecode is executable
+// again while isEVMTranslatedCode still detects the fixed prefix.
+const EVMTranslatedMarker = "\x05\x05\x05\x05\x05\x05\x05\x05"
 
 // TranslateEVMBytecode translates EVM bytecode to QVM bytecode. P3-QV-03
 // (2026-08-03): prepends EVMTranslatedMarker to the output so downstream
@@ -286,7 +290,7 @@ const EVMTranslatedMarker = "\xfa\xe5\xfe\x91\x4d\xe6\xe0\xe1"
 // could unintentionally emit those bytes, reversing stack-pop order).
 // Callers that strip the marker after TranslateEVMBytecode (if any)
 // MUST clear the EVMCompatible flag — otherwise they would lose the
-// intent of the marker. The marker is NOT a QVM opcode and is skipped
+// intent of the marker. The marker is eight QVM NOP opcodes and is skipped
 // by the QVM interpreter's PC stepper in opRead-bytecode execution
 // (the marker is REMOVED by Create / Create2 before runtime use, or
 // -- per ops-defined behavior -- the executor rejects contracts with

@@ -1048,6 +1048,27 @@ rem_gate1:
     REVERT
 rem_gate2:
     JUMPDEST
+    // Audit 2026-12-15: refuse when the router already holds stray LP tokens,
+    // because pair.burn burns the router's ENTIRE LP balance (stray LP would
+    // otherwise be stealable by anyone calling removeLiquidity(1)).
+    PUSH1 0x00
+    SLOAD
+    PUSH2 0x180
+    MSTORE
+    PUSH4 0x70a08231       // balanceOf(address)
+    PUSH2 0x1a0
+    MSTORE
+    ADDRESS
+    PUSH2 0x1c0
+    MSTORE
+    PUSH2 @rem_lp_checked
+    JUMP @helper_call1
+rem_lp_checked:
+    JUMPDEST
+    PUSH1 0x00
+    EQ
+    ISZERO
+    JUMPI @rem_stray
     // ---- pair LP transferFrom(user, router, lp) ----
     // target = pair; from=user@0x1c0; to=router(=ADDRESS)@0x260; wad=lp@0x1e0
     PUSH1 0x00
@@ -1645,6 +1666,12 @@ stf_sent_native:
     PUSH1 0x20
     PUSH1 0x00
     RETURN
+
+rem_stray:
+    JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
 
 code_end:
 

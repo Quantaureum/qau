@@ -203,8 +203,14 @@ fn_start:
 fn_cliff:
     JUMPDEST
     POP
+    // Audit 2026-12-15: cliff() returns the relative cliff duration
+    // (cliffEnd - start), matching the ABI name; it previously returned the
+    // absolute cliffEnd timestamp.
+    PUSH1 0x02
+    SLOAD
     PUSH1 0x03
     SLOAD
+    SUB
     PUSH1 0x00
     MSTORE
     PUSH1 0x20
@@ -214,8 +220,12 @@ fn_cliff:
 fn_duration:
     JUMPDEST
     POP
+    // Relative vesting duration (vestingEnd - start), matching duration().
+    PUSH1 0x02
+    SLOAD
     PUSH1 0x04
     SLOAD
+    SUB
     PUSH1 0x00
     MSTORE
     PUSH1 0x20
