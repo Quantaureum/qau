@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"crypto/sha256"
@@ -345,6 +346,11 @@ type Syncer struct {
 	// This replaces the old hardcoded forkRollbackCount limit.
 	forkRecoveryAttempts map[uint64]int
 	forkSeenBlocks       map[uint64]map[types.Hash]struct{} // distinct conflicting block hashes counted per fork point
+	// Audit 2026-12-15: storage continuation state (requested StartKey and
+	// page count per account) to reject out-of-order/replayed pages and cap
+	// infinite continuation loops.
+	snapStorageReqStart map[types.Address]types.Hash
+	snapStoragePages    map[types.Address]uint32
 
 	// forkAbandonedHash records, per accepted fork height, the hash of OUR
 	// block at that height at the moment we rolled back — i.e. the branch we
@@ -1296,9 +1302,10 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 					return ErrForkDetected
 				}
 
-				// Increment attempt counter. Audit 2026-12-15: count each
-				// distinct conflicting block hash once per fork point so one
-				// peer replaying the same signed block cannot reach peerCount.
+				// Increment attempt counter. Audit 2026-12-15: perform the
+				// duplicate check and increment in one critical section (the
+				// old read-modify-write used a stale lock-outside attempts
+				// value) and bound the per-fork-point seen set.
 				s.mu.Lock()
 				if s.forkSeenBlocks == nil {
 					s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
@@ -1310,7 +1317,12 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 					s.mu.Unlock()
 					return ErrForkDetected
 				}
+				if len(s.forkSeenBlocks[forkPoint]) >= 1024 {
+					s.mu.Unlock()
+					return ErrForkDetected
+				}
 				s.forkSeenBlocks[forkPoint][blockHash] = struct{}{}
+				attempts = s.forkRecoveryAttempts[forkPoint]
 				s.forkRecoveryAttempts[forkPoint] = attempts + 1
 				s.mu.Unlock()
 
@@ -1382,6 +1394,7 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 						// we abandoned, so only its descendants are dropped.
 						s.forkAbandonedHash[forkPoint] = ourHash
 						s.forkRecoveryAttempts = make(map[uint64]int)
+						s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
 						// Fast cascade: pre-set next 100 lower heights to peerCount-1
 						// so they are accepted on the first attempt. This avoids the
 						// slow 15s-per-level cascade that can take hours for deep forks.
@@ -1464,6 +1477,7 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 						// branch above — remember which branch we abandoned.
 						s.forkAbandonedHash[forkPoint] = ourHash
 						s.forkRecoveryAttempts = make(map[uint64]int)
+						s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
 						for i := uint64(1); i <= 100 && forkPoint > i; i++ {
 							s.forkRecoveryAttempts[forkPoint-i] = peerCount - 1
 						}
@@ -4615,10 +4629,13 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	s.snapAccountCh = make(chan struct{}, 1)
 	// AUDIT-FULL IN-05: new snap session — forget the previous server pin.
 	s.snapServerChosen = false
+	s.snapServerPeer = ""
 	s.snapStorageWanted = make(map[types.Address]bool)
 	s.snapCodeWanted = make(map[types.Hash]bool)
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
+	s.snapStorageReqStart = make(map[types.Address]types.Hash)
+	s.snapStoragePages = make(map[types.Address]uint32)
 	// R58-SNAP-FALLBACK (2026-08-18): reset the stateDB key ledger so a later
 	// ClearSnapImport only deletes keys written by THIS snap session.
 	if s.stateDB != nil {
@@ -4746,7 +4763,14 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 					}
 				}
 				s.snapSyncing = false
+				s.snapSyncCompleted = false
 				s.snapAccounts = nil
+				s.snapCodeWanted = nil
+				s.snapStorageWanted = nil
+				s.snapDataPhase = false
+				s.snapDataBytes = 0
+				s.snapServerChosen = false
+				s.snapServerPeer = ""
 				s.SetFullSyncMode(true)
 				s.mu.Unlock()
 				return
@@ -4782,7 +4806,14 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 			}
 		}
 		s.snapSyncing = false
+		s.snapSyncCompleted = false
 		s.snapAccounts = nil
+		s.snapCodeWanted = nil
+		s.snapStorageWanted = nil
+		s.snapDataPhase = false
+		s.snapDataBytes = 0
+		s.snapServerChosen = false
+		s.snapServerPeer = ""
 		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
@@ -4897,8 +4928,12 @@ func (s *Syncer) completeSnapSync() {
 		s.snapSyncing = false
 		s.snapSyncCompleted = false
 		s.snapAccounts = nil
+		s.snapCodeWanted = nil
 		s.snapStorageWanted = nil
+		s.snapDataPhase = false
+		s.snapDataBytes = 0
 		s.snapServerChosen = false
+		s.snapServerPeer = ""
 		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
@@ -4937,6 +4972,8 @@ func (s *Syncer) completeSnapSync() {
 			s.snapServerChosen = false
 			s.snapCodeWanted = nil
 			s.snapDataPhase = false
+			s.snapDataBytes = 0
+			s.snapServerPeer = ""
 			// 3. Force full sync: re-execute every block from the last
 			//    verified height instead of trusting downloaded state.
 			s.SetFullSyncMode(true)
@@ -5019,8 +5056,14 @@ func (s *Syncer) completeSnapSync() {
 				s.snapSyncing = false
 				s.snapSyncCompleted = false
 				s.snapAccounts = nil
+				s.snapCodeWanted = nil
 				s.snapStorageWanted = nil
+				s.snapDataPhase = false
+				s.snapDataBytes = 0
+				s.snapStorageReqStart = nil
+				s.snapStoragePages = nil
 				s.snapServerChosen = false
+				s.snapServerPeer = ""
 				if s.stateDB != nil {
 					if err := s.stateDB.ClearSnapImport(); err != nil {
 						syncLog.Error("Snap sync: failed to clear imported state after failed pivot install: %v", err)
@@ -5126,6 +5169,8 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 	}
 	s.snapDataPhase = len(codeHashes) > 0 || len(storageAddrs) > 0
 	s.snapDataBytes = 0
+	s.snapStorageReqStart = make(map[types.Address]types.Hash)
+	s.snapStoragePages = make(map[types.Address]uint32)
 	if !s.snapDataPhase {
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
@@ -5185,6 +5230,8 @@ func (s *Syncer) abortSnapSession(reason string) {
 	s.snapStorageWanted = nil
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
+	s.snapStorageReqStart = nil
+	s.snapStoragePages = nil
 	s.snapServerChosen = false
 	s.snapServerPeer = ""
 	s.SetFullSyncMode(true)
@@ -5277,11 +5324,51 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 	// account phase, not post-import storage writes).
 	s.mu.RLock()
 	wanted := s.snapStorageWanted[addr]
+	expectedStart := s.snapStorageReqStart[addr]
+	pageCount := s.snapStoragePages[addr]
 	s.mu.RUnlock()
 	if !wanted {
 		syncLog.Warn("Snap sync: REJECTING unsolicited storage response for %x (not in requested account set)", addr[:8])
 		return
 	}
+	// Audit 2026-12-15: enforce monotonic keys and page continuity; reject
+	// empty MoreComing pages and cap continuation pages per account.
+	const maxSnapStoragePages = 100000
+	if resp.MoreComing && len(resp.Entries) == 0 {
+		syncLog.Error("Snap sync: ABORTING — empty MoreComing storage page for %x", addr[:8])
+		s.abortSnapSession("empty storage continuation page")
+		return
+	}
+	var prevKey types.Hash
+	hasPrev := false
+	if pageCount > 0 || expectedStart != (types.Hash{}) {
+		prevKey = expectedStart
+		hasPrev = true
+	}
+	for _, entry := range resp.Entries {
+		if hasPrev && bytes.Compare(entry.Key[:], prevKey[:]) <= 0 {
+			syncLog.Error("Snap sync: ABORTING — non-monotonic storage key for %x (pages=%d)", addr[:8], pageCount)
+			s.abortSnapSession("non-monotonic storage page")
+			return
+		}
+		prevKey = entry.Key
+		hasPrev = true
+	}
+	if pageCount >= maxSnapStoragePages {
+		syncLog.Error("Snap sync: ABORTING — storage continuation page cap exceeded for %x", addr[:8])
+		s.abortSnapSession("storage page cap exceeded")
+		return
+	}
+	s.mu.Lock()
+	if !s.snapDataPhase {
+		s.mu.Unlock()
+		return
+	}
+	if s.snapStoragePages == nil {
+		s.snapStoragePages = make(map[types.Address]uint32)
+	}
+	s.snapStoragePages[addr] = pageCount + 1
+	s.mu.Unlock()
 
 	var payloadBytes uint64
 	for _, entry := range resp.Entries {
@@ -5389,9 +5476,13 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 
 // requestSnapStorage asks peers for one page of an account's storage slots.
 func (s *Syncer) requestSnapStorage(addr types.Address, startKey types.Hash) {
-	s.mu.RLock()
+	s.mu.Lock()
 	target := s.snapTargetBlock
-	s.mu.RUnlock()
+	if s.snapStorageReqStart == nil {
+		s.snapStorageReqStart = make(map[types.Address]types.Hash)
+	}
+	s.snapStorageReqStart[addr] = startKey
+	s.mu.Unlock()
 
 	var acctHash types.Hash
 	copy(acctHash[12:32], addr[:]) // address in the low 20 bytes of the wire field

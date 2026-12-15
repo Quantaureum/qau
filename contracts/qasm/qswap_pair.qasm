@@ -1821,9 +1821,15 @@ skim_have_b1:
     PUSH1 0xc0
     MSTORE
     // d0 = b0 - r0 (transfer only if > 0). Audit 2026-12-15: SUB pops
-    // a=top, b=second, so push r0 first then b0 (the old order computed
-    // r0-b0 and underflowed whenever tokens were in excess); branch to the
-    // transfer only when d0 != 0.
+    // a=top, b=second, so push r0 first then b0. Also reject b0 < r0
+    // explicitly: unsigned SUB would wrap to a huge value and try to
+    // transfer it.
+    PUSH1 0x02
+    SLOAD
+    PUSH1 0xa0
+    MLOAD
+    LT
+    JUMPI @skim_revert
     PUSH1 0x02
     SLOAD
     PUSH1 0xa0
@@ -1856,6 +1862,12 @@ skim_sent0:
 skim_after0:
     JUMPDEST
     // d1 = b1 - r1 (push r1 first then b1, same operand-order fix)
+    PUSH1 0x03
+    SLOAD
+    PUSH1 0xc0
+    MLOAD
+    LT
+    JUMPI @skim_revert
     PUSH1 0x03
     SLOAD
     PUSH1 0xc0
@@ -1893,6 +1905,12 @@ skim_after1:
     PUSH1 0x20
     PUSH1 0x00
     RETURN
+
+skim_revert:
+    JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
 
 code_end:
 

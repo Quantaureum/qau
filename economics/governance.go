@@ -2721,8 +2721,10 @@ func (gm *GovernanceManager) Load() error {
 		return fmt.Errorf("failed to unmarshal governance state: %w", err)
 	}
 
-	// Restore proposals
+	// Restore proposals. Audit 2026-12-15: rebuild voteHistoryUnknown from
+	// scratch so stale flags from a previous Load cannot survive.
 	gm.proposals = make(map[uint64]*Proposal)
+	gm.voteHistoryUnknown = make(map[uint64]bool)
 	for _, p := range state.Proposals {
 		// Restore nil big.Ints
 		if p.YesVotes == nil {

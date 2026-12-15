@@ -358,9 +358,22 @@ func (e *Executor) executeWithJIT(ctx *ExecutionContext, stateDB StateDB) (resul
 			// dirty transientStorage writes (EIP-1153 violation) and the
 			// parent's reentrancy locks could be in an inconsistent state.
 			if ctx.ParentEnv != nil && tsSnapshot != nil {
-				ctx.ParentEnv.transientStorage = tsSnapshot
-				ctx.ParentEnv.txCreatedContracts = tccSnapshot
-				ctx.ParentEnv.reentryCounts = rcSnapshot
+				// Audit 2026-12-15 blocker: restore maps IN PLACE so other
+				// frames holding the pre-panic map reference observe the
+				// rollback (pointer reassignment leaked transient writes).
+				restoreTransientStorageInPlace(ctx.ParentEnv.transientStorage, tsSnapshot)
+				for k := range ctx.ParentEnv.txCreatedContracts {
+					delete(ctx.ParentEnv.txCreatedContracts, k)
+				}
+				for k, v := range tccSnapshot {
+					ctx.ParentEnv.txCreatedContracts[k] = v
+				}
+				for k := range ctx.ParentEnv.reentryCounts {
+					delete(ctx.ParentEnv.reentryCounts, k)
+				}
+				for k, v := range rcSnapshot {
+					ctx.ParentEnv.reentryCounts[k] = v
+				}
 			}
 
 			result = &ExecutionResult{

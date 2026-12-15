@@ -4816,6 +4816,14 @@ func (s *StateDB) ExportAccounts(batchSize int) (<-chan SnapAccountExport, <-cha
 // 5s per entry). Now collects batchSize entries under the lock, releases it,
 // sends from the batch, then re-acquires for the next batch.
 func (s *StateDB) ExportStorage(addr types.Address, batchSize int) (<-chan SnapStorageExport, <-chan error) {
+	return s.ExportStorageFrom(addr, types.Hash{}, batchSize)
+}
+
+// ExportStorageFrom streams storage slots whose key is strictly greater than
+// startKey (or all slots when startKey is zero), in ascending key order.
+// Audit 2026-12-15: serveStorage previously ignored StartKey, so continuation
+// pages re-served the first page forever.
+func (s *StateDB) ExportStorageFrom(addr types.Address, fromKey types.Hash, batchSize int) (<-chan SnapStorageExport, <-chan error) {
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
@@ -4845,6 +4853,9 @@ func (s *StateDB) ExportStorage(addr types.Address, batchSize int) (<-chan SnapS
 		// goroutine's recover) left s.mu permanently RLock'd, freezing all
 		// StateDB writers.
 		var startKey []byte
+		if fromKey != (types.Hash{}) {
+			startKey = append(append([]byte{}, prefix...), fromKey[:]...)
+		}
 		for {
 			batch := make([]SnapStorageExport, 0, batchSize)
 			var lastKey []byte
