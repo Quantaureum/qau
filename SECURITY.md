@@ -36,9 +36,11 @@ These targets reflect a single-maintainer team. They are what we commit to, not 
 
 ## Bug Bounty
 
-Modeled on the Ethereum Foundation's early bounty program — which allocated a **fixed, capped pool** of 25,000 ETH for security researchers — Quantaureum allocates a **fixed bug-bounty fund of 25,000 QAU** (0.125% of the 20,000,000 QAU supply), drawn from the on-chain **Ecosystem Fund**. The pool is capped: each reward draws down the balance and payouts stop once it is exhausted. Funds are never taken from user balances.
+Modeled on the Ethereum Foundation's early bounty program — which allocated a **fixed, capped pool** of 25,000 ETH for security researchers — Quantaureum allocates a **fixed bug-bounty fund of 100,000 QAU** (0.5% of the 20,000,000 QAU supply), drawn from the on-chain **Ecosystem Fund**. The pool is capped: each reward draws down the balance and payouts stop once it is exhausted. Funds are never taken from user balances.
 
 Rewards are paid in QAU from the ecosystem fund. QAU has no public market and no established price today; treat the bounty as recognition plus a future allocation, not as a cash equivalent. We state this plainly so researchers can decide whether to engage.
+
+**Payment policy:** each reward is paid **in full in a single transfer** once the fix has been verified — no vesting schedule, no lockup, and no installments.
 
 | Severity | Examples | Reward (QAU) |
 |----------|----------|--------------|
