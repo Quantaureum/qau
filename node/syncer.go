@@ -3439,7 +3439,7 @@ func (s *Syncer) checkSync() {
 			// actually-unverified range. See shouldRebuildAfterSync.
 			pendingUnvalidated := s.countUnvalidatedInRangeLocked(s.stateVerifiedHeight, s.currentHeight)
 			if shouldRebuildAfterSync(wasSyncing, s.currentHeight, s.stateVerifiedHeight, pendingUnvalidated) {
-				go s.rebuildState(s.startHeight, s.currentHeight)
+				go s.rebuildState(s.rebuildLowerBoundLocked(), s.currentHeight)
 			} else {
 				syncLog.Debug("checkSync: caught up at height %d (verified through %d, "+
 					"%d unvalidated blocks in range) — no rebuild needed (R96-SYNCFLAP)",
@@ -3471,9 +3471,10 @@ func (s *Syncer) checkSync() {
 				// the verified height? If yes, start the rebuild unconditionally —
 				// rebuildState's own lch reconciliation (R87-M4-RESTART) handles
 				// where to resume from.
-				syncLog.Info("checkSync: restart with unverified range (current=%d verified=%d unvalidated=%d) — starting rebuild without a sync transition (R115B)",
-					s.currentHeight, s.stateVerifiedHeight, s.countUnvalidatedInRangeLocked(s.stateVerifiedHeight, s.currentHeight))
-				go s.rebuildState(s.startHeight, s.currentHeight)
+				rebuildFrom := s.rebuildLowerBoundLocked()
+				syncLog.Info("checkSync: restart with unverified range (current=%d verified=%d unvalidated=%d from=%d) — starting rebuild without a sync transition (R115B)",
+					s.currentHeight, s.stateVerifiedHeight, s.countUnvalidatedInRangeLocked(s.stateVerifiedHeight, s.currentHeight), rebuildFrom)
+				go s.rebuildState(rebuildFrom, s.currentHeight)
 			}
 		}
 	}
@@ -6324,6 +6325,20 @@ func computeRebuildBaseline(fromHeight, verifiedH, lch uint64, hasRollbackHistor
 		baseline = lch
 	}
 	return baseline
+}
+
+// rebuildLowerBoundLocked returns the fromHeight passed to rebuildState.
+// After a restart Start() sets startHeight = currentHeight, which made the
+// R115B restart-rebuild call rebuildState(current, current) and return
+// immediately (toHeight <= fromHeight), re-spawning every checkSync tick
+// forever without rebuilding anything (audit 2026-12-16, S3 stall). Fall
+// back to 0 so rebuildState's lch reconciliation picks the real baseline.
+// Caller must hold s.mu.
+func (s *Syncer) rebuildLowerBoundLocked() uint64 {
+	if s.startHeight >= s.currentHeight {
+		return 0
+	}
+	return s.startHeight
 }
 
 // rebuildState re-applies stored blocks to reconstruct verified local state.
