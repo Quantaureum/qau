@@ -637,8 +637,12 @@ func (e *ExternalChainAdapter) VerifyMessage(ctx context.Context, msg *BridgeMes
 		publicKey.Unpack(pubKeyBytes)
 	}()
 
-	// Audit 2026-12-15: V2 hash with bounded V1 fallback for legacy empty fields.
-	valid = verifyBridgeMessageSignature(&publicKey, msg.QuantumSignature, msg)
+	// Audit 2026-12-15, amended 2026-12-16 (P1-a): multi-format verification
+	// — V2 (current), intermediate V1+LP (PR#48 fleet), and a plain-V1
+	// fallback gated to fully-empty bound fields. The accepted set is
+	// documented on verifyBridgeMessageSignature.
+	var sigFormat messageHashFormat
+	sigFormat, valid = verifyBridgeMessageSignature(&publicKey, msg.QuantumSignature, msg)
 
 	if !valid {
 		return false, fmt.Errorf("Dilithium3 signature verification failed")
@@ -653,10 +657,21 @@ func (e *ExternalChainAdapter) VerifyMessage(ctx context.Context, msg *BridgeMes
 	// BRDG-FIX (2026-07-16): In strict mode (production), messages
 	// entering the disbursement flow MUST carry BlockNumber>0 and
 	// BlockHash!="". Missing block context is rejected (no legacy exemption).
+	//
+	// P1-b fix (2026-12-16): the legacy skip below is fail-open for a message
+	// whose accepted signature format BINDS BlockHash but carries an empty
+	// one — reorg detection would be silently disabled for it. Such a
+	// message is now rejected explicitly (fail-closed) whenever SPV is
+	// configured, in strict and non-strict mode alike. Only the genuine
+	// pre-PR#48 plain-V1 fallback (both fields empty, nothing to verify
+	// against) keeps the legacy exemption.
 	e.mu.RLock()
 	verifier := e.headerVerifier
 	e.mu.RUnlock()
 	if verifier != nil {
+		if sigFormat.bindsBlockHash() && msg.BlockHash == "" {
+			return false, fmt.Errorf("message %s: signature verified under BlockHash-binding format %d but BlockHash is empty: SPV reorg verification would be silently skipped (fail-closed, P1-b)", msg.ID, uint8(sigFormat))
+		}
 		if verifier.IsStrictMode() {
 			if msg.BlockNumber == 0 {
 				return false, fmt.Errorf("message %s has no block number: strict mode requires BlockNumber>0 for SPV verification (BRDG-)", msg.ID)
@@ -1912,6 +1927,20 @@ func computeMessageHash(msg *BridgeMessage) []byte {
 	return h.Sum(nil)
 }
 
+// computeIntermediateMessageHash is the PR#48-era hash: V1 domain string with
+// BlockHash/TxHash bound as length-prefixed fields. The PR#48 fleet binary is
+// deployed to mainnet and signs in-flight claims in exactly this format; a
+// V2-only verifier would brick every pending redemption, so verification must
+// keep accepting this format until that generation of messages has drained.
+func computeIntermediateMessageHash(msg *BridgeMessage) []byte {
+	h := sha3.New256()
+	h.Write([]byte("QAU-BRIDGE-MSG-V1"))
+	writeBridgeMessageFields(h, msg)
+	writeBridgeFieldLP(h, []byte(msg.BlockHash))
+	writeBridgeFieldLP(h, []byte(msg.TxHash))
+	return h.Sum(nil)
+}
+
 // computeLegacyMessageHash is the pre-audit V1 hash (no BlockHash/TxHash
 // binding). It is only consulted for messages with both fields empty so an
 // attacker cannot strip or mutate the bound fields of a V2 message.
@@ -1920,6 +1949,74 @@ func computeLegacyMessageHash(msg *BridgeMessage) []byte {
 	h.Write([]byte("QAU-BRIDGE-MSG-V1"))
 	writeBridgeMessageFields(h, msg)
 	return h.Sum(nil)
+}
+
+// messageHashFormat identifies which accepted message serialization a bridge
+// message signature was verified against.
+type messageHashFormat uint8
+
+const (
+	// hashFormatNone means the signature did not verify under any accepted
+	// format.
+	hashFormatNone messageHashFormat = iota
+	// hashFormatV2 is the current signing format (PR#50): V2 domain + full
+	// field set + length-prefixed BlockHash/TxHash binding.
+	hashFormatV2
+	// hashFormatV1Bound is the intermediate PR#48-era format: V1 domain +
+	// full field set + length-prefixed BlockHash/TxHash binding. Signed by
+	// the deployed PR#48 fleet binary; accepted for in-flight compatibility.
+	hashFormatV1Bound
+	// hashFormatV1Legacy is the pre-PR#48 format: V1 domain + full field
+	// set, WITHOUT BlockHash/TxHash. Accepted only when both fields are
+	// empty (see verifyBridgeMessageSignature).
+	hashFormatV1Legacy
+)
+
+// bindsBlockHash reports whether the format's signed serialization includes
+// the BlockHash/TxHash fields. For these formats an empty BlockHash on an
+// accepted message means the SPV reorg binding is vacuous, so the SPV/burn
+// verification path must fail closed instead of silently skipping.
+func (f messageHashFormat) bindsBlockHash() bool {
+	return f == hashFormatV2 || f == hashFormatV1Bound
+}
+
+// acceptedMessageHashes returns every message hash that signature
+// verification accepts for msg, mirroring the exact accepted set documented
+// on verifyBridgeMessageSignature: the current V2 hash, the intermediate
+// PR#48-era V1+LP hash, and — only when both bound fields are empty — the
+// pre-PR#48 plain V1 hash. Quorum aggregation (bridge.go) must consult the
+// SAME set so quorum signatures collected by the deployed PR#48 binary still
+// validate after the V2 upgrade, without widening the accepted payload set:
+// every returned hash is a pure function of this message's payload.
+func acceptedMessageHashes(msg *BridgeMessage) [][]byte {
+	hashes := [][]byte{
+		computeMessageHash(msg),
+		computeIntermediateMessageHash(msg),
+	}
+	if msg.BlockHash == "" && msg.TxHash == "" {
+		hashes = append(hashes, computeLegacyMessageHash(msg))
+	}
+	return hashes
+}
+
+// hasQuorumForAnyAcceptedHash reports whether the aggregator holds quorum for
+// (msg.ID, hash) under ANY accepted message-hash format. The aggregator
+// tracks signatures per (messageID, hash) pair, so a quorum collected by the
+// PR#48 fleet binary under the intermediate V1+LP hash is found here even
+// though the upgraded binary signs V2. Format gating stays consistent with
+// signature verification: the plain V1 hash is only in the accepted set while
+// both bound fields are empty, so a plain-V1-hash quorum can never authorize
+// a message carrying block/tx context.
+func hasQuorumForAnyAcceptedHash(agg *SignatureAggregator, msg *BridgeMessage) bool {
+	if agg == nil {
+		return false
+	}
+	for _, h := range acceptedMessageHashes(msg) {
+		if agg.HasQuorumForHash(msg.ID, h) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeBridgeFieldLP(h hash.Hash, data []byte) {
@@ -1965,10 +2062,33 @@ func writeBridgeMessageFields(h hash.Hash, msg *BridgeMessage) {
 	h.Write(u64Buf)
 }
 
-// verifyBridgeMessageSignature verifies a bridge message signature under the
-// V2 hash, with a bounded legacy V1 fallback only when both newly-bound SPV
-// fields are empty.
-func verifyBridgeMessageSignature(pub *mode3.PublicKey, sig []byte, msg *BridgeMessage) bool {
+// verifyBridgeMessageSignature verifies a bridge message signature against
+// the full set of ACCEPTED hash formats, in order:
+//
+//  1. V2 (current, PR#50): "QAU-BRIDGE-MSG-V2" domain + fields +
+//     length-prefixed BlockHash/TxHash. Signing (SubmitMessage / SignMessage)
+//     always produces this format.
+//  2. V1+LP (intermediate, PR#48 — currently deployed fleet): "V1" domain +
+//     fields + length-prefixed BlockHash/TxHash. Accepted regardless of the
+//     field values: the signature binds exactly the bytes later consumed by
+//     the SPV/burn paths, so acceptance cannot be replayed across mutated
+//     field values. Required so in-flight claims signed by the PR#48 binary
+//     are not bricked by the V2 upgrade.
+//  3. Plain V1 (pre-PR#48): "V1" domain + fields only. Accepted ONLY when
+//     both BlockHash and TxHash are empty. This gate keeps the fallback
+//     non-replayable: the plain-V1 digest of a field-stripped message equals
+//     the plain-V1 digest of the original, but the original's signature was
+//     made over the V1+LP digest (a different 32-byte value), so a stripped
+//     variant never verifies — a signature must genuinely exist over the
+//     unbound V1 serialization.
+//
+// The attack surface is unchanged relative to a V2-only verifier plus
+// explicit legacy exemptions: a message is accepted only with a valid
+// signature over one of the three serializations above, each of which is a
+// pure function of the message payload. The matched format is returned so
+// callers can apply format-appropriate downstream SPV/burn checks (see
+// messageHashFormat.bindsBlockHash).
+func verifyBridgeMessageSignature(pub *mode3.PublicKey, sig []byte, msg *BridgeMessage) (messageHashFormat, bool) {
 	try := func(hash []byte) (ok bool) {
 		defer func() {
 			if recover() != nil {
@@ -1978,12 +2098,15 @@ func verifyBridgeMessageSignature(pub *mode3.PublicKey, sig []byte, msg *BridgeM
 		return mode3.Verify(pub, hash, sig)
 	}
 	if try(computeMessageHash(msg)) {
-		return true
+		return hashFormatV2, true
 	}
-	if msg.BlockHash == "" && msg.TxHash == "" {
-		return try(computeLegacyMessageHash(msg))
+	if try(computeIntermediateMessageHash(msg)) {
+		return hashFormatV1Bound, true
 	}
-	return false
+	if msg.BlockHash == "" && msg.TxHash == "" && try(computeLegacyMessageHash(msg)) {
+		return hashFormatV1Legacy, true
+	}
+	return hashFormatNone, false
 }
 
 func ComputePayloadCommitment(
