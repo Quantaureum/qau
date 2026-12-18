@@ -169,7 +169,7 @@ func TestR90_PublicMethods_CoverWalletCriticalPath(t *testing.T) {
 		"eth_subscribe", "eth_unsubscribe",
 		// staking screens
 		"qau_getStake", "qau_getStakingPools", "qau_getUserStakes",
-		"qau_getPendingRewards", "qau_stake", "qau_unstake",
+		"qau_getPendingRewards", "qau_stake", "qau_unstake", "qau_withdrawUnstake",
 		// node/network info
 		"net_version", "net_peerCount", "web3_clientVersion",
 	}

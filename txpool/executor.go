@@ -9,6 +9,7 @@ import (
 	"math/bits"
 
 	"github.com/quantaureum/qau/crypto"
+	"github.com/quantaureum/qau/economics"
 	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/privacy"
 	"github.com/quantaureum/qau/qvm"
@@ -188,6 +189,15 @@ type TxExecutor struct {
 	// configure a lookup should set requireMultisigVerification=false.
 	multisigLookup              MultisigWalletLookup
 	requireMultisigVerification bool
+
+	// GHSA-75m6-p68m-v953: first block height at which the consensus-side
+	// unstake ledger is active. Blocks below this height keep the historical
+	// execution behavior (no ledger writes, withdraw rejected) so replaying
+	// historical blocks reproduces the original state root. The zero value
+	// activates the ledger from genesis (devnet and tests); production nodes
+	// inject the network activation height via
+	// SetUnstakeLedgerActivationHeight.
+	unstakeLedgerActivationHeight uint64
 }
 
 // GasTable contains gas costs for operations.
@@ -274,6 +284,18 @@ func (e *TxExecutor) SetPrivacyStore(store *privacy.PrivacyStore) error {
 
 func (e *TxExecutor) PrivacyManager() *privacy.PrivacyManager {
 	return e.privacyMgr
+}
+
+// SetUnstakeLedgerActivationHeight sets the first block height at which the
+// consensus-side unstake ledger (GHSA-75m6-p68m-v953) is active. Every
+// execution path (block production, block validation, sync, replay, rebuild)
+// must inject the same network value or block execution diverges.
+func (e *TxExecutor) SetUnstakeLedgerActivationHeight(height uint64) {
+	e.unstakeLedgerActivationHeight = height
+}
+
+func (e *TxExecutor) unstakeLedgerActive(blockCtx *BlockContext) bool {
+	return blockCtx != nil && blockCtx.BlockNumber >= e.unstakeLedgerActivationHeight
 }
 
 // SECURITY (audit M-11, ported from node 8245a07): the qzkp prover binds its
@@ -556,9 +578,11 @@ func (e *TxExecutor) Execute(tx *encoding.Transaction, state StateDB, blockCtx *
 	case encoding.TxTypeMultiSig:
 		gasUsed, execErr = e.executeMultiSigTransfer(tx, state)
 	case encoding.TxTypeStake:
-		gasUsed, execErr = e.executeStake(tx, state)
+		gasUsed, execErr = e.executeStake(tx, state, blockCtx)
 	case encoding.TxTypeUnstake:
-		gasUsed, execErr = e.executeUnstake(tx, state)
+		gasUsed, execErr = e.executeUnstake(tx, state, blockCtx)
+	case encoding.TxTypeWithdrawUnstake:
+		gasUsed, execErr = e.executeWithdrawUnstake(tx, state, blockCtx)
 	case encoding.TxTypeDynamicFee:
 		// R37-P1-TXPOOL-01 FIX (2026-07-30): DynamicFee is a FEE FORMAT,
 		// not an action type — route by payload like any other tx. It
@@ -706,7 +730,7 @@ func (e *TxExecutor) executeTransfer(tx *encoding.Transaction, state StateDB) (u
 
 // executeStake executes a staking transaction.
 // It transfers the stake amount from the sender to the staking contract address.
-func (e *TxExecutor) executeStake(tx *encoding.Transaction, state StateDB) (uint64, error) {
+func (e *TxExecutor) executeStake(tx *encoding.Transaction, state StateDB, blockCtx *BlockContext) (uint64, error) {
 	if tx.Value == nil || tx.Value.Sign() <= 0 {
 		return 0, errors.New("stake requires positive value")
 	}
@@ -740,17 +764,76 @@ func (e *TxExecutor) executeStake(tx *encoding.Transaction, state StateDB) (uint
 	stakingBalance := state.GetBalance(stakingAddr)
 	state.SetBalance(stakingAddr, new(big.Int).Add(stakingBalance, tx.Value))
 
+	// GHSA-75m6-p68m-v953: once the consensus-side unstake ledger is active,
+	// track the contract-backed principal that can later be withdrawn.
+	if e.unstakeLedgerActive(blockCtx) {
+		if err := recordUnstakeLedgerStake(state, tx.From, tx.Value); err != nil {
+			return 0, err
+		}
+	}
+
 	return 0, nil
 }
 
 // executeUnstake executes an unstaking transaction.
-func (e *TxExecutor) executeUnstake(tx *encoding.Transaction, state StateDB) (uint64, error) {
+func (e *TxExecutor) executeUnstake(tx *encoding.Transaction, state StateDB, blockCtx *BlockContext) (uint64, error) {
 	// Unstake amount is in tx.Value (0 = unstake all)
 	// The actual unstake processing is handled by the staking manager
 	// at the consensus layer (syncStakingFromBlock). Here we just
 	// validate the transaction is well-formed.
 	if tx.Value != nil && tx.Value.Sign() < 0 {
 		return 0, errors.New("unstake value cannot be negative")
+	}
+	// GHSA-75m6-p68m-v953: once the consensus-side unstake ledger is active,
+	// move contract-backed principal into a time-locked pending request that
+	// TxTypeWithdrawUnstake can claim. Requests beyond the tracked principal
+	// (historical or virtual genesis stakes) keep their historical success
+	// status but create no withdrawable balance.
+	if e.unstakeLedgerActive(blockCtx) {
+		if err := recordUnstakeLedgerRequest(state, tx.From, tx.Value, blockCtx.BlockNumber); err != nil {
+			return 0, err
+		}
+	}
+	return 0, nil
+}
+
+// executeWithdrawUnstake pays out a matured unstake request from the staking
+// contract's balance to the request owner. GHSA-75m6-p68m-v953.
+//
+// The transaction carries no trusted amount: tx.Value MUST be zero and tx.To
+// MUST be the staking contract (0x...1001). The principal and unlock height come
+// exclusively from the consensus-side unstake ledger stored in the StateDB of
+// the staking contract, so block production, validation, sync, restart replay,
+// reorg rebuild and snap sync all observe identical inputs. The request is
+// claimable only once blockHeight >= UnlockHeight.
+//
+// Invariants (fail-closed):
+//   - before the activation height, withdraw transactions are rejected without
+//     state changes so historical block replay reproduces the original state.
+//   - no pending request, locked request, or insufficient staking contract
+//     balance: the transaction fails with no ledger change.
+//   - a successful claim zeroes the pending request inside the transaction
+//     snapshot, so a failed transaction never consumes the request and a
+//     second withdraw in the same or a later block finds no request.
+func (e *TxExecutor) executeWithdrawUnstake(tx *encoding.Transaction, state StateDB, blockCtx *BlockContext) (uint64, error) {
+	if tx.To == nil {
+		return 0, errors.New("withdraw requires staking contract recipient")
+	}
+	if *tx.To != economics.StakingContractAddress {
+		return 0, fmt.Errorf("withdraw tx To must be system staking contract (0x...1001), got %s", tx.To.String())
+	}
+	if tx.Value != nil && tx.Value.Sign() != 0 {
+		return 0, errors.New("withdraw tx must not carry value")
+	}
+	if blockCtx == nil {
+		return 0, errors.New("withdraw requires block context for maturity check")
+	}
+	if !e.unstakeLedgerActive(blockCtx) {
+		return 0, fmt.Errorf("withdraw unavailable before unstake ledger activation height %d (block %d)",
+			e.unstakeLedgerActivationHeight, blockCtx.BlockNumber)
+	}
+	if _, err := claimUnstakeLedgerRequest(state, tx.From, blockCtx.BlockNumber); err != nil {
+		return 0, fmt.Errorf("withdraw rejected: %w", err)
 	}
 	return 0, nil
 }

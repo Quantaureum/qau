@@ -376,7 +376,8 @@ func (p *TxPool) Add(tx *encoding.Transaction) error {
 //
 // TXPOOL-R14-CRIT-004 (2026-07-21) SECURITY RESTRICTION:
 // This method MUST NOT be called with any transaction type other than
-// TxTypeStake / TxTypeUnstake. All other types (Transfer, Contract, Create,
+// TxTypeStake / TxTypeUnstake / TxTypeWithdrawUnstake. All other types
+// (Transfer, Contract, Create,
 // MultiSig, Privacy, etc.) require full Dilithium3 transaction-signature
 // verification via BatchAdd/Add. The staking signature verified by the RPC
 // layer only authorizes the staking operation itself — it is NOT a valid
@@ -394,14 +395,20 @@ func (p *TxPool) AddVerified(tx *encoding.Transaction) error {
 
 	// TXPOOL-R14-CRIT-004: whitelist staking tx types only. Any other type
 	// must go through BatchAdd which performs full Dilithium3 verification.
-	if tx.Type != encoding.TxTypeStake && tx.Type != encoding.TxTypeUnstake {
-		return fmt.Errorf("AddVerified: only stake/unstake transactions allowed (got %s); use Add for full signature verification",
+	// GHSA-75m6-p68m-v953: withdraw_unstake is included because its RPC path
+	// verifies the canonical SigningHash authorization before submission
+	// (encoding.VerifyTransactionAuthorization); the type still cannot be
+	// smuggled through for arbitrary transfers or contract calls.
+	if tx.Type != encoding.TxTypeStake && tx.Type != encoding.TxTypeUnstake &&
+		tx.Type != encoding.TxTypeWithdrawUnstake {
+		return fmt.Errorf("AddVerified: only stake/unstake/withdrawUnstake transactions allowed (got %s); use Add for full signature verification",
 			tx.Type)
 	}
 
 	// R32-P1-11 VERIFICATION (2026-07-28): Commit-reveal check is NOT needed
 	// here because:
-	// 1. AddVerified only accepts TxTypeStake/TxTypeUnstake (whitelist above)
+	// 1. AddVerified only accepts TxTypeStake/TxTypeUnstake/
+	//    TxTypeWithdrawUnstake (whitelist above)
 	// 2. Staking/unstake transactions are EXEMPT from commit-reveal in both
 	//    BatchAdd (line ~531: tx.Type != TxTypeStake && tx.Type != TxTypeUnstake)
 	//    and SelectTransactions (line ~967: same exemption)
@@ -589,7 +596,8 @@ func (p *TxPool) AddVerified(tx *encoding.Transaction) error {
 	heap.Push(p.priced, tx)
 	heap.Push(p.evictionHeap, tx)
 
-	if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake {
+	if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake ||
+		tx.Type == encoding.TxTypeWithdrawUnstake {
 		stakeLog("AddVerified: added to pool hash=%x type=%d from=%x nonce=%d gasPrice=%d pool_size=%d",
 			hash[:8], tx.Type, tx.From[:8], tx.Nonce, tx.GasPrice, len(p.all))
 	}
@@ -1255,7 +1263,8 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 	// Log staking txs available for selection
 	stakeTxCount := 0
 	for _, tx := range readyTxs {
-		if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake {
+		if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake ||
+			tx.Type == encoding.TxTypeWithdrawUnstake {
 			stakeTxCount++
 			txHash := tx.Hash()
 			stakeLog("SelectTransactions: staking tx available hash=%x from=%x nonce=%d stateNonce=%d",
@@ -1335,7 +1344,8 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 		gasUsed += chosen.tx.GasLimit
 		accountCursor[chosen.sender]++
 
-		if chosen.tx.Type == encoding.TxTypeStake || chosen.tx.Type == encoding.TxTypeUnstake {
+		if chosen.tx.Type == encoding.TxTypeStake || chosen.tx.Type == encoding.TxTypeUnstake ||
+			chosen.tx.Type == encoding.TxTypeWithdrawUnstake {
 			chosenHash := chosen.tx.Hash()
 			stakeLog("SelectTransactions: SELECTED staking tx hash=%x from=%x nonce=%d gasUsed=%d/%d",
 				chosenHash[:8], chosen.sender[:8], chosen.tx.Nonce, gasUsed, gasLimit)
@@ -1354,7 +1364,8 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 	if stakeTxCount > 0 {
 		stakeSelected := 0
 		for _, tx := range selected {
-			if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake {
+			if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake ||
+				tx.Type == encoding.TxTypeWithdrawUnstake {
 				stakeSelected++
 			}
 		}

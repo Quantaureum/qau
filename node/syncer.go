@@ -532,6 +532,10 @@ type Syncer struct {
 	// signature verification during block sync. When set, the executor
 	// verifies multisig member signatures against the real wallet config.
 	multisigStore *multisig.MultisigStateStore
+	// GHSA-75m6-p68m-v953: first block height at which the consensus-side
+	// unstake ledger is active. Injected by the node so block execution during
+	// sync/validation matches block production.
+	unstakeWithdrawActivationHeight uint64
 
 	// peerStatusReceived tracks whether we have received at least one
 	// valid StatusMessage from any peer. Used by waitForInitialSync to
@@ -717,6 +721,13 @@ func (s *Syncer) SetPrivacyStore(store *privacy.PrivacyStore) {
 // skip member signature verification (fail-open legacy path).
 func (s *Syncer) SetMultisigStore(store *multisig.MultisigStateStore) {
 	s.multisigStore = store
+}
+
+// SetUnstakeWithdrawActivationHeight sets the first block height at which the
+// consensus-side unstake ledger (GHSA-75m6-p68m-v953) is active for block
+// execution during sync/validation.
+func (s *Syncer) SetUnstakeWithdrawActivationHeight(height uint64) {
+	s.unstakeWithdrawActivationHeight = height
 }
 
 // SetCheckpointManager sets the checkpoint manager for fork recovery.
@@ -2705,6 +2716,9 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	if s.multisigStore != nil {
 		executor.SetMultisigWalletLookup(&multisigWalletLookupAdapter{store: s.multisigStore})
 	}
+	// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation height
+	// as block production.
+	executor.SetUnstakeLedgerActivationHeight(s.unstakeWithdrawActivationHeight)
 	stateAdapter := &stateDBAdapter{stateDB: s.stateDB}
 
 	// Build block context for execution

@@ -4407,6 +4407,17 @@ func (n *Node) bridgeSyncCommitteeToLightClient(qpos *consensus.QPOS) {
 	n.headerSyncer.UpdateSyncCommittee(info)
 }
 
+// unstakeWithdrawActivationHeight returns the first block height at which the
+// consensus-side unstake ledger (GHSA-75m6-p68m-v953) is active. An explicit
+// Config.UnstakeWithdrawActivationHeight overrides the network default from
+// params; 0 falls back to the default for the node's chain ID.
+func (n *Node) unstakeWithdrawActivationHeight() uint64 {
+	if n.config != nil && n.config.UnstakeWithdrawActivationHeight != 0 {
+		return n.config.UnstakeWithdrawActivationHeight
+	}
+	return params.UnstakeWithdrawActivationHeight(n.chainID)
+}
+
 // initSyncer initializes the block syncer
 func (n *Node) initSyncer() error {
 	n.syncer = NewSyncer(n.p2pHost, n.blockStore, n.stateDB, n.blockValidator, n.config.NetworkID)
@@ -4436,6 +4447,9 @@ func (n *Node) initSyncer() error {
 	if n.multisigStore != nil {
 		n.syncer.SetMultisigStore(n.multisigStore)
 	}
+	// GHSA-75m6-p68m-v953: withdraw_unstake execution during sync/validation
+	// uses the same unstake ledger activation height as block production.
+	n.syncer.SetUnstakeWithdrawActivationHeight(n.unstakeWithdrawActivationHeight())
 	// TSS: Set validator address for auto-discovery (peers auto-register Address→PeerID mapping)
 	if n.blockProducer != nil {
 		n.syncer.SetValidatorAddress(n.blockProducer.ValidatorAddr())
@@ -6055,6 +6069,10 @@ func (n *Node) replayBlocksToRestoreState() error {
 	if n.multisigStore != nil {
 		executor.SetMultisigWalletLookup(&multisigWalletLookupAdapter{store: n.multisigStore})
 	}
+	// GHSA-75m6-p68m-v953: replay with the same unstake ledger activation
+	// height as live execution so historical blocks keep their original state
+	// root and post-activation withdraws execute identically on restart.
+	executor.SetUnstakeLedgerActivationHeight(n.unstakeWithdrawActivationHeight())
 	stateAdapter := &stateDBAdapter{stateDB: n.stateDB}
 
 	totalTxs := 0
@@ -6292,20 +6310,21 @@ func (n *Node) syncStakingFromChain() error {
 	// scan the whole chain (fresh node, corrupt/stale checkpoint, rewound or
 	// reorged chain).
 	var base *stakingScanCheckpoint
-	var stakes, unstakes, rewards []stakingScanRecord
+	var stakes, unstakes, rewards, withdraws []stakingScanRecord
 	scanFrom := uint64(1)
 	if cp := n.loadValidatedStakingScanCheckpoint(latestHeight); cp != nil {
 		base = cp
 		stakes = append(stakes, cp.Stakes...)
 		unstakes = append(unstakes, cp.Unstakes...)
 		rewards = append(rewards, cp.Rewards...)
+		withdraws = append(withdraws, cp.Withdraws...)
 		scanFrom = cp.LastHeight + 1
 		if scanFrom > latestHeight {
-			nodeLog.Info("Staking scan checkpoint covers the chain tip at height %d (%d stake, %d unstake, %d reward txs); no blocks to rescan",
-				cp.LastHeight, len(stakes), len(unstakes), len(rewards))
+			nodeLog.Info("Staking scan checkpoint covers the chain tip at height %d (%d stake, %d unstake, %d reward, %d withdraw txs); no blocks to rescan",
+				cp.LastHeight, len(stakes), len(unstakes), len(rewards), len(withdraws))
 		} else {
-			nodeLog.Info("Staking scan checkpoint trusted at height %d (%d stake, %d unstake, %d reward txs); scanning %d blocks [%d..%d]",
-				cp.LastHeight, len(stakes), len(unstakes), len(rewards), latestHeight-scanFrom+1, scanFrom, latestHeight)
+			nodeLog.Info("Staking scan checkpoint trusted at height %d (%d stake, %d unstake, %d reward, %d withdraw txs); scanning %d blocks [%d..%d]",
+				cp.LastHeight, len(stakes), len(unstakes), len(rewards), len(withdraws), latestHeight-scanFrom+1, scanFrom, latestHeight)
 		}
 	} else {
 		nodeLog.Info("No usable staking scan checkpoint; scanning %d blocks for staking transactions...", latestHeight)
@@ -6315,15 +6334,16 @@ func (n *Node) syncStakingFromChain() error {
 	stakes = append(stakes, scan.stakes...)
 	unstakes = append(unstakes, scan.unstakes...)
 	rewards = append(rewards, scan.rewards...)
+	withdraws = append(withdraws, scan.withdraws...)
 
-	nodeLog.Info("Found %d stake, %d unstake, %d reward transactions (read %d blocks in [%d..%d])",
-		len(stakes), len(unstakes), len(rewards), scan.blocksRead, scanFrom, latestHeight)
+	nodeLog.Info("Found %d stake, %d unstake, %d reward, %d withdraw transactions (read %d blocks in [%d..%d])",
+		len(stakes), len(unstakes), len(rewards), len(withdraws), scan.blocksRead, scanFrom, latestHeight)
 
 	// Replay everything in block order (genesis stakes first) — see
 	// applyStakingScanResults. The old phase order (all stakes, then all
 	// unstakes) diverged from live processing because an unstake is capped at
 	// the stake that exists at its own block height.
-	if err := n.applyStakingScanResults(stakes, unstakes, rewards); err != nil {
+	if err := n.applyStakingScanResults(stakes, unstakes, rewards, withdraws); err != nil {
 		// GHSA-j5w9: the replay re-derives the execution-receipt gate for
 		// every record; a record that no longer verifies against the store
 		// means the checkpoint cache cannot be trusted — discard it so the
@@ -6383,7 +6403,7 @@ func (n *Node) syncStakingFromChain() error {
 // Both the full scan and the checkpoint resume path go through here, so their
 // results are identical for the same transaction set, and identical to a node
 // that processed the same blocks live.
-func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRecord) error {
+func (n *Node) applyStakingScanResults(stakes, unstakes, rewards, withdraws []stakingScanRecord) error {
 	stakes, err := n.filterReceiptGatedRecords(stakes, "stake")
 	if err != nil {
 		return err
@@ -6393,6 +6413,10 @@ func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRe
 		return err
 	}
 	rewards, err = n.filterReceiptGatedRecords(rewards, "reward")
+	if err != nil {
+		return err
+	}
+	withdraws, err = n.filterReceiptGatedRecords(withdraws, "withdraw")
 	if err != nil {
 		return err
 	}
@@ -6426,7 +6450,7 @@ func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRe
 
 	// Replay every collected operation in chain order, mirroring the live
 	// per-transaction handling.
-	for _, op := range mergeStakingScanOps(stakes, unstakes, rewards) {
+	for _, op := range mergeStakingScanOps(stakes, unstakes, rewards, withdraws) {
 		rec := op.record
 		tx := rec.chainTransaction()
 		switch op.kind {
@@ -6453,6 +6477,16 @@ func (n *Node) applyStakingScanResults(stakes, unstakes, rewards []stakingScanRe
 		case stakingScanOpReward:
 			if _, err := n.stakingManager.ProcessRewardClaimFromTx(tx.From, rec.BlockHeight); err != nil {
 				nodeLog.Warn("failed to process reward claim tx: %v", err)
+			}
+		case stakingScanOpWithdraw:
+			// GHSA-75m6-p68m-v953: consume the matured request exactly as the
+			// live mirror does for a Status=1 withdraw receipt. A missing or
+			// not-yet-mature request means this record disagrees with the
+			// replay order; keep the divergence visible in the logs (the live
+			// executor fails such a withdraw closed, so a valid chain never
+			// reaches this branch with an invalid request).
+			if _, err := n.stakingManager.CompleteUnstakeFromTx(tx.From, rec.BlockHeight); err != nil {
+				nodeLog.Warn("failed to complete unstake request from withdraw tx at block %d: %v", rec.BlockHeight, err)
 			}
 		}
 	}
@@ -6668,7 +6702,8 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 	if len(blk.Transactions) > 0 {
 		stakeCount := 0
 		for _, tx := range blk.Transactions {
-			if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake {
+			if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake ||
+				tx.Type == encoding.TxTypeWithdrawUnstake {
 				stakeCount++
 			}
 		}
@@ -6704,6 +6739,10 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 		// the V2 chain after the reset.
 		isStake := tx.To != nil && *tx.To == stakingContract && tx.Type == encoding.TxTypeStake
 		isUnstake := tx.To != nil && *tx.To == unstakeContract && tx.Type == encoding.TxTypeUnstake
+		// GHSA-75m6-p68m-v953: withdraw_unstake targets the staking contract
+		// (0x...1001) with an explicit type; both conditions must hold (same
+		// strict AND classifier as the scanner).
+		isWithdraw := tx.To != nil && *tx.To == stakingContract && tx.Type == encoding.TxTypeWithdrawUnstake
 		isReward := tx.To != nil && *tx.To == rewardsContract
 
 		// GHSA-j5w9-9p4p-64p2 FIX (execution-receipt gate): the ledger mirror
@@ -6720,7 +6759,7 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 		// scan never collects one, so gating it would only queue an
 		// ineffective rescan. Same positive-value predicate as the scan side.
 		gateStake := isStake && tx.Value != nil && tx.Value.Sign() > 0
-		if gateStake || isUnstake || isReward {
+		if gateStake || isUnstake || isWithdraw || isReward {
 			txHash := tx.Hash()
 			applied, ready := n.stakingReceiptGate(txHash)
 			if !ready {
@@ -6846,6 +6885,18 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 			}
 		}
 
+		// Handle withdraw_unstake: only a successfully executed withdraw
+		// (receipt Status=1, enforced by the gate above) consumes the request.
+		// GHSA-75m6-p68m-v953.
+		if isWithdraw {
+			if _, err := n.stakingManager.CompleteUnstakeFromTx(tx.From, blk.Header.Height); err != nil {
+				nodeLog.Error("Failed to complete unstake request from withdraw tx: %v", err)
+			} else {
+				nodeLog.Info("Withdraw unstake synced: from=%x, block=%d",
+					tx.From[:8], blk.Header.Height)
+			}
+		}
+
 		// Handle reward claims
 		if isReward {
 			rewards, err := n.stakingManager.ProcessRewardClaimFromTx(tx.From, blk.Header.Height)
@@ -6963,7 +7014,8 @@ func blockHasStakingTx(blk *encoding.Block) bool {
 		if tx == nil {
 			continue
 		}
-		if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake {
+		if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake ||
+			tx.Type == encoding.TxTypeWithdrawUnstake {
 			return true
 		}
 		if tx.To != nil &&
@@ -10076,6 +10128,10 @@ func shouldProcessP2PTx(tx *encoding.Transaction) bool {
 		encoding.TxTypeCommit,
 		encoding.TxTypeStake,   // canonical auth check passed → admit to pool
 		encoding.TxTypeUnstake: // same as above
+		return true
+	case encoding.TxTypeWithdrawUnstake:
+		// GHSA-75m6-p68m-v953: canonical SigningHash authorization check passed
+		// (encoding.VerifyTransactionAuthorization) -> admit to pool.
 		return true
 	case encoding.TxTypeValidatorKey: // R131: validator key-control ops
 		return true

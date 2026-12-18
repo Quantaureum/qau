@@ -284,6 +284,15 @@ type Config struct {
 	// node — a divergent value changes which blocks are accepted and forks the
 	// chain at the activation height. See Syncer.enforceStateRoot.
 	StateRootEnforcementActivationHeight uint64 `json:"stateRootEnforcementActivationHeight,omitempty"`
+	// UnstakeWithdrawActivationHeight overrides the default first block height
+	// at which the consensus-side unstake ledger (TxTypeWithdrawUnstake,
+	// GHSA-75m6-p68m-v953) is active. 0 / unset = use the network default from
+	// params.UnstakeWithdrawActivationHeight(chainID). This value is
+	// consensus-critical: every node must agree on it, and a divergent value
+	// forks the chain at the activation height. Historical blocks below the
+	// activation height never write ledger state, so replay keeps the original
+	// state root.
+	UnstakeWithdrawActivationHeight uint64 `json:"unstakeWithdrawActivationHeight,omitempty"`
 	// StateRootLenient opts this node out of strict live state-root rejection
 	// (R97g, RPC/follower posture). In a network whose canonical headers
 	// include proposer-stamped roots that a clean replay cannot reproduce —

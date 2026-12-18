@@ -55,10 +55,14 @@ const (
 	TxTypePrivacy                    // Privacy transaction (stealth address + confidential amount)
 	TxTypeCommit                     // CRV2: commit-reveal commitment (micro-tx, gas-only execution)
 	TxTypeValidatorKey               // R131: validator key ops (rotate session / bind master / revoke)
+	// GHSA-75m6-p68m-v953: claim a matured unstake request's principal back
+	// from the staking contract (0x...1001) to the sender. Appended at the end
+	// of the enum so existing wire values are unchanged.
+	TxTypeWithdrawUnstake
 )
 
 func (t TxType) IsValid() bool {
-	return t <= TxTypeValidatorKey
+	return t <= TxTypeWithdrawUnstake
 }
 
 func (t TxType) String() string {
@@ -85,6 +89,8 @@ func (t TxType) String() string {
 		return "commit"
 	case TxTypeValidatorKey:
 		return "validator_key"
+	case TxTypeWithdrawUnstake:
+		return "withdraw_unstake"
 	default:
 		return "unknown"
 	}

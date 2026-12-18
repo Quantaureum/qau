@@ -485,6 +485,31 @@ x-methods:
           required: true
       returns: string
 
+    qau_withdrawUnstake:
+      description: |
+        Complete a matured unstake request and return its principal from the
+        staking contract (0x...1001) to the owner (GHSA-75m6-p68m-v953).
+        Parameters are [address, nonce, signature, publicKey]; the signature
+        is the Dilithium3 signature over Transaction.SigningHash() of the
+        canonical TxTypeWithdrawUnstake transaction (To = staking contract,
+        Value = 0, Data = EncodeStakeAuthData(0, nonce), canonical gas
+        envelope, account nonce from eth_getTransactionCount, chain ID from
+        eth_chainId). Requires block height >= the request's unlock height.
+      params:
+        - name: address
+          type: string
+          required: true
+        - name: nonce
+          type: string
+          required: true
+        - name: signature
+          type: string
+          required: true
+        - name: publicKey
+          type: string
+          required: true
+      returns: object
+
     qau_getStake:
       description: Get staking info for address
       params:

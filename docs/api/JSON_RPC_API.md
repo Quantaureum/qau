@@ -7,7 +7,7 @@ This list is derived from the handler registration call sites in the source tree
 the code rather than a hand-maintained list. If it ever disagrees with a registration
 call site, treat this document as the bug and regenerate it.
 
-- Methods registered: **228**
+- Methods registered: **229**
 - Methods requiring admin authorization: **52**
 
 Transport, request/response envelope, error codes and the concrete schemas for the
@@ -61,7 +61,7 @@ node refuses to start with it on production (mainnet) networks.
 | `evm_` | 2 | 2 |
 | `net_` | 3 | 0 |
 | `personal_` | 7 | 7 |
-| `qau_` | 159 | 27 |
+| `qau_` | 160 | 27 |
 | `txpool_` | 3 | 2 |
 | `web3_` | 2 | 0 |
 
@@ -324,6 +324,7 @@ node refuses to start with it on production (mainnet) networks.
 | `qau_validatorKeyStatus` |  | rpc/api.go |
 | `qau_verifyQuantumTransaction` |  | rpc/api.go |
 | `qau_withdraw` |  | rpc/defi_api.go |
+| `qau_withdrawUnstake` |  | rpc/api.go |
 
 ### `txpool_` (3 methods)
 

@@ -104,7 +104,7 @@ admitted.
 | `qau_getUserStakes` | user stakes |
 | `qau_getPendingRewards` | pending rewards |
 | `qau_getStakingContracts` | staking contracts |
-| `qau_stake` / `qau_unstake` | stake/unstake |
+| `qau_stake` / `qau_unstake` / `qau_withdrawUnstake` | stake/unstake/withdraw matured unstake principal |
 | `qau_claimRewards` / `qau_compoundRewards` | claim/compound |
 | `qau_getUnstakeStatus` / `qau_getContractBalance` | unstake status/contract balance |
 
