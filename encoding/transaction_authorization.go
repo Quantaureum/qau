@@ -236,6 +236,31 @@ func VerifyTransactionAuthorization(tx *Transaction) error {
 		}
 		return nil
 
+	case TxTypeWithdrawUnstake:
+		// GHSA-75m6-p68m-v953: claim a matured unstake request's principal.
+		// Auth rules:
+		//   1) To MUST be the canonical staking contract (0x...1001) - the
+		//      executor pulls the principal out of that contract.
+		//   2) Value MUST be zero: the withdrawn amount comes exclusively
+		//      from the recorded unstake request, never from the tx.
+		//   3) Signature is the ordinary Dilithium3 SigningHash verification,
+		//      which binds Type, ChainID, From, Nonce, GasPrice, GasLimit,
+		//      To, Value and Data (anti-replay / anti-tamper).
+		if tx.To == nil || *tx.To != stakingContractAddress {
+			return ErrAuthStakeBadRecipient
+		}
+		if tx.Value != nil && tx.Value.Sign() != 0 {
+			return fmt.Errorf("%w: withdrawUnstake tx must carry zero value", ErrAuthStakeBadData)
+		}
+		hash, err := tx.SigningHash()
+		if err != nil {
+			return fmt.Errorf("%w: signing hash: %v", ErrAuthInvalidSignature, err)
+		}
+		if !crypto.Verify(pub, hash[:], tx.Signature) {
+			return ErrAuthInvalidSignature
+		}
+		return nil
+
 	case TxTypePrivacy:
 		// Privacy tx use ZK proofs, not Dilithium3 signature verification
 		// at the block boundary; they carry no public key usable here.

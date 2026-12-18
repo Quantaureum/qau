@@ -587,6 +587,13 @@ func (pe *ParallelExecutor) executeTransaction(
 		gasUsed, execErr = pe.executeStake(tx, state)
 	case encoding.TxTypeUnstake:
 		gasUsed, execErr = pe.executeUnstake(tx, state)
+	case encoding.TxTypeWithdrawUnstake:
+		// GHSA-75m6-p68m-v953: withdraw_unstake is only executed by the
+		// consensus executor, which derives the withdraw principal from the
+		// consensus-side unstake ledger. Fail closed instead of falling into the
+		// silent default no-op success.
+		gasUsed = 0
+		execErr = fmt.Errorf("withdraw_unstake is not supported by the parallel QVM executor")
 	case encoding.TxTypeCommit:
 		// CRV2: a commitment transaction performs no state mutation beyond
 		// the gas debit + nonce increment already applied above. The

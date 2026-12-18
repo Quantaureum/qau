@@ -55,6 +55,33 @@ const (
 	SlashingPenalty   = 10 // Slashing penalty percentage
 )
 
+// GHSA-75m6-p68m-v953: default block heights at which the consensus-side
+// unstake ledger (TxTypeWithdrawUnstake) activates. Blocks below the
+// activation height execute stake/unstake without ledger writes and reject
+// withdraw transactions, so replaying historical blocks reproduces the
+// original state root exactly. Mainnet and testnet heights are scheduled
+// above their current tips; devnet and custom chains activate from genesis.
+const (
+	MainnetUnstakeWithdrawActivationHeight uint64 = 550000
+	TestnetUnstakeWithdrawActivationHeight uint64 = 600000
+	DevnetUnstakeWithdrawActivationHeight  uint64 = 0
+)
+
+// UnstakeWithdrawActivationHeight returns the default activation height of the
+// consensus-side unstake ledger for the given chain ID. A node may override it
+// through Config.UnstakeWithdrawActivationHeight; all nodes on the same network
+// must agree on the resulting value.
+func UnstakeWithdrawActivationHeight(chainID uint64) uint64 {
+	switch chainID {
+	case MainnetChainID:
+		return MainnetUnstakeWithdrawActivationHeight
+	case TestnetChainID:
+		return TestnetUnstakeWithdrawActivationHeight
+	default:
+		return DevnetUnstakeWithdrawActivationHeight
+	}
+}
+
 // Consensus parameters
 const (
 	ValidatorSetSize  = 100 // Maximum number of active validators

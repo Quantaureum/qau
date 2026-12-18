@@ -287,6 +287,7 @@ Executes a contract call without changing state.
 |--------|-------------|---------------|
 | `qau_stake` | Stake QAU tokens as a validator | Yes (Dilithium3 sig) |
 | `qau_unstake` | Request unstake of staked tokens | Yes (Dilithium3 sig) |
+| `qau_withdrawUnstake` | Withdraw matured unstake principal from the staking contract | Yes (Dilithium3 tx signature) |
 | `qau_getStake` | Get stake info for an address | No |
 | `qau_getStakingPools` | Get available staking pools | No |
 | `qau_getStakingStats` | Get global staking statistics | No |

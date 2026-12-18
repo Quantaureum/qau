@@ -3100,6 +3100,9 @@ func (bp *BlockProducer) buildBlock(
 		if bp.node.multisigStore != nil {
 			executor.SetMultisigWalletLookup(&multisigWalletLookupAdapter{store: bp.node.multisigStore})
 		}
+		// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation
+		// height as sync/validation paths.
+		executor.SetUnstakeLedgerActivationHeight(bp.node.unstakeWithdrawActivationHeight())
 
 		blockHashes := make(map[uint64]types.Hash)
 		if bp.node.blockStore != nil {
@@ -3991,7 +3994,8 @@ func (bp *BlockProducer) postCommitBlock(
 	// Log block transaction count for debugging staking tx persistence
 	stakeTxInBlock := 0
 	for _, tx := range newBlock.Transactions {
-		if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake {
+		if tx.Type == encoding.TxTypeStake || tx.Type == encoding.TxTypeUnstake ||
+			tx.Type == encoding.TxTypeWithdrawUnstake {
 			stakeTxInBlock++
 		}
 	}

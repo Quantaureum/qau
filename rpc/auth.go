@@ -321,6 +321,7 @@ func DefaultAuthConfig() *AuthConfig {
 			// staking relay can fail. See docs/commit-reveal-v2-design.md §8.
 			"qau_stake",
 			"qau_unstake",
+			"qau_withdrawUnstake",
 			"qau_claimRewards",
 			"qau_compoundRewards",
 			"qau_updateCommission",

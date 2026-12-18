@@ -91,7 +91,7 @@ func TestStakingRescanOrder_UnstakeCappedAtContemporaneousStake(t *testing.T) {
 			Value: unstake64.String(), BlockHeight: 2,
 			TxHash: hex.EncodeToString(unstakeTx.Hash().Bytes()), Status: 1, Seq: 0},
 	}
-	if err := n.applyStakingScanResults(stakes, unstakes, nil); err != nil {
+	if err := n.applyStakingScanResults(stakes, unstakes, nil, nil); err != nil {
 		t.Fatalf("applyStakingScanResults: %v", err)
 	}
 

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/quantaureum/qau/crypto"
+	"github.com/quantaureum/qau/economics"
 	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/privacy"
 	"github.com/quantaureum/qau/qaudb/trie"
@@ -800,6 +801,7 @@ func (api *API) RegisterHandlers(server *Server) {
 	// Staking methods
 	server.RegisterHandler("qau_stake", api.Stake)
 	server.RegisterHandler("qau_unstake", api.Unstake)
+	server.RegisterHandler("qau_withdrawUnstake", api.WithdrawUnstake)
 	server.RegisterHandler("qau_getStake", api.GetStake)
 	server.RegisterHandler("qau_getStakingPools", api.GetStakingPools)
 	server.RegisterHandler("qau_getStakingStats", api.GetStakingStats)
@@ -2721,6 +2723,105 @@ func (api *API) Unstake(ctx context.Context, params json.RawMessage) (any, *Erro
 		"unlockHeight": unlockHeight,
 		"timestamp":    time.Now().Unix(),
 		"onChain":      true,
+	}, nil
+}
+
+// WithdrawUnstake completes a matured unstake request and returns its
+// principal from the staking contract (0x...1001) to the request owner.
+// GHSA-75m6-p68m-v953.
+//
+// Parameters: [address, nonce, signature, publicKey]
+//
+// Unlike qau_stake / qau_unstake, the Dilithium3 signature is the ordinary
+// transaction signature over Transaction.SigningHash() (the same check the
+// block validator runs for TxTypeWithdrawUnstake). That hash binds chainID,
+// account nonce, gas envelope, recipient (the staking contract), zero value
+// and Data, so callers should read eth_chainId and eth_getTransactionCount
+// for the sender before signing. Data carries the canonical staking auth
+// payload (commission 0 + nonce) for layout compatibility with unstake.
+func (api *API) WithdrawUnstake(ctx context.Context, params json.RawMessage) (any, *Error) {
+	var args []any
+	if err := json.Unmarshal(params, &args); err != nil || len(args) < 1 {
+		return nil, ErrInvalidParams
+	}
+
+	coreArgs, nonce, sig, pubKeyHex, rpcErr := extractStakingAuth(args, 1)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+
+	addrStr, ok := coreArgs[0].(string)
+	if !ok {
+		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid address", "address must be a string")
+	}
+	addr, err := parseAddress(addrStr)
+	if err != nil {
+		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid address", err.Error())
+	}
+
+	// Enforce the staking allowlist before any crypto work.
+	if authErr := api.requireAuthorizedUser(addr); authErr != nil {
+		return nil, NewError(ErrCodeUnauthorized, authErr.Error())
+	}
+
+	pubKeyBytes, err := parseHexBytes(pubKeyHex)
+	if err != nil {
+		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid publicKey", err.Error())
+	}
+	sigBytes, err := parseHexBytes(sig)
+	if err != nil {
+		return nil, NewErrorWithData(ErrCodeInvalidParams, "invalid signature", err.Error())
+	}
+
+	txNonce := uint64(0)
+	if api.stateReader != nil {
+		txNonce = api.stateReader.GetNonce(addr)
+	}
+	chainID := uint64(1)
+	if api.chainInfo != nil {
+		chainID = api.chainInfo.ChainID()
+	}
+
+	stakingContract := economics.StakingContractAddress
+	withdrawTx := &encoding.Transaction{
+		Type:      encoding.TxTypeWithdrawUnstake,
+		Nonce:     txNonce,
+		ChainID:   chainID,
+		From:      addr,
+		To:        &stakingContract,
+		Value:     big.NewInt(0),
+		Data:      types.EncodeStakeAuthData(0, nonce),
+		GasLimit:  types.StakeTxCanonicalGasLimit,
+		GasPrice:  big.NewInt(int64(types.StakeTxCanonicalGasPriceWei)),
+		PublicKey: pubKeyBytes,
+		Signature: sigBytes,
+	}
+
+	if verifyErr := encoding.VerifyTransactionAuthorization(withdrawTx); verifyErr != nil {
+		return nil, NewError(ErrCodeUnauthorized, fmt.Sprintf("withdraw authorization verification failed: %v", verifyErr))
+	}
+	deadline, err := ParseAuthNonceDeadline(nonce, time.Now())
+	if err != nil {
+		return nil, NewError(ErrCodeUnauthorized, err.Error())
+	}
+	if reserveErr := api.stakingReplay.reserve(addr, nonce, deadline); reserveErr != nil {
+		return nil, NewError(ErrCodeUnauthorized, reserveErr.Error())
+	}
+
+	if api.txPool == nil {
+		return nil, NewError(ErrCodeInternal, "transaction pool not available")
+	}
+	txHash, poolErr := api.txPool.AddVerifiedTransaction(withdrawTx)
+	if poolErr != nil {
+		return nil, NewError(ErrCodeInternal, fmt.Sprintf("failed to submit withdrawal transaction: %v", poolErr))
+	}
+
+	return map[string]any{
+		"success":   true,
+		"txHash":    formatHexBytes(txHash[:]),
+		"address":   addrStr,
+		"timestamp": time.Now().Unix(),
+		"onChain":   true,
 	}, nil
 }
 

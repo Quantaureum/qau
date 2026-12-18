@@ -58,7 +58,12 @@ const (
 	// v4 (GHSA-j5w9): records carry TxHash/Status for the execution-receipt
 	// gate; v3 files predate the gate and are discarded so the full scan
 	// reruns under the gating rule.
-	stakingScanCheckpointVersion = 4
+	//
+	// v5 (GHSA-75m6-p68m-v953): withdraw_unstake transactions are collected as
+	// their own category so the replay consumes the same unstake requests the
+	// live mirror completes. v4 files have no withdraw records and are
+	// discarded so the full scan reruns under the new classification.
+	stakingScanCheckpointVersion = 5
 
 	// stakingScanCheckpointFile is the checkpoint file name inside the node
 	// data directory.
@@ -104,6 +109,10 @@ type stakingScanCheckpoint struct {
 	Stakes        []stakingScanRecord `json:"stakes,omitempty"`
 	Unstakes      []stakingScanRecord `json:"unstakes,omitempty"`
 	Rewards       []stakingScanRecord `json:"rewards,omitempty"`
+	// Withdraws lists withdraw_unstake transactions (GHSA-75m6-p68m-v953).
+	// They carry no value in the tx; the amount comes from the unstake request
+	// recorded at replay time.
+	Withdraws []stakingScanRecord `json:"withdraws,omitempty"`
 }
 
 // stakingScanResult carries what one scan pass collected. contiguousThrough is
@@ -121,6 +130,7 @@ type stakingScanResult struct {
 	stakes             []stakingScanRecord
 	unstakes           []stakingScanRecord
 	rewards            []stakingScanRecord
+	withdraws          []stakingScanRecord
 	blocksRead         uint64
 	contiguousThrough  uint64
 	anchorHash         types.Hash
@@ -137,7 +147,7 @@ func (cp *stakingScanCheckpoint) validate() error {
 	if cp.LastHeight == 0 {
 		return errStakingCheckpointBadHeight
 	}
-	for _, group := range [][]stakingScanRecord{cp.Stakes, cp.Unstakes, cp.Rewards} {
+	for _, group := range [][]stakingScanRecord{cp.Stakes, cp.Unstakes, cp.Rewards, cp.Withdraws} {
 		for _, rec := range group {
 			if rec.BlockHeight == 0 || rec.BlockHeight > cp.LastHeight {
 				return errStakingCheckpointBadHeight
@@ -306,7 +316,7 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 		// (fast sync) — the gate cannot be evaluated, so the checkpointable
 		// range ends here and the retry resumes above the frontier once the
 		// state rebuild has persisted the receipts.
-		var blockStakes, blockUnstakes, blockRewards []stakingScanRecord
+		var blockStakes, blockUnstakes, blockRewards, blockWithdraws []stakingScanRecord
 		receiptsIncomplete := false
 
 		for _, tx := range blk.Transactions {
@@ -325,9 +335,13 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 			// To-less staking transactions to recover.
 			isStake := tx.To != nil && *tx.To == stakingContract && tx.Type == encoding.TxTypeStake
 			isUnstake := tx.To != nil && *tx.To == unstakeContract && tx.Type == encoding.TxTypeUnstake
+			// GHSA-75m6-p68m-v953: withdraw_unstake targets the staking contract
+			// (0x...1001) with the same strict AND classification as the live
+			// mirror in syncStakingFromBlock.
+			isWithdraw := tx.To != nil && *tx.To == stakingContract && tx.Type == encoding.TxTypeWithdrawUnstake
 			isReward := tx.To != nil && *tx.To == rewardsContract
 
-			if !isStake && !isUnstake && !isReward {
+			if !isStake && !isUnstake && !isWithdraw && !isReward {
 				continue
 			}
 
@@ -386,6 +400,23 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 				seq++
 				nodeLog.Info("Found unstake tx at block %d: from=%x", height, tx.From[:8])
 				blockUnstakes = append(blockUnstakes, rec)
+			} else if isWithdraw {
+				applied, ready := n.stakingReceiptGate(tx.Hash())
+				if !ready {
+					receiptsIncomplete = true
+					break
+				}
+				if !applied {
+					nodeLog.Info("Staking scan skips failed withdraw tx at block %d: from=%x (receipt Status=0)",
+						height, tx.From[:8])
+					continue
+				}
+				rec.TxHash = hex.EncodeToString(tx.Hash().Bytes())
+				rec.Status = 1
+				rec.Seq = seq
+				seq++
+				nodeLog.Info("Found withdraw_unstake tx at block %d: from=%x", height, tx.From[:8])
+				blockWithdraws = append(blockWithdraws, rec)
 			} else if isReward {
 				applied, ready := n.stakingReceiptGate(tx.Hash())
 				if !ready {
@@ -421,6 +452,7 @@ func (n *Node) scanStakingTransactions(fromHeight, toHeight uint64) stakingScanR
 		res.stakes = append(res.stakes, blockStakes...)
 		res.unstakes = append(res.unstakes, blockUnstakes...)
 		res.rewards = append(res.rewards, blockRewards...)
+		res.withdraws = append(res.withdraws, blockWithdraws...)
 	}
 
 	if res.contiguousThrough >= 1 {
@@ -454,9 +486,10 @@ func (n *Node) maybeSaveStakingScanCheckpoint(base *stakingScanCheckpoint, scan 
 		// The scan may have collected transactions beyond a gap in store
 		// coverage; only records at or below the contiguous height belong in
 		// the checkpoint, or the next resume would replay them twice.
-		Stakes:   stakingRecordsUpTo(scan.stakes, scan.contiguousThrough),
-		Unstakes: stakingRecordsUpTo(scan.unstakes, scan.contiguousThrough),
-		Rewards:  stakingRecordsUpTo(scan.rewards, scan.contiguousThrough),
+		Stakes:    stakingRecordsUpTo(scan.stakes, scan.contiguousThrough),
+		Unstakes:  stakingRecordsUpTo(scan.unstakes, scan.contiguousThrough),
+		Rewards:   stakingRecordsUpTo(scan.rewards, scan.contiguousThrough),
+		Withdraws: stakingRecordsUpTo(scan.withdraws, scan.contiguousThrough),
 	}
 	if base != nil {
 		// base covers [1..base.LastHeight] and the scan covers the blocks
@@ -465,6 +498,7 @@ func (n *Node) maybeSaveStakingScanCheckpoint(base *stakingScanCheckpoint, scan 
 		cp.Stakes = append(base.Stakes, cp.Stakes...)
 		cp.Unstakes = append(base.Unstakes, cp.Unstakes...)
 		cp.Rewards = append(base.Rewards, cp.Rewards...)
+		cp.Withdraws = append(base.Withdraws, cp.Withdraws...)
 	}
 
 	data, err := json.Marshal(cp)
@@ -482,8 +516,8 @@ func (n *Node) maybeSaveStakingScanCheckpoint(base *stakingScanCheckpoint, scan 
 		nodeLog.Warn("Failed to rename staking scan checkpoint: %v", err)
 		return
 	}
-	nodeLog.Info("Staking scan checkpoint saved at height %d (%d stake, %d unstake, %d reward txs)",
-		cp.LastHeight, len(cp.Stakes), len(cp.Unstakes), len(cp.Rewards))
+	nodeLog.Info("Staking scan checkpoint saved at height %d (%d stake, %d unstake, %d reward, %d withdraw txs)",
+		cp.LastHeight, len(cp.Stakes), len(cp.Unstakes), len(cp.Rewards), len(cp.Withdraws))
 }
 
 // stakingRecordsUpTo keeps only the records at or below height, in order.
@@ -505,6 +539,7 @@ const (
 	stakingScanOpStake stakingScanOpKind = iota
 	stakingScanOpUnstake
 	stakingScanOpReward
+	stakingScanOpWithdraw
 )
 
 // stakingScanOp is one replay step: a collected record plus its category.
@@ -524,8 +559,8 @@ type stakingScanOp struct {
 // checkpoint resume feeds base records (heights at or below base.LastHeight)
 // followed by freshly scanned ones (strictly greater heights), so
 // (BlockHeight, Seq) is a total order over the merged input.
-func mergeStakingScanOps(stakes, unstakes, rewards []stakingScanRecord) []stakingScanOp {
-	ops := make([]stakingScanOp, 0, len(stakes)+len(unstakes)+len(rewards))
+func mergeStakingScanOps(stakes, unstakes, rewards, withdraws []stakingScanRecord) []stakingScanOp {
+	ops := make([]stakingScanOp, 0, len(stakes)+len(unstakes)+len(rewards)+len(withdraws))
 	for _, rec := range stakes {
 		ops = append(ops, stakingScanOp{kind: stakingScanOpStake, record: rec})
 	}
@@ -534,6 +569,9 @@ func mergeStakingScanOps(stakes, unstakes, rewards []stakingScanRecord) []stakin
 	}
 	for _, rec := range rewards {
 		ops = append(ops, stakingScanOp{kind: stakingScanOpReward, record: rec})
+	}
+	for _, rec := range withdraws {
+		ops = append(ops, stakingScanOp{kind: stakingScanOpWithdraw, record: rec})
 	}
 	sort.SliceStable(ops, func(i, j int) bool {
 		if ops[i].record.BlockHeight != ops[j].record.BlockHeight {
