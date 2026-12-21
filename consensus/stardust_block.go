@@ -172,7 +172,7 @@ func VerifyStardustFinality(header *encoding.BlockHeader, blockHash types.Hash, 
 		return false
 	}
 
-	return qfs.VerifyInstantFinality(header.Slot, blockHash, header.QTDSignature)
+	return qfs.VerifyInstantFinalityWithSealers(header.Slot, blockHash, header.QTDSignature, GetExecutiveSealers(header))
 }
 
 func IsQTDInstantFinality(header *encoding.BlockHeader) bool {

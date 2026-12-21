@@ -2776,6 +2776,10 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation height
 	// as block production.
 	executor.SetUnstakeLedgerActivationHeight(s.unstakeWithdrawActivationHeight)
+	// R123-GHSA-m3h2: same permanently-slashed withdraw gate as block production.
+	if s.qpos != nil {
+		executor.SetUnstakeLedgerPermanentSlashLookup(s.qpos.IsPermanentlySlashedAddress)
+	}
 	stateAdapter := &stateDBAdapter{stateDB: s.stateDB}
 
 	// Build block context for execution

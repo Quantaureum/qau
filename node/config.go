@@ -223,6 +223,12 @@ type Config struct {
 	// network — a divergent value changes the accepted block set at the
 	// activation epoch and forks the chain. See consensus_hardening.go.
 	ConsensusHardeningActivationEpoch uint64 `json:"consensusHardeningActivationEpoch,omitempty"`
+	// R123-GHSA-x52v: first epoch at which QTD seal signatures bind the sealer
+	// list into the signed message. 0 / unset = disabled (legacy message).
+	// MUST be identical on every node of the network — seal verification is
+	// cross-checked, so a divergent value forks finality at the activation
+	// epoch. See consensus/qtd_sealer_binding.go.
+	QTDSealerBindingActivationEpoch uint64 `json:"qtdSealerBindingActivationEpoch,omitempty"`
 	// EpochRewardsCanonicalOrderActivationEpoch is the first epoch whose
 	// epoch-reward census indices are translated through the address-sorted
 	// validator set instead of the live insertion-order set (M4-F4). 0 / unset

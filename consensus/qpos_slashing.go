@@ -997,6 +997,32 @@ func (q *QPOS) IsSlashed(validatorIndex int) bool {
 	return slashed
 }
 
+// IsPermanentlySlashedAddress reports whether addr is a validator with a
+// permanent slashing entry (double-signing / surround-vote class) or in the
+// permanent-slashed address set. Temporary jails are not reported.
+//
+// R123-GHSA-m3h2: used by the transaction executor to block withdrawal of
+// contract-backed unstake principal for permanently slashed accounts.
+func (q *QPOS) IsPermanentlySlashedAddress(addr types.Address) bool {
+	if q == nil {
+		return false
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.permanentlySlashedAddrs != nil && q.permanentlySlashedAddrs[addr] {
+		return true
+	}
+	if q.validators == nil {
+		return false
+	}
+	idx := q.validators.GetValidatorIndex(addr)
+	if idx < 0 {
+		return false
+	}
+	entry, ok := q.slashedValidators[idx]
+	return ok && entry != nil && entry.Permanent
+}
+
 // GetSlashedValidators returns a snapshot of all slashed validators.
 //
 // CONS- (2026-07-20): The return type changed from

@@ -3362,6 +3362,11 @@ func (bp *BlockProducer) buildBlock(
 		// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation
 		// height as sync/validation paths.
 		executor.SetUnstakeLedgerActivationHeight(bp.node.unstakeWithdrawActivationHeight())
+		// R123-GHSA-m3h2: block withdraw-unstake claims from permanently
+		// slashed accounts (slashing only reduces in-memory validator stake).
+		if bp.qpos != nil {
+			executor.SetUnstakeLedgerPermanentSlashLookup(bp.qpos.IsPermanentlySlashedAddress)
+		}
 
 		blockHashes := make(map[uint64]types.Hash)
 		if bp.node.blockStore != nil {

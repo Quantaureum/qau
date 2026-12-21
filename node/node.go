@@ -788,6 +788,12 @@ func NewNode(cfg *Config) (*Node, error) {
 	// history requires until the network arms the strict semantics.
 	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
 
+	// R123-GHSA-x52v: bind the QTD sealer list into the signed seal message
+	// from the configured epoch onward. Process-wide so producing, validating
+	// and replay paths verify the same message format. 0 keeps the legacy
+	// unbound message.
+	consensus.SetQTDSealerBindingActivation(cfg.QTDSealerBindingActivationEpoch)
+
 	// CENSUS-VERIFY (GHSA-vgrq-2x72-7m5h): gate fail-closed census signature
 	// verification behind a network-coordinated activation epoch, same
 	// rationale as CENSUS-PROP-STRICT above: replay, sync verification, and
@@ -6118,6 +6124,15 @@ func (n *Node) replayBlocksToRestoreState() error {
 	// height as live execution so historical blocks keep their original state
 	// root and post-activation withdraws execute identically on restart.
 	executor.SetUnstakeLedgerActivationHeight(n.unstakeWithdrawActivationHeight())
+	// R123-GHSA-m3h2: replay applies the same permanently-slashed withdraw gate
+	// as live execution, rebuilt from the persisted slashing records.
+	var replayPermanentSlashed map[types.Address]bool
+	if n.blockStore != nil {
+		replayPermanentSlashed = loadPersistedPermanentSlashedAddresses(n.blockStore.GetDB())
+	}
+	executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address) bool {
+		return replayPermanentSlashed[addr]
+	})
 	stateAdapter := &stateDBAdapter{stateDB: n.stateDB}
 
 	totalTxs := 0

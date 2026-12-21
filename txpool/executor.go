@@ -198,6 +198,15 @@ type TxExecutor struct {
 	// inject the network activation height via
 	// SetUnstakeLedgerActivationHeight.
 	unstakeLedgerActivationHeight uint64
+
+	// R123-GHSA-m3h2: optional predicate reporting whether an account is
+	// permanently slashed (double-signing / surround-vote class). Wired by the
+	// node from consensus QPOS slashing state so a permanently slashed account
+	// cannot claim contract-backed unstake principal: the slashing path only
+	// reduces the in-memory validator stake and never debits the unstake
+	// ledger. nil preserves the legacy behavior for isolated tests; the
+	// production node wires the lookup on every executor construction site.
+	unstakeLedgerPermanentSlashLookup func(types.Address) bool
 }
 
 // GasTable contains gas costs for operations.
@@ -292,6 +301,12 @@ func (e *TxExecutor) PrivacyManager() *privacy.PrivacyManager {
 // must inject the same network value or block execution diverges.
 func (e *TxExecutor) SetUnstakeLedgerActivationHeight(height uint64) {
 	e.unstakeLedgerActivationHeight = height
+}
+
+// SetUnstakeLedgerPermanentSlashLookup installs the permanently-slashed
+// predicate consulted before a withdraw-unstake claim (R123-GHSA-m3h2).
+func (e *TxExecutor) SetUnstakeLedgerPermanentSlashLookup(fn func(types.Address) bool) {
+	e.unstakeLedgerPermanentSlashLookup = fn
 }
 
 func (e *TxExecutor) unstakeLedgerActive(blockCtx *BlockContext) bool {
@@ -831,6 +846,13 @@ func (e *TxExecutor) executeWithdrawUnstake(tx *encoding.Transaction, state Stat
 	if !e.unstakeLedgerActive(blockCtx) {
 		return 0, fmt.Errorf("withdraw unavailable before unstake ledger activation height %d (block %d)",
 			e.unstakeLedgerActivationHeight, blockCtx.BlockNumber)
+	}
+	// R123-GHSA-m3h2: a permanently slashed validator's contract-backed
+	// principal is not withdrawable. The slashing path reduces only the
+	// in-memory validator stake; without this gate the unstake ledger would
+	// still pay out the full principal after the unbonding period.
+	if e.unstakeLedgerPermanentSlashLookup != nil && e.unstakeLedgerPermanentSlashLookup(tx.From) {
+		return 0, errors.New("withdraw rejected: account is permanently slashed; slashed principal is not withdrawable")
 	}
 	if _, err := claimUnstakeLedgerRequest(state, tx.From, blockCtx.BlockNumber); err != nil {
 		return 0, fmt.Errorf("withdraw rejected: %w", err)
