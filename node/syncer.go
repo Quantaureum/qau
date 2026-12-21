@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/big"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -2492,7 +2491,9 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	if slotInEpoch != 0 {
 		return nil
 	}
-	prevEpoch := consensus.SlotToEpoch(slot) - 1
+	blockEpoch := consensus.SlotToEpoch(slot)
+	prevEpoch := blockEpoch - 1
+	strictCensus := consensus.EpochRewardsCensusPresenceActive(blockEpoch)
 
 	// M4-F2: idempotency gate. The marker is written in the same batch as the
 	// rewarded balances, so "already applied" means the credit is durable.
@@ -2526,6 +2527,13 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	var rewards *consensus.EpochRewards
 	if censusData := blk.Header.Attestations; len(censusData) > 0 {
 		if atts, prop, err := consensus.DeserializeAttestationCensus(censusData); err == nil {
+			// R8-GHSA-mf75-3m76-43c8: in strict mode a boundary census must
+			// contain at least one attestation; omission/empty census can no
+			// longer skip rewards+penalties settlement.
+			if strictCensus && len(atts) == 0 {
+				return fmt.Errorf("block %d epoch %d attestation census is empty: %w: %w",
+					blk.Header.Height, prevEpoch, ErrCensusInvalid, errors.New("census contains no attestations"))
+			}
 			// GHSA-vgrq-2x72-7m5h (QNT-01): verify every census attestation
 			// signature against the chain-reconstructed signed payload BEFORE
 			// the census may influence settlement. Fail-closed: an error here
@@ -2544,11 +2552,24 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 			}
 			rewards = qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
 		} else {
+			if strictCensus {
+				return fmt.Errorf("block %d epoch %d attestation census malformed: %w: %w",
+					blk.Header.Height, prevEpoch, ErrCensusInvalid, err)
+			}
 			syncLog.Warn("applyEpochRewards: block %d header census failed to deserialize: %v (applying zero rewards)",
 				blk.Header.Height, err)
 		}
+	} else if strictCensus {
+		return fmt.Errorf("block %d epoch %d missing attestation census: %w: %w",
+			blk.Header.Height, prevEpoch, ErrCensusInvalid, errors.New("missing census"))
 	}
-	if rewards == nil || rewards.TotalRewards.Sign() == 0 {
+	if rewards == nil {
+		return nil
+	}
+	// Legacy mode keeps the historical zero-total early return; strict mode
+	// must still apply inactivity penalties and write the applied marker when
+	// TotalRewards happens to be zero.
+	if !strictCensus && rewards.TotalRewards.Sign() == 0 {
 		return nil
 	}
 	validators := qpos.GetValidatorSet()
@@ -2584,24 +2605,12 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	}
 	for idx, penalty := range rewards.Penalties {
 		if penalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
-			addr := vList[idx].Address
-			balance := stateDB.GetBalance(addr)
-			newBal := new(big.Int).Sub(balance, penalty)
-			if newBal.Sign() < 0 {
-				newBal = big.NewInt(0)
-			}
-			stateDB.SetBalance(addr, newBal)
+			applyEpochPenalty(qpos, stateDB, vList[idx].Address, penalty, strictCensus)
 		}
 	}
 	for idx, slashPenalty := range rewards.SlashingPenalties {
 		if slashPenalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
-			addr := vList[idx].Address
-			balance := stateDB.GetBalance(addr)
-			newBal := new(big.Int).Sub(balance, slashPenalty)
-			if newBal.Sign() < 0 {
-				newBal = big.NewInt(0)
-			}
-			stateDB.SetBalance(addr, newBal)
+			applyEpochPenalty(qpos, stateDB, vList[idx].Address, slashPenalty, strictCensus)
 		}
 	}
 	stateDB.MarkEpochRewardPending(prevEpoch, blk.Header.Height)

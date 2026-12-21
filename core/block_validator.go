@@ -1866,13 +1866,43 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 		}
 	}
 	isEpochBoundary := block.Header.Slot%consensus.SlotsPerEpoch == 0
+	// R8-GHSA-xqjr-fgq2-8gwp: validate the census proposer count once, before
+	// it is used for payload bounds or deserialization. A boundary census can
+	// contain at most one proposer per slot in an epoch.
+	boundaryProposerCount := 0
+	if isEpochBoundary && len(block.Header.Attestations) >= 4 {
+		rawProposerCount := binary.BigEndian.Uint32(block.Header.Attestations[:4])
+		if rawProposerCount > uint32(consensus.SlotsPerEpoch) {
+			return nil, nil, fmt.Errorf("invalid attestation census: proposer count %d exceeds slots per epoch %d",
+				rawProposerCount, consensus.SlotsPerEpoch)
+		}
+		boundaryProposerCount = int(rawProposerCount)
+	}
+	// R8-GHSA-mf75-3m76-43c8: from the strict census activation epoch onward
+	// an epoch-boundary block must carry a well-formed, non-empty census.
+	if isEpochBoundary && block.Header.Slot > 0 {
+		boundaryEpoch := consensus.SlotToEpoch(block.Header.Slot)
+		if consensus.EpochRewardsCensusPresenceActive(boundaryEpoch) {
+			if len(block.Header.Attestations) == 0 {
+				return nil, nil, fmt.Errorf("invalid attestation census: missing at epoch boundary slot %d (epoch %d)",
+					block.Header.Slot, boundaryEpoch)
+			}
+			atts, _, derr := consensus.DeserializeAttestationCensus(block.Header.Attestations)
+			if derr != nil {
+				return nil, nil, fmt.Errorf("invalid attestation census: %w", derr)
+			}
+			if len(atts) == 0 {
+				return nil, nil, fmt.Errorf("invalid attestation census: empty at epoch boundary slot %d (epoch %d)",
+					block.Header.Slot, boundaryEpoch)
+			}
+		}
+	}
 	attestationCount := 0
 	if len(block.Header.Attestations) >= 4 {
 		if isEpochBoundary {
 			// New census format: proposerCount(4) + [slot(8)+proposerIdx(4)]*
 			// proposerCount, then attCount(4).
-			proposerCount := int(binary.BigEndian.Uint32(block.Header.Attestations[:4]))
-			propLen := 4 + proposerCount*12
+			propLen := 4 + boundaryProposerCount*12
 			if len(block.Header.Attestations) >= propLen+4 {
 				attestationCount = int(binary.BigEndian.Uint32(block.Header.Attestations[propLen : propLen+4]))
 			}
@@ -1906,7 +1936,7 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 	// per slot in an epoch, and each is 12 bytes.
 	maxProposerCount := 0
 	if isEpochBoundary && len(block.Header.Attestations) >= 4 {
-		maxProposerCount = int(binary.BigEndian.Uint32(block.Header.Attestations[:4]))
+		maxProposerCount = boundaryProposerCount
 	}
 	censusHeaderLen := 4
 	if isEpochBoundary {
@@ -2637,7 +2667,7 @@ func (v *BlockValidator) ValidateVRFProof(header *encoding.BlockHeader, seed typ
 
 	vrfProof := &consensus.VRFProof{Proof: header.VRFProof}
 	vrfOutput := &consensus.VRFOutput{Value: header.VRFValue}
-	if err := consensus.VerifyVRF(pubKey, seed, vrfProof, vrfOutput); err != nil {
+	if err := consensus.VerifyVRFAtEpoch(pubKey, seed, vrfProof, vrfOutput, header.Epoch); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidVRFProof, err)
 	}
 

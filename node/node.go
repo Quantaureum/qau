@@ -794,6 +794,14 @@ func NewNode(cfg *Config) (*Node, error) {
 	// unbound message.
 	consensus.SetQTDSealerBindingActivation(cfg.QTDSealerBindingActivationEpoch)
 
+	// R8-GHSA-gqc7-vg24-fxj6: unique VRF output derivation from the configured
+	// epoch onward; process-wide so producer, validation and replay agree.
+	consensus.SetVRFUniqueOutputActivation(cfg.VRFUniqueOutputActivationEpoch)
+
+	// R8-GHSA-mf75-3m76-43c8: strict epoch-boundary census presence/settlement
+	// and stake-backed inactivity penalties; process-wide for determinism.
+	consensus.SetEpochRewardsCensusPresenceActivation(cfg.EpochRewardsCensusPresenceActivationEpoch)
+
 	// CENSUS-VERIFY (GHSA-vgrq-2x72-7m5h): gate fail-closed census signature
 	// verification behind a network-coordinated activation epoch, same
 	// rationale as CENSUS-PROP-STRICT above: replay, sync verification, and

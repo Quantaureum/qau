@@ -178,3 +178,54 @@ func claimUnstakeLedgerRequest(state StateDB, account types.Address, blockHeight
 	writeUnstakeLedgerUnlockHeight(state, account, 0)
 	return amount, nil
 }
+
+// ApplyUnstakeLedgerPenalty debits up to amount from account's contract-backed
+// pending unstake request first, then its withdrawable principal, and burns
+// the same amount from the staking contract balance (R8-GHSA-mf75-3m76-43c8).
+// It returns the amount actually collected. Deterministic and state-only; used
+// by epoch inactivity-penalty settlement when the liquid balance is
+// insufficient.
+func ApplyUnstakeLedgerPenalty(state StateDB, account types.Address, amount *big.Int) *big.Int {
+	collected := big.NewInt(0)
+	if state == nil || amount == nil || amount.Sign() <= 0 {
+		return collected
+	}
+	contractBal := state.GetBalance(economics.StakingContractAddress)
+	if contractBal == nil || contractBal.Sign() <= 0 {
+		return collected
+	}
+	remaining := new(big.Int).Set(amount)
+	collect := func(field byte) {
+		if remaining.Sign() <= 0 || contractBal.Sign() <= 0 {
+			return
+		}
+		bal := readUnstakeLedgerAmount(state, account, field)
+		if bal.Sign() <= 0 {
+			return
+		}
+		take := new(big.Int).Set(bal)
+		if take.Cmp(remaining) > 0 {
+			take.Set(remaining)
+		}
+		if take.Cmp(contractBal) > 0 {
+			take.Set(contractBal)
+		}
+		if take.Sign() <= 0 {
+			return
+		}
+		bal.Sub(bal, take)
+		remaining.Sub(remaining, take)
+		contractBal.Sub(contractBal, take)
+		collected.Add(collected, take)
+		writeUnstakeLedgerAmount(state, account, field, bal)
+		if field == unstakeLedgerFieldPendingAmount && bal.Sign() == 0 {
+			writeUnstakeLedgerUnlockHeight(state, account, 0)
+		}
+	}
+	collect(unstakeLedgerFieldPendingAmount)
+	collect(unstakeLedgerFieldPrincipal)
+	if collected.Sign() > 0 {
+		state.SetBalance(economics.StakingContractAddress, contractBal)
+	}
+	return collected
+}

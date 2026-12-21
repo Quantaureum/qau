@@ -74,10 +74,14 @@ type PQVRFVerificationResult struct {
 //
 // Security Properties (under Module-LWE + Module-SIS + Random Oracle Model):
 //
-//  1. Uniqueness: For any (pk, x), there exists at most one valid (y, π) pair.
-//     This follows from Dilithium3's deterministic signing mode, where the
-//     signing randomness is derived as r = H(tr || M) per FIPS 204 (ML-DSA).
-//     The same (sk, x) always produces the same π, and y = KDF(π) is deterministic.
+//  1. NOT unique / grindable (R8-GHSA-gqc7-vg24-fxj6): Dilithium3 signing
+//     is deterministic for a fixed packed private key, but the packed key's
+//     K component (bytes 32:64) feeds the signing nonce without changing the
+//     public key. A key holder can therefore produce many valid (π, y) pairs
+//     for the same (pk, x) by varying K. This reserved, non-production
+//     construction must NOT be used where unbiased randomness is required;
+//     the production VRF uses the epoch-gated unique v2 output in
+//     consensus/vrf_unique.go.
 //
 //  2. Pseudorandomness: Without sk, the output y = KDF(π) is computationally
 //     indistinguishable from uniform random. This follows from:
@@ -120,18 +124,13 @@ func PQVRFEval(privateKey *crypto.PrivateKey, input []byte) (*PQVRFProof, *PQVRF
 	// pre-compute, defeating the VRF's unpredictability property (the exact
 	// vulnerability CRND-03 fixed in vrf.go but was never propagated here).
 	//
-	// AUDIT (2026) R4-CRND-04 FIX: The C21-001 concern that "circl's
-	// Dilithium3 SignTo is randomized, so deriving from the proof would let
-	// a signer re-sign to grind outputs" was INCORRECT. Dilithium3 uses
-	// deterministic signing (FIPS 204 ML-DSA), where the signing randomness
-	// is derived as r = H(tr || M) — the same (sk, x) ALWAYS produces the
-	// same π. Therefore grinding is NOT possible at all (not just "a secondary
-	// concern" as the old comment claimed). The header comment at lines 76-79
-	// correctly states this; this inline comment now agrees with it.
-	//
-	// The proof is secret-derived (only the private key holder can produce it),
-	// so including it in the output hash makes the output unpredictable to
-	// anyone who doesn't have the private key. This matches the vrf.go fix.
+	// R8-GHSA-gqc7-vg24-fxj6 CORRECTION: the earlier claim that deterministic
+	// Dilithium signing makes the proof unique for (sk, x) was WRONG. The
+	// packed key's K component (bytes 32:64) feeds the signing nonce and the
+	// public key does not depend on K, so a key holder can grind many valid
+	// proofs/outputs for the same (pk, x) by varying K. This reserved file
+	// is not used in production; the production VRF output switched to the
+	// unique signature-independent v2 derivation in consensus/vrf_unique.go.
 	pub := privateKey.PublicKey()
 	if pub == nil {
 		return nil, nil, ErrPQVRFNilPublicKey

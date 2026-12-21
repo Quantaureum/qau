@@ -3509,10 +3509,16 @@ func (bp *BlockProducer) buildBlock(
 			// validators. If this epoch was already paid on durable state (e.g.
 			// a retried build), skip the credits but STILL embed the census below
 			// so the header remains path-independent.
+			strictCensus := consensus.EpochRewardsCensusPresenceActive(epoch)
 			rewardsAlreadyApplied := stateDB.EpochRewardApplied(prevEpoch)
 			bp.mu.Lock()
 			epochCensusBytes = append([]byte(nil), bp.epochCensus[prevEpoch]...)
 			bp.mu.Unlock()
+			if strictCensus && len(epochCensusBytes) == 0 {
+				bpLog.Error("Epoch %d boundary census missing under strict census activation — refusing to produce block %d",
+					prevEpoch, newHeight)
+				return nil
+			}
 			// R57-EPH-REWARD-FIX (2026-08-09): Ethereum-aligned determinism fix.
 			// Compute epoch rewards EXCLUSIVELY from the on-chain census cached
 			// by processEpochBoundary (CNS-EPH-001) and embedded in the header
@@ -3525,6 +3531,11 @@ func (bp *BlockProducer) buildBlock(
 			var rewards *consensus.EpochRewards
 			if len(epochCensusBytes) > 0 {
 				if atts, prop, err := consensus.DeserializeAttestationCensus(epochCensusBytes); err == nil {
+					if strictCensus && len(atts) == 0 {
+						bpLog.Error("Epoch %d boundary census is empty under strict census activation — refusing to produce block %d",
+							prevEpoch, newHeight)
+						return nil
+					}
 					// GHSA-vgrq-2x72-7m5h (QNT-01): the proposer must settle
 					// its own boundary block from a census the whole network
 					// will verify. If the cached census fails the settlement
@@ -3535,6 +3546,11 @@ func (bp *BlockProducer) buildBlock(
 					// frame → zero rewards), so the block stays consistent.
 					// Fail-closed: an unverifiable census never pays.
 					if err := bp.qpos.VerifyAttestationCensus(prevEpoch, atts, prop); err != nil {
+						if strictCensus {
+							bpLog.Error("Epoch %d census failed self-verification under strict census activation — refusing to produce block %d: %v",
+								prevEpoch, newHeight, err)
+							return nil
+						}
 						bpLog.Error("Epoch %d census failed self-verification — embedding no census and applying zero rewards: %v",
 							prevEpoch, err)
 						epochCensusBytes = nil
@@ -3542,11 +3558,16 @@ func (bp *BlockProducer) buildBlock(
 						rewards = bp.qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
 					}
 				} else {
+					if strictCensus {
+						bpLog.Error("Epoch %d census failed to deserialize under strict census activation — refusing to produce block %d: %v",
+							prevEpoch, newHeight, err)
+						return nil
+					}
 					bpLog.Warn("Failed to deserialize epoch %d census for reward computation: %v (applying zero rewards)",
 						prevEpoch, err)
 				}
 			}
-			if rewards != nil && rewards.TotalRewards.Sign() > 0 && !rewardsAlreadyApplied {
+			if rewards != nil && (strictCensus || rewards.TotalRewards.Sign() > 0) && !rewardsAlreadyApplied {
 				validators := bp.qpos.GetValidatorSet()
 				if validators != nil {
 					vList := epochRewardTargets(validators.Validators(), prevEpoch)
@@ -3582,12 +3603,7 @@ func (bp *BlockProducer) buildBlock(
 					for idx, penalty := range rewards.Penalties {
 						if penalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
 							addr := vList[idx].Address
-							balance := stateDB.GetBalance(addr)
-							newBal := new(big.Int).Sub(balance, penalty)
-							if newBal.Sign() < 0 {
-								newBal = big.NewInt(0)
-							}
-							stateDB.SetBalance(addr, newBal)
+							applyEpochPenalty(bp.qpos, stateDB, addr, penalty, strictCensus)
 							bpLog.Info("Epoch %d: Applied %s qau-wei inactivity penalty to validator %x",
 								prevEpoch, penalty.String(), addr[:8])
 						}
@@ -3595,12 +3611,7 @@ func (bp *BlockProducer) buildBlock(
 					for idx, slashPenalty := range rewards.SlashingPenalties {
 						if slashPenalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
 							addr := vList[idx].Address
-							balance := stateDB.GetBalance(addr)
-							newBal := new(big.Int).Sub(balance, slashPenalty)
-							if newBal.Sign() < 0 {
-								newBal = big.NewInt(0)
-							}
-							stateDB.SetBalance(addr, newBal)
+							applyEpochPenalty(bp.qpos, stateDB, addr, slashPenalty, strictCensus)
 							bpLog.Info("Epoch %d: Applied %s qau-wei slashing penalty to validator %x",
 								prevEpoch, slashPenalty.String(), addr[:8])
 						}
@@ -3743,7 +3754,7 @@ func (bp *BlockProducer) buildBlock(
 	var vrfValue types.Hash
 	if bp.validatorKey != nil {
 		vrfSeed := parentHash
-		proof, output, err := consensus.GenerateVRF(bp.validatorKey, vrfSeed)
+		proof, output, err := consensus.GenerateVRFAtEpoch(bp.validatorKey, vrfSeed, epoch)
 		if err != nil {
 			bpLog.Warn("Failed to generate VRF for block %d: %v (VRF fields will be empty)", newHeight, err)
 		} else {

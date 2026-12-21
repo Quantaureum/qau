@@ -373,11 +373,21 @@ func (q *QPOS) verifyAttestationSignature(att *Attestation, validators []*Valida
 		return fmt.Errorf("%w: empty signature", ErrInvalidAttestation)
 	}
 
+	// R8-GHSA-67cm-hwjw-45mx: validate slot/epoch consistency BEFORE any
+	// registry lookup. P2P gossip verifies signatures before ProcessAttestation
+	// checks these fields, so an attacker-chosen Target.Epoch must never reach
+	// session-key resolution.
+	if att.Target.Epoch != SlotToEpoch(att.Slot) {
+		return fmt.Errorf("%w: target epoch %d does not match slot epoch %d",
+			ErrInvalidAttestation, att.Target.Epoch, SlotToEpoch(att.Slot))
+	}
+
 	validator := validators[att.ValidatorIndex]
 
-	// R131: revoked validator identities produce no valid attestations.
-	if q.IsValidatorRevoked(validator.Address) {
-		return fmt.Errorf("%w: validator %d identity is revoked", ErrInvalidAttestation, att.ValidatorIndex)
+	// R131 + R8-GHSA-67cm-hwjw-45mx: historical pre-revocation epochs remain
+	// verifiable; revocation rejects at and after RevocationEpoch.
+	if q.IsValidatorRevokedAtEpoch(validator.Address, att.Target.Epoch) {
+		return fmt.Errorf("%w: validator %d identity is revoked at epoch %d", ErrInvalidAttestation, att.ValidatorIndex, att.Target.Epoch)
 	}
 
 	pubKeyBytes := validator.PublicKeyBytes

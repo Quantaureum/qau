@@ -5,7 +5,6 @@
 package consensus
 
 import (
-	"crypto/subtle"
 	"errors"
 	"sync"
 
@@ -128,39 +127,18 @@ type VRFVerificationResult struct {
 // schedule publicly predictable. The fix derives the output from the proof,
 // which can only be produced by the private key holder.
 //
-// This is safe because Dilithium3's SignTo is deterministic (FIPS 204):
-// the signing nonce is derived as r = H(tr || M), making the signature unique
-// for (sk, M). Since the proof is deterministic, the output is also unique —
-// no grinding is possible. This matches the PQVRF construction already in use
-// (see pqvrf.go and pqvrf_security_test.go).
+// R8-GHSA-gqc7-vg24-fxj6: the proof-derived derivation below is NOT unique:
+// Dilithium's deterministic signing nonce depends on the packed key's K
+// component (bytes 32:64), which can be varied without changing the public
+// key, yielding multiple valid proofs/outputs for the same (pubkey, seed).
+// The legacy path is retained only for historical/ephemeral callers with
+// epoch 0; block production and validation use GenerateVRFAtEpoch /
+// VerifyVRFAtEpoch, whose epoch-gated v2 derivation (see vrf_unique.go) makes
+// the output independent of the signature and removes grinding.
 func GenerateVRF(privateKey *crypto.PrivateKey, seed types.Hash) (*VRFProof, *VRFOutput, error) {
-	if privateKey == nil {
-		return nil, nil, ErrNilPrivateKey
-	}
-
-	// audit-fix H-2: Allocate a fresh input buffer instead of using sync.Pool.
-	// The buffer is only 50 bytes, so the allocation cost is negligible.
-	// Pooling risked use-after-return if Sign retained a reference to the slice.
-	input := make([]byte, vrfInputSize)
-	copy(input, vrfDomainSeparator)
-	copy(input[len(vrfDomainSeparator):], seed[:])
-
-	// Generate proof by signing the input
-	proof, err := privateKey.Sign(input)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	pub := privateKey.PublicKey()
-	if pub == nil {
-		return nil, nil, ErrNilPublicKey
-	}
-
-	// AUDIT (2026) CRND-03: Derive output from the proof, not from public
-	// data. This makes the output unpredictable without the private key.
-	output := computeVRFOutputFromProof(proof, pub.Bytes())
-
-	return &VRFProof{Proof: proof}, &VRFOutput{Value: output}, nil
+	// Epoch 0 selects the legacy derivation (see vrf_unique.go for the
+	// epoch-gated unique v2 output).
+	return GenerateVRFAtEpoch(privateKey, seed, 0)
 }
 
 // computeVRFOutputFromProof derives the VRF output from the proof (Dilithium3
@@ -182,42 +160,15 @@ func computeVRFOutputFromProof(proof []byte, pubKeyBytes []byte) types.Hash {
 // VerifyVRF verifies a VRF proof and output against a public key and seed.
 // Returns nil if verification succeeds, error otherwise.
 //
-// AUDIT (2026) CRND-03: The expected output is now recomputed from the
-// proof and public key (deterministic given the proof), then compared in
-// constant time against the claimed output. Since Dilithium3 SignTo is
-// deterministic (FIPS 204), the proof is unique for (sk, input), making the
-// output also unique — no grinding is possible.
+// R8-GHSA-gqc7-vg24-fxj6: this wrapper uses epoch 0 (legacy output derived
+// from the non-unique Dilithium signature). Block validation and production
+// call VerifyVRFAtEpoch / GenerateVRFAtEpoch, which switch to the unique v2
+// output at the configured activation epoch (see vrf_unique.go).
 //
 // For batch verification, use VerifyVRFBatch instead.
 func VerifyVRF(publicKey *crypto.PublicKey, seed types.Hash, proof *VRFProof, output *VRFOutput) error {
-	if publicKey == nil {
-		return ErrNilPublicKey
-	}
-	if proof == nil || len(proof.Proof) != VRFProofSize {
-		return ErrInvalidVRFProof
-	}
-	if output == nil {
-		return ErrInvalidVRFOutput
-	}
-
-	// audit-fix H-2: fresh allocation (50 bytes) avoids sync.Pool reuse hazard.
-	input := make([]byte, vrfInputSize)
-	copy(input, vrfDomainSeparator)
-	copy(input[len(vrfDomainSeparator):], seed[:])
-
-	// Verify the signature
-	valid := publicKey.Verify(input, proof.Proof)
-	if !valid {
-		return ErrInvalidVRFProof
-	}
-
-	// AUDIT (2026) CRND-03: recompute the output from the proof.
-	expectedOutput := computeVRFOutputFromProof(proof.Proof, publicKey.Bytes())
-	if subtle.ConstantTimeCompare(expectedOutput[:], output.Value[:]) != 1 {
-		return ErrInvalidVRFOutput
-	}
-
-	return nil
+	// Epoch 0 selects the legacy derivation (see vrf_unique.go).
+	return VerifyVRFAtEpoch(publicKey, seed, proof, output, 0)
 }
 
 // VerifyVRFBatch verifies multiple VRF proofs in parallel.
@@ -275,12 +226,12 @@ func VerifyVRFBatch(requests []VRFVerificationRequest) []VRFVerificationResult {
 
 // ComputeVRFOutput is DEPRECATED.
 //
-// AUDIT (2026) CRND-03: The VRF output is now derived from the proof
-// (Dilithium3 signature), not from (publicKey, seed). This is because the
-// previous derivation used only public data, making the output predictable.
-// Since Dilithium3 SignTo is deterministic (FIPS 204), deriving the output
-// from the proof is safe and prevents grinding. Use ComputeVRFOutputFromProof
-// instead.
+// Legacy proof-derived output helper (epoch 0). R8-GHSA-gqc7-vg24-fxj6
+// documented that Dilithium signatures are NOT unique for a public key:
+// varying the packed key's K component changes the signing nonce and yields
+// a different valid signature/output for the same seed. New code should use
+// GenerateVRFAtEpoch / VerifyVRFAtEpoch, whose epoch-gated v2 output is
+// independent of the signature.
 func ComputeVRFOutput(proof *VRFProof) (*VRFOutput, error) {
 	return nil, errors.New("ComputeVRFOutput is deprecated; use ComputeVRFOutputFromProof after the CRND-03 VRF fix")
 }

@@ -648,7 +648,16 @@ func DeserializeAttestationCensus(data []byte) ([]*Attestation, map[uint64]int, 
 	}
 
 	// --- Proposer table ---
-	proposerCount := int(binary.BigEndian.Uint32(data[:4]))
+	// R8-GHSA-xqjr-fgq2-8gwp: bound the count BEFORE allocating. The counted
+	// map reservation previously used the unvalidated header word, so an
+	// 8-byte payload with proposerCount=0xFFFFFFFF attempted a multi-GB
+	// allocation before the truncation check below could reject it.
+	rawProposerCount := binary.BigEndian.Uint32(data[:4])
+	if rawProposerCount > SlotsPerEpoch {
+		return nil, nil, fmt.Errorf("attestation census: proposer count %d exceeds slots per epoch %d",
+			rawProposerCount, SlotsPerEpoch)
+	}
+	proposerCount := int(rawProposerCount)
 	proposers := make(map[uint64]int, proposerCount)
 	offset := 4
 	for i := 0; i < proposerCount; i++ {
@@ -936,8 +945,8 @@ func (q *QPOS) buildCensusVerificationLocked(epoch uint64, canonicalValidators [
 		// and a promoted session key effective at att.Target.Epoch replaces
 		// the individual key.
 		validator := canonicalValidators[att.ValidatorIndex]
-		if q.IsValidatorRevoked(validator.Address) {
-			entryErrs[i] = fmt.Errorf("validator %d identity is revoked", att.ValidatorIndex)
+		if q.IsValidatorRevokedAtEpoch(validator.Address, att.Target.Epoch) {
+			entryErrs[i] = fmt.Errorf("validator %d identity is revoked at epoch %d", att.ValidatorIndex, att.Target.Epoch)
 			continue
 		}
 		pubKeyBytes := validator.PublicKeyBytes

@@ -15,20 +15,22 @@ boundary block headers (`VRFAccumulator`), produced by
 `consensus.ComputeNextVRFAccumulator` and validated by every node on import.
 Its guarantees are:
 
-- **Unbiasable**: every block folds a post-quantum (Dilithium-based) VRF
-  output into the accumulator, and the accumulator's self-consistency
-  (`ComputeNextVRFAccumulator` over the parent) is re-verified on every block
-  import. Honest caveat (audit QR-40): enforcing that each proposer's
-  contribution carries a valid VRF proof is **not enabled by default**. The
-  code provides an epoch-gated cutover (`consensusHardeningActivationEpoch`
-  in the node config, wired through `core.BlockValidator.SetVRFEnforcedEpoch`):
-  from that epoch onward every block must carry a valid VRF proof, while all
-  earlier blocks (genesis, historical imports, replay) keep the legacy path.
-  The value is unset (0) today and MUST be identical on every node when
-  activated — a divergent value splits the chain at the activation boundary.
-  Until activation, grind-resistance of the accumulator rests on the
-  honest-majority assumption rather than on cryptographic proposer-proof
-  enforcement.
+- **Grind-resistant after activation (not secret-unpredictable)**: every
+  block folds a VRF output into the accumulator, and the accumulator's
+  self-consistency (`ComputeNextVRFAccumulator` over the parent) is
+  re-verified on every block import. The legacy proof-derived output was
+  grindable by its own signer (Dilithium packed-key K variations produce
+  different valid signatures/outputs for one public key); from
+  `vrfUniqueOutputActivationEpoch` onward the output is the unique,
+  signature-independent `SHA3-256("QUANTAUREUM_VRF_V2" || pubKey || seed)`,
+  so a proposer has exactly one output per seed and cannot grind. Residual
+  caveat: the v2 output is computable as soon as the seed (parent block hash)
+  is public — it removes proposer grinding, not public predictability; and a
+  true secret-unique post-quantum VRF remains future work. Separately,
+  enforcing that each proposer's contribution carries a valid VRF proof is
+  gated by `vrfProofEnforcementActivationEpoch` / `consensusHardeningActivationEpoch`
+  (QR-40, unset today); until activation, grind-resistance of the accumulator
+  also rests on the honest-majority assumption.
 - **Finality-bound**: once the epoch is finalized, its accumulator is
   irreversible.
 - **Publicly verifiable**: the accumulator is plain block-header data. Any

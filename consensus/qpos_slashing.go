@@ -997,6 +997,37 @@ func (q *QPOS) IsSlashed(validatorIndex int) bool {
 	return slashed
 }
 
+// DebitValidatorStakeForPenalty reduces a validator's consensus stake by up to
+// amount and returns the amount actually collected (R8-GHSA-mf75-3m76-43c8).
+// Used by deterministic epoch inactivity-penalty settlement when the liquid
+// balance and contract-backed ledger cannot cover the penalty.
+func (q *QPOS) DebitValidatorStakeForPenalty(addr types.Address, amount *big.Int) *big.Int {
+	if q == nil || amount == nil || amount.Sign() <= 0 {
+		return big.NewInt(0)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.validators == nil {
+		return big.NewInt(0)
+	}
+	idx := q.validators.GetValidatorIndex(addr)
+	if idx < 0 {
+		return big.NewInt(0)
+	}
+	v := q.validators.GetValidatorByIndex(idx)
+	if v == nil || v.Stake == nil || v.Stake.Sign() <= 0 {
+		return big.NewInt(0)
+	}
+	take := new(big.Int).Set(amount)
+	if take.Cmp(v.Stake) > 0 {
+		take.Set(v.Stake)
+	}
+	if !q.validators.ReduceStake(idx, take) {
+		return big.NewInt(0)
+	}
+	return take
+}
+
 // IsPermanentlySlashedAddress reports whether addr is a validator with a
 // permanent slashing entry (double-signing / surround-vote class) or in the
 // permanent-slashed address set. Temporary jails are not reported.

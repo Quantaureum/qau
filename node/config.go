@@ -367,6 +367,18 @@ type Config struct {
 	// schedule the VRF gate without enabling the other bundled hardening
 	// semantics. MUST be identical on every node.
 	VRFProofEnforcementActivationEpoch uint64 `json:"vrfProofEnforcementActivationEpoch,omitempty"`
+	// R8-GHSA-gqc7-vg24-fxj6: first epoch at which block VRF output uses the
+	// unique (signature-independent) V2 derivation to remove Dilithium-K
+	// grinding. 0/unset = legacy proof-derived output for all epochs. MUST be
+	// identical on every node.
+	VRFUniqueOutputActivationEpoch uint64 `json:"vrfUniqueOutputActivationEpoch,omitempty"`
+	// R8-GHSA-mf75-3m76-43c8: first epoch at which epoch-boundary blocks must
+	// carry a well-formed non-empty attestation census, zero-reward epochs
+	// still settle penalties, and inactivity penalties are collected from
+	// liquid balance then contract ledger/stake instead of clamping to zero.
+	// 0/unset = legacy behavior for all epochs. MUST be identical on every
+	// node.
+	EpochRewardsCensusPresenceActivationEpoch uint64 `json:"epochRewardsCensusPresenceActivationEpoch,omitempty"`
 	// VDFSeedTimeSteps is the VDF sequential length T. 0 = the calibrated
 	// default (16,384). Governance pins this before activation; changing it
 	// after activation is a protocol change (same upgrade path).
