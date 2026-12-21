@@ -340,8 +340,26 @@ func (n *Node) loadValidatedStakingScanCheckpoint(latestHeight uint64) *stakingS
 		return nil
 	}
 	if err := cp.validate(); err != nil {
-		nodeLog.Warn("Ignoring invalid staking scan checkpoint: %v", err)
-		return nil
+		// R124: migrate a legacy v4 checkpoint forward when no withdraw_unstake
+		// transaction can exist in its coverage. v5 only added the Withdraws
+		// category (GHSA-75m6-p68m-v953); withdraw transactions are rejected by
+		// the executor below the activation height, so a v4 checkpoint anchored
+		// strictly below that height has complete coverage and does not need a
+		// full-genesis rescan (35-56 minutes on validator disks).
+		if errors.Is(err, errStakingCheckpointUnsupportedVersion) && cp.Version == 4 &&
+			cp.LastHeight < n.unstakeWithdrawActivationHeight() {
+			cp.Version = stakingScanCheckpointVersion
+			cp.Withdraws = nil
+			if migErr := cp.validate(); migErr != nil {
+				nodeLog.Warn("Ignoring invalid legacy v4 staking scan checkpoint: %v", migErr)
+				return nil
+			}
+			nodeLog.Info("R124: migrated legacy staking scan checkpoint v4 to v5 at height %d (below withdraw activation height %d)",
+				cp.LastHeight, n.unstakeWithdrawActivationHeight())
+		} else {
+			nodeLog.Warn("Ignoring invalid staking scan checkpoint: %v", err)
+			return nil
+		}
 	}
 	if cp.LastHeight > latestHeight {
 		nodeLog.Warn("Ignoring staking scan checkpoint at height %d above chain tip %d", cp.LastHeight, latestHeight)
