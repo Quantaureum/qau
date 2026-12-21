@@ -564,7 +564,11 @@ func (q *QPOS) ReanchorFinalityToGenesis() bool {
 // from their own ratchet, which only ever references past epochs, so the bound
 // is a no-op for them — it rejects only claims no honest chain can back.
 func HeaderFinalityCheckpointsValid(justifiedEpoch, finalizedEpoch, headerEpoch uint64) bool {
-	return justifiedEpoch <= headerEpoch && finalizedEpoch <= headerEpoch
+	// Both checkpoints must be bounded by the header's epoch, and a finalized
+	// epoch may never outrun the justified epoch that backs it. Without the
+	// second invariant a proposer could stamp finalized > justified and adopt a
+	// finality floor with no justifying checkpoint at all.
+	return justifiedEpoch <= headerEpoch && finalizedEpoch <= headerEpoch && finalizedEpoch <= justifiedEpoch
 }
 
 // LOCK CONTRACT: takes q.mu internally; safe to call from any import path.

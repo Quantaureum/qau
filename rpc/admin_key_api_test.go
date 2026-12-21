@@ -8,6 +8,7 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -225,6 +226,106 @@ func TestAdminKeyMethodsAreAdminGated(t *testing.T) {
 		// They must NOT be publicly callable without authentication.
 		if am.IsPublicMethod(method) {
 			t.Errorf("%s must not be in the public allowlist", method)
+		}
+	}
+}
+
+// admin-ip-whitelist-fail-open regression: admin keys minted through the RPC
+// must carry an effective IP allowlist even when no global allowlist is set.
+// By default the new key is bound to the caller's IP; an explicit ipWhitelist
+// overrides that binding.
+func TestAdminKeyGenerateBindsIPWhitelist(t *testing.T) {
+	api, am, _ := newTestAdminKeyAPI(t)
+	am.RegisterAdminMethod("admin_test_method")
+
+	// Mint from 203.0.113.7 with no explicit whitelist: key binds to caller IP.
+	ctx := context.WithValue(context.Background(), contextKeyClientIP{}, "203.0.113.7")
+	gen, rerr := api.Generate(ctx, json.RawMessage(`{"name":"ip-bound","permissions":["admin"]}`))
+	if rerr != nil {
+		t.Fatalf("Generate: %v", rerr)
+	}
+	genMap := gen.(map[string]any)
+	key, _ := genMap["apiKey"].(string)
+	keyHash, _ := genMap["keyHash"].(string)
+	if key == "" || keyHash == "" {
+		t.Fatal("generate response missing apiKey/keyHash")
+	}
+	if len(am.config.GlobalIPWhitelist) != 0 {
+		t.Fatal("test precondition: global whitelist must be empty")
+	}
+	found := false
+	for _, snap := range am.SnapshotAPIKeys() {
+		if snap.KeyHash == keyHash {
+			found = true
+			if len(snap.IPWhitelist) != 1 || snap.IPWhitelist[0] != "203.0.113.7" {
+				t.Errorf("stored IPWhitelist = %v, want [203.0.113.7]", snap.IPWhitelist)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("generated key missing from snapshot")
+	}
+
+	// Same IP is allowed; any other source IP is rejected (no fail-open).
+	r := httptest.NewRequest("POST", "/", nil)
+	r.RemoteAddr = "203.0.113.7:4000"
+	r.Header.Set("X-API-Key", key)
+	if err := am.ValidateAdminRequest(r, "admin_test_method"); err != nil {
+		t.Errorf("request from bound IP must succeed, got: %v", err)
+	}
+	r2 := httptest.NewRequest("POST", "/", nil)
+	r2.RemoteAddr = "198.51.100.9:4000"
+	r2.Header.Set("X-API-Key", key)
+	if err := am.ValidateAdminRequest(r2, "admin_test_method"); err != ErrIPNotAllowed {
+		t.Errorf("request from other IP = %v, want ErrIPNotAllowed", err)
+	}
+
+	// Explicit ipWhitelist is honored and persisted.
+	gen2, rerr := api.Generate(context.Background(), json.RawMessage(`{"name":"subnet","permissions":["admin"],"ipWhitelist":["10.0.0.0/8"]}`))
+	if rerr != nil {
+		t.Fatalf("Generate(ipWhitelist): %v", rerr)
+	}
+	key2, _ := gen2.(map[string]any)["apiKey"].(string)
+	r3 := httptest.NewRequest("POST", "/", nil)
+	r3.RemoteAddr = "10.1.2.3:4000"
+	r3.Header.Set("X-API-Key", key2)
+	if err := am.ValidateAdminRequest(r3, "admin_test_method"); err != nil {
+		t.Errorf("request from explicit allowlisted subnet must succeed, got: %v", err)
+	}
+	r4 := httptest.NewRequest("POST", "/", nil)
+	r4.RemoteAddr = "192.0.2.1:4000"
+	r4.Header.Set("X-API-Key", key2)
+	if err := am.ValidateAdminRequest(r4, "admin_test_method"); err != ErrIPNotAllowed {
+		t.Errorf("request outside explicit whitelist = %v, want ErrIPNotAllowed", err)
+	}
+
+	// No caller IP in context: fail closed by binding loopback.
+	gen3, rerr := api.Generate(context.Background(), json.RawMessage(`{"name":"loopback","permissions":["admin"]}`))
+	if rerr != nil {
+		t.Fatalf("Generate(no caller IP): %v", rerr)
+	}
+	key3, _ := gen3.(map[string]any)["apiKey"].(string)
+	r5 := httptest.NewRequest("POST", "/", nil)
+	r5.RemoteAddr = "198.51.100.9:4000"
+	r5.Header.Set("X-API-Key", key3)
+	if err := am.ValidateAdminRequest(r5, "admin_test_method"); err != ErrIPNotAllowed {
+		t.Errorf("loopback-default key from remote IP = %v, want ErrIPNotAllowed", err)
+	}
+	r6 := httptest.NewRequest("POST", "/", nil)
+	r6.RemoteAddr = "127.0.0.1:4000"
+	r6.Header.Set("X-API-Key", key3)
+	if err := am.ValidateAdminRequest(r6, "admin_test_method"); err != nil {
+		t.Errorf("loopback-default key from loopback must succeed, got: %v", err)
+	}
+
+	// Over-broad or unspecified whitelist entries are rejected.
+	for _, bad := range []string{
+		`{"name":"bad1","ipWhitelist":["0.0.0.0/0"]}`,
+		`{"name":"bad2","ipWhitelist":["0.0.0.0"]}`,
+		`{"name":"bad3","ipWhitelist":["not-an-ip"]}`,
+	} {
+		if _, rerr := api.Generate(context.Background(), json.RawMessage(bad)); rerr == nil || rerr.Code != -32602 {
+			t.Errorf("Generate(%s) = %v, want -32602", bad, rerr)
 		}
 	}
 }

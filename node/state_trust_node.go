@@ -4,18 +4,44 @@ package node
 // R87-STATE-TRUST (2026-08-29): node-level accessors for the local-state trust
 // flag. See node/state_trust.go for the full rationale.
 
-// markStateTrustBroken records a hard, non-self-healing loss of confidence in
-// local state (currently: a failed fork rollback). Logs once, at ERROR.
+// markStateTrustBroken records a hard loss of confidence in local state
+// (currently: a failed fork rollback). Logs once, at ERROR. Break height
+// unknown; see markStateTrustBrokenAt.
 func (n *Node) markStateTrustBroken(detail string) {
+	n.markStateTrustBrokenAt(0, detail)
+}
+
+// markStateTrustBrokenAt is markStateTrustBroken with the height at which
+// local state stopped matching the chain (fork rollback height / exhausted
+// retry height). Production stays disabled until a GENUINE verified state-root
+// match at or above this height proves the local state equals the canonical
+// chain again (clearStateTrustAfterVerifiedMatch), or an operator intervenes.
+func (n *Node) markStateTrustBrokenAt(height uint64, detail string) {
 	if n == nil || n.stateTrust == nil {
 		return
 	}
-	if n.stateTrust.breakHard(detail) {
+	if n.stateTrust.breakHardAt(height, detail) {
 		nodeLog.Error("R87-STATE-TRUST: local state is no longer trusted (%s). "+
 			"This node will KEEP FOLLOWING the chain but will NOT produce blocks. "+
-			"Operator action required: stop the node, delete the state directory and "+
-			"re-sync (or restore a snapshot). Producing from diverged state would "+
-			"push the divergence onto peers.", detail)
+			"Production resumes automatically once the syncer re-verifies a recomputed "+
+			"state root against a canonical header at/above height %d (R119 auto-heal); "+
+			"if local state truly diverged, operator action is required: stop the node, "+
+			"delete the state directory and re-sync (or restore a snapshot). "+
+			"Producing from diverged state would push the divergence onto peers.", detail, height)
+	}
+}
+
+// clearStateTrustAfterVerifiedMatch clears a HARD state-trust break once the
+// syncer re-verified the recomputed local state root against a canonical
+// header at or above the height at which trust broke
+// (R119-STATE-TRUST-AUTOHEAL). Soft breaks keep their existing clearing rule.
+func (n *Node) clearStateTrustAfterVerifiedMatch(height uint64) {
+	if n == nil || n.stateTrust == nil {
+		return
+	}
+	if n.stateTrust.clearHardAfterVerifiedMatch(height) {
+		nodeLog.Info("R119-STATE-TRUST-AUTOHEAL: local state root verified against the "+
+			"canonical header at height %d after a hard state-trust break — production re-enabled", height)
 	}
 }
 

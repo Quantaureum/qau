@@ -33,20 +33,10 @@ import java.util.Optional;
 /**
  * Represents a blockchain account with signing capabilities.
  *
- * <h2>Usage Examples</h2>
- * <pre>{@code
- * // Create a new random account
- * Account account = Account.create();
- *
- * // Create from private key
- * Account account = Account.fromPrivateKeyHex("0x...");
- *
- * // Sign a message
- * Signature sig = account.signMessage("Hello".getBytes());
- * }</pre>
- *
- * <p>Note: mnemonic-based account creation is fail-closed (see
- * {@link #fromMnemonic(String, String)}).</p>
+ * <p>Account creation is fail-closed: Quantaureum requires Dilithium3 keys
+ * (address = last 20 bytes of SHA3-256 over the 1952-byte public key), so this
+ * secp256k1-only SDK refuses to create secp256k1 accounts. Every static
+ * creation entry point throws {@link UnsupportedOperationException}.</p>
  */
 public class Account {
 
@@ -65,8 +55,14 @@ public class Account {
         "Mnemonic derivation is not supported: the canonical Quantaureum "
             + "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
             + "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
-            + "the key with the canonical Go SDK or the node's mnemonic2key tool, "
-            + "then import it with Account.fromPrivateKeyHex";
+            + "the key with the canonical Go SDK or the node's mnemonic2key tool";
+
+    // Fail-closed message for all secp256k1 account entry points.
+    private static final String SECP256K1_UNSUPPORTED_MESSAGE =
+        "secp256k1 accounts and signing are not supported: Quantaureum requires "
+            + "Dilithium3 keys (address = last 20 bytes of SHA3-256 over the "
+            + "1952-byte public key), so secp256k1 addresses and signatures are "
+            + "unspendable. Use the canonical Go SDK or a Dilithium3-capable signer";
 
     private final byte[] privateKey;
     private final Address address;
@@ -79,72 +75,46 @@ public class Account {
     }
 
     /**
-     * Creates a new random account.
+     * Fail-closed: random secp256k1 account creation is not supported.
      *
-     * @return a new Account with a randomly generated private key
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account create() {
-        return create(new SecureRandom());
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Creates a new random account with the specified SecureRandom.
+     * Fail-closed: random secp256k1 account creation is not supported.
      *
-     * @param random the random number generator
-     * @return a new Account
+     * @param random accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account create(SecureRandom random) {
-        byte[] privateKey = new byte[32];
-        random.nextBytes(privateKey);
-
-        // Ensure the key is valid (non-zero and less than curve order)
-        BigInteger keyInt = new BigInteger(1, privateKey);
-        while (keyInt.equals(BigInteger.ZERO) || keyInt.compareTo(CURVE.getN()) >= 0) {
-            random.nextBytes(privateKey);
-            keyInt = new BigInteger(1, privateKey);
-        }
-
-        return new Account(privateKey, null);
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Creates an account from a private key.
+     * Fail-closed: secp256k1 key import is not supported.
      *
-     * @param privateKey the 32-byte private key
-     * @return an Account instance
-     * @throws IllegalArgumentException if the private key is invalid
+     * @param privateKey accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account fromPrivateKey(byte[] privateKey) {
-        if (privateKey == null) {
-            throw new IllegalArgumentException("Private key cannot be null");
-        }
-        if (privateKey.length != 32) {
-            throw new IllegalArgumentException(
-                "Private key must be 32 bytes, got " + privateKey.length);
-        }
-
-        BigInteger keyInt = new BigInteger(1, privateKey);
-        if (keyInt.equals(BigInteger.ZERO) || keyInt.compareTo(CURVE.getN()) >= 0) {
-            throw new IllegalArgumentException("Invalid private key value");
-        }
-
-        return new Account(privateKey, null);
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Creates an account from a hex-encoded private key.
+     * Fail-closed: secp256k1 key import is not supported.
      *
-     * @param hex the hex-encoded private key (with or without 0x prefix)
-     * @return an Account instance
-     * @throws IllegalArgumentException if the hex is invalid
+     * @param hex accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account fromPrivateKeyHex(String hex) {
-        if (hex == null || hex.isEmpty()) {
-            throw new IllegalArgumentException("Private key hex cannot be null or empty");
-        }
-
-        byte[] privateKey = Hex.toBytes(hex);
-        return fromPrivateKey(privateKey);
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
@@ -160,8 +130,7 @@ public class Account {
      *
      * <p>To use a mnemonic with Quantaureum, derive the Dilithium3 key with the
      * canonical Go implementation (the go-sdk accounts package or the node's
-     * mnemonic2key tool), then import the resulting key with
-     * {@link #fromPrivateKeyHex(String)}.</p>
+     * mnemonic2key tool) and sign with a Dilithium3-capable signer.</p>
      *
      * @param mnemonic accepted for API compatibility; not used
      * @return never returns

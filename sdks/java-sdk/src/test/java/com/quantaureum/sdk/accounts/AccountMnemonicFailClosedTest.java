@@ -71,4 +71,29 @@ class AccountMnemonicFailClosedTest {
         assertTrue(MnemonicUtils.isValidMnemonic(phrase));
         assertTrue(phrase.split("\\s+").length == 12);
     }
+
+    @Test
+    void secp256k1AccountCreationIsFailClosed() {
+        UnsupportedOperationException ex;
+
+        ex = assertThrows(UnsupportedOperationException.class, Account::create);
+        assertTrue(ex.getMessage().contains("Dilithium3"));
+        assertTrue(ex.getMessage().contains("secp256k1"));
+
+        ex = assertThrows(
+            UnsupportedOperationException.class,
+            () -> Account.create(new java.security.SecureRandom()));
+        assertTrue(ex.getMessage().contains("Dilithium3"));
+
+        ex = assertThrows(
+            UnsupportedOperationException.class,
+            () -> Account.fromPrivateKey(new byte[32]));
+        assertTrue(ex.getMessage().contains("Dilithium3"));
+
+        ex = assertThrows(
+            UnsupportedOperationException.class,
+            () -> Account.fromPrivateKeyHex(
+                "0x0000000000000000000000000000000000000000000000000000000000000001"));
+        assertTrue(ex.getMessage().contains("Dilithium3"));
+    }
 }

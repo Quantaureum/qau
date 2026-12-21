@@ -137,6 +137,14 @@ type BlockProducer struct {
 	// Protected by bp.mu.
 	epochCensus map[uint64][]byte
 
+	// R118-CENSUS-BOUNDARY (2026-12-21): epochs whose boundary processing
+	// (finality update, reward settlement, census collection) has already
+	// run on this producer. The produce-loop trigger and the attest-path
+	// trigger share this set so an epoch is processed at most once.
+	// Protected by epochBoundaryMu.
+	epochBoundaryMu   sync.Mutex
+	epochBoundaryDone map[uint64]bool
+
 	// FIX [HIGH]: fallbackEnabled controls whether this node
 	// may produce blocks as a fallback when the elected proposer is inactive.
 	//
@@ -1010,6 +1018,25 @@ func (bp *BlockProducer) initValidatorSet() {
 			bp.node.config.WeightedConsensusCutoverEpoch)
 	}
 
+	// R118-ETH-LIVENESS (2026-12-21): epoch-gated inactivity exclusion from
+	// proposer election (Ethereum inactivity-leak analog). The gate reads
+	// the canonical epoch-boundary attestation censuses through the node's
+	// block store; the ElectionVerifier shares this QPOS instance, so one
+	// wiring covers producer, validator and census paths.
+	if bp.node.config.ProposerLivenessActivationEpoch > 0 {
+		qpos.SetProposerLivenessActivation(bp.node.config.ProposerLivenessActivationEpoch)
+		if bp.node.blockStore != nil {
+			resolver := newProposerLivenessResolver(bp.node.blockStore)
+			bp.node.livenessResolver.Store(resolver)
+			qpos.SetAttestationLivenessProvider(resolver.AttestedAddresses)
+		} else {
+			bpLog.Warn("R118 proposer liveness exclusion armed WITHOUT an evidence resolver (blockStore nil) — gate will fail open")
+		}
+		bpLog.Info("R118 proposer liveness exclusion armed: activationEpoch=%d window=%d lag=%d",
+			bp.node.config.ProposerLivenessActivationEpoch,
+			consensus.ProposerInactivityWindowEpochs, consensus.ProposerInactivityEvidenceLag)
+	}
+
 	// VDF seed hardening (stage-2): activation-gated from node config.
 	// The ElectionVerifier shares this QPOS instance, so a single setter
 	// covers every consumer of the shuffle seed.
@@ -1105,18 +1132,44 @@ func (bp *BlockProducer) Start() error {
 	return nil
 }
 
-// Stop stops the block producer
+// Stop stops the block producer.
+//
+// R114 (2026-12-20, mainnet postmortem): cancel() and wg.Wait() must NEVER
+// wait for bp.mu. The produceLoop goroutines (tryAttest, buildBlock, epoch
+// boundaries, ...) take bp.mu while running and can block until the context
+// is cancelled, so any code path that needs bp.mu before cancelling is an
+// AB-BA deadlock (worker holds bp.mu waiting for ctx, Stop waits for bp.mu).
+// context.CancelFunc is idempotent and safe without the lock; wg.Wait runs
+// outside the lock for the same reason. Stop on a never-started producer is
+// a no-op (nil cancel guard, empty wait group).
 func (bp *BlockProducer) Stop() {
-	bp.mu.Lock()
-	defer bp.mu.Unlock()
-
-	if !bp.running {
-		return
+	if bp.cancel != nil {
+		bp.cancel()
 	}
-
-	bp.cancel()
-	bp.wg.Wait()
+	bp.mu.Lock()
 	bp.running = false
+	bp.mu.Unlock()
+
+	bp.wg.Wait()
+}
+
+// StopAsync cancels the producer without waiting for produceLoop to exit.
+//
+// R114 (2026-12-20, mainnet postmortem): cleanupPartialInit() runs from
+// Start()'s failure/panic defer while n.mu is still held. produceLoop's
+// commit path needs n.mu to publish block state, so a synchronous Stop()
+// there deadlocks the whole startup — observed on mainnet when a bolt
+// freelist panic propagated out of Start(): Stop waited on produceLoop,
+// produceLoop waited on n.mu, Start() never returned and n.mu was never
+// released. The failure path is tearing the process down anyway, so cancel
+// and move on; the goroutine exits on its own once the context is cancelled.
+func (bp *BlockProducer) StopAsync() {
+	if bp.cancel != nil {
+		bp.cancel()
+	}
+	bp.mu.Lock()
+	bp.running = false
+	bp.mu.Unlock()
 }
 
 // GetCurrentSlot returns the current slot number based on time
@@ -1235,6 +1288,12 @@ func (bp *BlockProducer) produceLoop() {
 				bp.node.tdilithium3V1EarlyCeremonyTick(nextSlot)
 			}
 
+			// R118-CENSUS-BOUNDARY (2026-12-21): make sure the previous
+			// epoch's boundary (census collection, finality, rewards) ran
+			// before a boundary block is built on this tick. The attest
+			// path only reaches it when the epoch's last slot had a block.
+			bp.ensureEpochBoundaryProcessed(nextSlot)
+
 			bp.tryProduceBlock(nextSlot)
 
 			// P1-2/P1-3/P1-6/P1-8: Drive the Three Chambers lifecycle on each slot tick.
@@ -1284,7 +1343,14 @@ func (bp *BlockProducer) produceLoop() {
 					if v1OfflineArmed {
 						groupKey = nil
 					}
-					if len(groupKey) > 0 || v1OwnsActivation || v1OfflineArmed {
+					// R122-DKG-NOISE (2026-12-21): do not drive the distributed
+					// DKG runner on every slot when the offline ceremony is
+					// armed but this node holds no local share artifacts — the
+					// runner deterministically fails ("no candidate share is
+					// installed"), leaving the chamber in DKGRunning exactly as
+					// before while logging a WARN every ~12s.
+					offlineSharesReady := !v1OfflineArmed || (bp.node != nil && bp.node.offlineTDilithium3LocalSharesAvailable())
+					if len(groupKey) > 0 || v1OwnsActivation || (v1OfflineArmed && offlineSharesReady) {
 						completed := coordinator.CompleteDKGViaDistributedRunner(bp.qpos.GetCurrentEpoch())
 						if !completed && len(groupKey) > 0 && bp.node.config.NetworkID != MainnetNetworkID && !bp.node.config.TSSDistributedDKG {
 							completed = coordinator.TriggerDKG(groupKey)
@@ -1624,6 +1690,132 @@ func (bp *BlockProducer) waitForPreviousSlotBlock(slot uint64) {
 		slot, previousSlotBlockGrace, start)
 }
 
+// R118-SLOT-WAIT (2026-12-21): slot-boundary readiness wait.
+//
+// The slot clock gives the designated proposer one 12s slot. Three
+// conditions used to make tryProduceBlock return immediately at the slot
+// boundary even though each clears within a few hundred milliseconds in
+// normal operation:
+//
+//   - IsSyncing() momentarily true because a peer announced the previous
+//     slot's block and the syncer has not finished importing it yet;
+//   - peers connected but the first peer status has not been processed yet
+//     (R116-PEERSTATUS-GATE — must keep blocking so the stale-tip guard can
+//     work, but waiting beats skipping the slot);
+//   - highestKnown briefly above the local tip (the stale-tip condition).
+//
+// waitForSlotReadiness polls those transients for up to slotReadinessWait.
+// It never overrides a real sync: when the height gap exceeds
+// slotReadinessMaxGap it gives up at once so the node can keep syncing.
+const (
+	// slotReadinessWait bounds the wait at the slot boundary, leaving ample
+	// time inside the 12s slot to build and broadcast the block.
+	slotReadinessWait = 3 * time.Second
+	// slotReadinessPoll is the poll interval of the readiness wait.
+	slotReadinessPoll = 150 * time.Millisecond
+	// slotReadinessMaxGap is the largest height gap (peer height minus
+	// local tip) still treated as a transient catch-up worth waiting for.
+	slotReadinessMaxGap = 4
+)
+
+// slotReadinessState is the narrow view of the node the slot-boundary
+// readiness decision depends on. Pure data so the decision is unit-testable.
+type slotReadinessState struct {
+	hasSyncer       bool
+	syncing         bool
+	peers           int
+	peerStatusKnown bool
+	highestKnown    uint64
+	tipHeight       uint64
+}
+
+// slotReadinessBlocker returns a human-readable reason why production should
+// wait ("" = ready to proceed). hopeless is true when the state is a real
+// sync rather than a transient: waiting cannot clear it within the slot.
+func slotReadinessBlocker(st slotReadinessState) (blocker string, hopeless bool) {
+	if !st.hasSyncer {
+		return "", false
+	}
+	if st.highestKnown > st.tipHeight {
+		gap := st.highestKnown - st.tipHeight
+		if gap > slotReadinessMaxGap {
+			return fmt.Sprintf("real sync behind (gap=%d > %d)", gap, slotReadinessMaxGap), true
+		}
+		if st.syncing {
+			return fmt.Sprintf("transient syncing (gap=%d)", gap), false
+		}
+		return fmt.Sprintf("peer has newer block (tip=%d highestKnown=%d)", st.tipHeight, st.highestKnown), false
+	}
+	if st.syncing {
+		return "transient syncing", false
+	}
+	if st.peers > 0 && !st.peerStatusKnown {
+		return "peers connected but no peer status yet", false
+	}
+	return "", false
+}
+
+// waitForSlotReadiness waits, bounded by slotReadinessWait, for a transient
+// slot-boundary blocker to clear. Returns true when production may proceed
+// and false when the slot should be skipped.
+func (bp *BlockProducer) waitForSlotReadiness(slot uint64) bool {
+	if bp.node == nil || bp.node.syncer == nil {
+		return true
+	}
+	read := func() slotReadinessState {
+		st := slotReadinessState{
+			hasSyncer:       true,
+			syncing:         bp.node.syncer.IsSyncing(),
+			peerStatusKnown: bp.node.syncer.PeerStatusReceived(),
+			highestKnown:    bp.node.syncer.Status().HighestBlock,
+		}
+		if bp.node.p2pHost != nil {
+			st.peers = bp.node.p2pHost.PeerCount()
+		}
+		bp.node.mu.Lock()
+		if bp.node.currentBlock != nil && bp.node.currentBlock.Header != nil {
+			st.tipHeight = bp.node.currentBlock.Header.Height
+		}
+		bp.node.mu.Unlock()
+		return st
+	}
+
+	st := read()
+	blocker, hopeless := slotReadinessBlocker(st)
+	if blocker == "" {
+		return true
+	}
+	if hopeless {
+		bpLog.Info("tryProduceBlock: slot=%d, %s — skipping", slot, blocker)
+		return false
+	}
+
+	bpLog.Info("R118-SLOT-WAIT: slot=%d not ready at slot boundary (%s), waiting up to %s",
+		slot, blocker, slotReadinessWait)
+	deadline := time.Now().Add(slotReadinessWait)
+	for time.Now().Before(deadline) {
+		select {
+		case <-bp.ctx.Done():
+			return false
+		case <-time.After(slotReadinessPoll):
+		}
+		st = read()
+		blocker, hopeless = slotReadinessBlocker(st)
+		if blocker == "" {
+			bpLog.Info("R118-SLOT-WAIT: slot=%d ready after wait (tip=%d highestKnown=%d syncing=%v)",
+				slot, st.tipHeight, st.highestKnown, st.syncing)
+			return true
+		}
+		if hopeless {
+			bpLog.Info("R118-SLOT-WAIT: slot=%d aborted wait (%s)", slot, blocker)
+			return false
+		}
+	}
+	bpLog.Info("R118-SLOT-WAIT: slot=%d still not ready after %s (%s), skipping",
+		slot, slotReadinessWait, blocker)
+	return false
+}
+
 func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 	select {
 	case <-bp.ctx.Done():
@@ -1641,9 +1833,10 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 		}(),
 		bp.node.currentBlock != nil)
 
-	if bp.node.syncer != nil && bp.node.syncer.IsSyncing() {
-		return
-	}
+	// R118-SLOT-WAIT (2026-12-21): the transient IsSyncing() early return that
+	// sat here cost the slot whenever the previous slot's block was still
+	// being imported. It is now part of the bounded waitForSlotReadiness
+	// below (after the state-trust / state-ready / no-peer guards).
 
 	// R87-STATE-TRUST (2026-08-29): refuse to produce from state we know (or
 	// strongly suspect) has diverged from the network. Following the chain stays
@@ -1683,7 +1876,31 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 				}())
 			return
 		}
+		// R116-MAINNET-NO-PEERS (2026-12-21): never fall through to
+		// single-node production on mainnet. Producing on a stale tip while
+		// peers are unreachable forks the network: a validator that keeps
+		// producing while peerless can build a long private orphan branch and
+		// repeatedly propose forked blocks. Stay silent (fail-closed) instead.
+		if bp.node != nil && bp.node.config != nil && bp.node.config.NetworkID == MainnetNetworkID {
+			bpLog.Info("tryProduceBlock: slot=%d, no peers on mainnet after 5m grace — not producing (fail-closed)", slot)
+			return
+		}
 		bpLog.Warn("tryProduceBlock: no peers after 5m grace period, producing block anyway (single-node mode)")
+	}
+
+	// R118-SLOT-WAIT (2026-12-21): a slot-boundary transient must not cost
+	// the slot. Previously tryProduceBlock returned IMMEDIATELY when
+	// IsSyncing() was momentarily true (the previous slot's block had just
+	// been announced but not yet imported), when the first peer status had
+	// not arrived yet (R116-PEERSTATUS-GATE), or when highestKnown briefly
+	// exceeded the local tip (stale-tip guard). On mainnet this skipped ~13%
+	// of the slots assigned to LIVE validators, so a 12s slot clock produced
+	// a ~19s block cadence — the same class of loss as a dead validator
+	// seat. The wait is bounded to a fraction of the slot; a node still not
+	// ready at the deadline skips the slot exactly as before, and a real
+	// sync (gap larger than slotReadinessMaxGap) is never waited for.
+	if !bp.waitForSlotReadiness(slot) {
+		return
 	}
 
 	// R86-SLOT-RACE (2026-08-28): give the previous slot's block a moment to
@@ -2215,12 +2432,54 @@ func (bp *BlockProducer) tryAttest(slot uint64) {
 }
 
 // processEpochBoundary handles epoch transition logic
+// claimEpochBoundary reserves the boundary processing of `epoch` for this
+// producer. Returns false when the epoch was already processed.
+//
+// R118-CENSUS-BOUNDARY (2026-12-21): processEpochBoundary used to be reachable
+// only from tryAttest, i.e. only after a canonical block for the epoch's LAST
+// slot was imported AND attested. Whenever that slot produced no block (a
+// missed slot), no node processed the epoch boundary: the next boundary block
+// embedded the empty census frame, the epoch settled zero rewards, and the
+// R118 liveness gate saw an empty census. Two triggers now exist (the attest
+// path at the last slot and ensureEpochBoundaryProcessed at the first tick of
+// the new epoch); this claim keeps them mutually exclusive.
+func (bp *BlockProducer) claimEpochBoundary(epoch uint64) bool {
+	bp.epochBoundaryMu.Lock()
+	defer bp.epochBoundaryMu.Unlock()
+	if bp.epochBoundaryDone[epoch] {
+		return false
+	}
+	if bp.epochBoundaryDone == nil {
+		bp.epochBoundaryDone = make(map[uint64]bool)
+	}
+	bp.epochBoundaryDone[epoch] = true
+	return true
+}
+
+// ensureEpochBoundaryProcessed runs the just-completed epoch's boundary
+// processing at the first tick of the new epoch when the attest path has not
+// already done so. Called from produceLoop BEFORE tryProduceBlock so the
+// boundary block (slot % SlotsPerEpoch == 0) built on this tick finds the
+// previous epoch's census cached even if the previous epoch's last slot had
+// no block.
+func (bp *BlockProducer) ensureEpochBoundaryProcessed(nextSlot uint64) {
+	if bp.qpos == nil || nextSlot == 0 || nextSlot%consensus.SlotsPerEpoch != 0 {
+		return
+	}
+	bp.processEpochBoundary(nextSlot - 1)
+}
+
 func (bp *BlockProducer) processEpochBoundary(slot uint64) {
 	if bp.qpos == nil {
 		return
 	}
 
 	epoch := consensus.SlotToEpoch(slot)
+	// R118-CENSUS-BOUNDARY: boundary processing runs at most once per epoch
+	// per node (see claimEpochBoundary).
+	if !bp.claimEpochBoundary(epoch) {
+		return
+	}
 	nodeName := bp.node.config.Name
 
 	// Check and update finality

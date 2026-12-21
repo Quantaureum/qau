@@ -2269,6 +2269,12 @@ func (h *Host) ConnectedPeerCount() int {
 // Connect connects to a peer
 // SECURITY FIX Q-B-003: Outbound connections now perform encrypted handshake.
 func (h *Host) Connect(ctx context.Context, addr string) error {
+	return h.connectWithExpectedID(ctx, addr, "")
+}
+
+// connectWithExpectedID dials addr and, when expectedID is non-empty, rejects
+// any handshake whose authenticated remote identity differs from it.
+func (h *Host) connectWithExpectedID(ctx context.Context, addr string, expectedID PeerID) error {
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -2310,7 +2316,7 @@ func (h *Host) Connect(ctx context.Context, addr string) error {
 	}
 
 	// Perform encrypted handshake before adding to peer list
-	encConn, err := performClientHandshake(conn, h.nodeKeyPair, h.id, "", h.powNonce)
+	encConn, err := performClientHandshake(conn, h.nodeKeyPair, h.id, expectedID, h.powNonce)
 	if err != nil {
 		if conn != nil {
 			conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
@@ -2852,6 +2858,10 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 					"existingDir": existing.Direction.String(),
 				})
 				conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
+				if !h.isBootstrapPeer(peerID) {
+					// Release the sybil-resistance IP quota charged by CheckConnection.
+					h.sybilResistance.OnDisconnect(peerID, peer.Addr)
+				}
 				return fmt.Errorf("duplicate connection: keeping existing")
 			}
 		} else {
@@ -2873,6 +2883,10 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 					"existingDir": existing.Direction.String(),
 				})
 				conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
+				if !h.isBootstrapPeer(peerID) {
+					// Release the sybil-resistance IP quota charged by CheckConnection.
+					h.sybilResistance.OnDisconnect(peerID, peer.Addr)
+				}
 				return fmt.Errorf("duplicate connection: keeping existing")
 			}
 		}
@@ -3795,8 +3809,10 @@ func (h *Host) readLoop(peer *Peer) {
 		msgType := header[0]
 		pureMsgType := msgType &^ MsgFlagCompressed
 
-		if !isSyncMessage(pureMsgType) {
-			// P2P-R12-M02 (2026-07-20): per-IP post-handshake rate limit.
+		{
+			// Host-level per-IP and per-peer rate budgets apply to ALL message
+			// types, including sync messages. The previous sync exemption let
+			// sync-typed floods bypass the envelope limit entirely.
 			// Bounds the aggregate message rate from one remote IP so an
 			// attacker cannot multiply throughput by opening many peer
 			// connections from the same IP (within the per-IP handshake
@@ -3846,7 +3862,7 @@ func (h *Host) readLoop(peer *Peer) {
 				}
 				continue
 			}
-		} // end if !isSyncMessage(pureMsgType)
+		} // end host-level rate limit
 
 		if err := h.messageValidator.ValidateRawMessage(fullMsg); err != nil {
 			logging.Global().Warn("readLoop: ValidateRawMessage failed", map[string]any{
@@ -3880,13 +3896,22 @@ func (h *Host) readLoop(peer *Peer) {
 		msg.From = peer.ID
 
 		if err := h.messageValidator.ValidateMessage(msg); err != nil {
-			logging.Global().Warn("readLoop: ValidateMessage failed", map[string]any{
+			fields := map[string]any{
 				"peerID":    string(peer.ID),
 				"addr":      peer.Addr,
 				"msgType":   msg.Type,
 				"payloadSz": len(msg.Payload),
 				"error":     err.Error(),
-			})
+			}
+			if isDropOnlyValidationError(err) {
+				// R120-DROPLOG (2026-12-21): duplicate / replayed / timestamp-
+				// window drops are normal gossip events and carry no penalty;
+				// log them at debug instead of flooding the journal with WARN
+				// "ValidateMessage failed" lines.
+				logging.Global().Debug("readLoop: message dropped without penalty", fields)
+			} else {
+				logging.Global().Warn("readLoop: ValidateMessage failed", fields)
+			}
 			if h.handleMalformedMessageWithIP(peer.ID, peer.Addr, err) {
 				h.peerScorer.RecordProtocolViolation(peer.ID)
 			}
@@ -4160,9 +4185,8 @@ func (h *Host) routeMessage(msg *Message) {
 // MsgTypeBatch can charge the peer that delivered it (GHSA-jc8f-99c9-mhvr).
 // A batch carries up to MaxBatchMessages sub-messages; charging per
 // sub-message let one poisoned batch push an honest forwarder straight to
-// PermBan (1000 weight-1 violations >= PermBan threshold 60). One violation
-// per batch still escalates a directly malicious sender (who must send many
-// poisoned batches) without punishing a relay for a single poisoned batch.
+// PermBan. Rate-limit excess inside a batch is drop-only, so a single batch
+// charges at most one violation.
 const maxPenaltyViolationsPerBatch = 1
 
 // handleMalformedMessage handles malformed messages
@@ -4172,6 +4196,15 @@ const maxPenaltyViolationsPerBatch = 1
 // duplicate messages that are normal in gossip protocols.
 func (h *Host) handleMalformedMessage(p PeerID, err error) bool {
 	return h.handleMalformedMessageWithIP(p, "", err)
+}
+
+// isDropOnlyValidationError reports whether a ValidateMessage rejection is a
+// benign drop that handleMalformedMessageWithIP intentionally does not
+// penalize (duplicates, replays, timestamp-window). R120-DROPLOG uses it to
+// keep the readLoop log at debug for these normal-gossip events.
+func isDropOnlyValidationError(err error) bool {
+	return errors.Is(err, ErrDuplicateMessage) || errors.Is(err, ErrReplayedMessage) ||
+		errors.Is(err, ErrStaleTimestamp) || errors.Is(err, ErrFutureTimestamp)
 }
 
 // handleMalformedMessageWithIP is the Sybil-resistant variant of handleMalformedMessage.
@@ -4185,6 +4218,36 @@ func (h *Host) handleMalformedMessageWithIP(p PeerID, ip string, err error) bool
 	if errors.Is(err, ErrDuplicateMessage) {
 		logging.Global().Debug("Duplicate message ignored (normal gossip behavior)", map[string]any{
 			"peerID": string(p),
+		})
+		return false
+	}
+	// R115-REPLAY-NONPENALTY (2026-12-21): a byte-identical retransmission or
+	// duplicate request-response (e.g. the same ReceiptResp payload resent in
+	// answer to a repeated request) is dropped by ValidateMessage as
+	// ErrReplayedMessage. The message is already discarded; escalating the
+	// drop into a bad_message penalty let honest peers accumulate
+	// penalty_escalation points (10/30/60 = temp/long/perm ban) during sync
+	// and perm-ban each other by IP + /24 subnet (a production fleet incident).
+	// Replayed messages are treated like duplicates: drop, do not penalize.
+	if errors.Is(err, ErrReplayedMessage) {
+		logging.Global().Debug("Replayed message dropped without penalty", map[string]any{
+			"peerID": string(p),
+			"addr":   ip,
+			"error":  err.Error(),
+		})
+		return false
+	}
+	// R119-STALE-TIMESTAMP-NONPENALTY (2026-12-21): a message whose only fault
+	// is a timestamp outside the drift window is dropped without a bad_message
+	// violation. A stalled sender drains its outbound queue late, so receivers
+	// legitimately see old timestamps; counting those as violations escalated
+	// honest peers to perm_ban (IP + /24). The message
+	// is still rejected; replay/window protection is unchanged.
+	if errors.Is(err, ErrStaleTimestamp) || errors.Is(err, ErrFutureTimestamp) {
+		logging.Global().Debug("Timestamp-window message dropped without penalty", map[string]any{
+			"peerID": string(p),
+			"addr":   ip,
+			"error":  err.Error(),
 		})
 		return false
 	}
@@ -4680,12 +4743,33 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 		//     exhaustion (drop-only) — a 1000-sub-message poisoned batch must
 		//     not jump a forwarder straight to PermBan.
 		violations := 0
+		senderAddr := ""
+		h.peersMu.RLock()
+		if peer, ok := h.peers[msg.From]; ok && peer != nil {
+			senderAddr = peer.Addr
+		}
+		h.peersMu.RUnlock()
+		senderIP := extractIPFromAddr(senderAddr)
 		for _, subMsg := range batch.Messages {
 			if subMsg.Type == MsgTypeBatch {
 				continue
 			}
 			subMsg.From = msg.From
+			subMsg.Timestamp = msg.Timestamp
 			subMsg.fromBatchRelay = true
+			// Charge every batch sub-message against the sender's shared host
+			// budgets so batches cannot amplify throughput past the per-peer
+			// and per-IP message caps.
+			if senderIP != "" && h.perIPRateLimiter != nil && !h.perIPRateLimiter.Allow(PeerID(senderIP)) {
+				hostLog.Warnf("batch sub-message dropped (per-IP rate limit) from peer %s", msg.From)
+				continue
+			}
+			if h.rateLimiter != nil && !h.rateLimiter.Allow(msg.From) {
+				// Drop-only inside a batch: a relay forwarding a large batch
+				// must not be penalized once per sub-message.
+				hostLog.Warnf("batch sub-message dropped (per-peer rate limit) from peer %s", msg.From)
+				continue
+			}
 			if err := h.messageValidator.ValidateMessage(subMsg); err != nil {
 				switch {
 				case errors.Is(err, ErrRateLimitExceeded):
@@ -4697,11 +4781,11 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 				case errors.Is(err, ErrDuplicateMessage):
 					// Duplicate delivery is normal gossip — keep the existing
 					// exemption (no penalty, no cap consumption).
-					h.handleMalformedMessage(msg.From, err)
+					h.handleMalformedMessageWithIP(msg.From, senderAddr, err)
 				default:
-					// Real validation failure: penalize at most once per batch.
+					// Real validation failure: penalize up to the bounded cap.
 					if violations < maxPenaltyViolationsPerBatch {
-						h.handleMalformedMessage(msg.From, err)
+						h.handleMalformedMessageWithIP(msg.From, senderAddr, err)
 						violations++
 					} else {
 						hostLog.Warnf("batch sub-message dropped (violation cap reached) from peer %s: %v", msg.From, err)
@@ -5528,9 +5612,11 @@ func (h *Host) connectBootstrapPeers() {
 	// Phase 1: Connect to configured bootstrap peers
 	for _, addr := range h.config.BootstrapPeers {
 		address := addr
+		expectedID := PeerID("")
 		if strings.HasPrefix(addr, "enode://") {
 			if node, err := enode.ParseV4(addr); err == nil {
 				address = fmt.Sprintf("%s:%d", node.IP().String(), node.TCP())
+				expectedID = h.enodeIDToPeerID(node.ID())
 				logging.Global().Info("Connecting to bootstrap peer", map[string]any{
 					"enode": addr,
 					"dial":  address,
@@ -5543,7 +5629,7 @@ func (h *Host) connectBootstrapPeers() {
 			}
 		}
 		ctx, cancel := context.WithTimeout(h.ctx, 30*time.Second)
-		if err := h.Connect(ctx, address); err != nil {
+		if err := h.connectWithExpectedID(ctx, address, expectedID); err != nil {
 			logging.Global().Warn("Failed to connect to bootstrap peer", map[string]any{
 				"address": address,
 				"error":   err.Error(),
@@ -5568,7 +5654,7 @@ func (h *Host) connectBootstrapPeers() {
 			}
 			addr := fmt.Sprintf("%s:%d", node.IP().String(), node.TCP())
 			ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
-			if err := h.Connect(ctx, addr); err != nil {
+			if err := h.connectWithExpectedID(ctx, addr, h.enodeIDToPeerID(node.ID())); err != nil {
 				logging.Global().Debug("Failed to connect to persisted node", map[string]any{
 					"address": addr,
 					"error":   err.Error(),
@@ -5764,7 +5850,7 @@ func (h *Host) ensureMinOutboundConnections() int {
 		}
 		addr := fmt.Sprintf("%s:%d", nodeIP, node.TCP())
 		ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
-		if err := h.Connect(ctx, addr); err != nil {
+		if err := h.connectWithExpectedID(ctx, addr, h.enodeIDToPeerID(node.ID())); err != nil {
 			logging.Global().Debug("outboundMaintenance: dial failed",
 				map[string]any{
 					"address": addr,
@@ -5827,9 +5913,11 @@ func (h *Host) tryReconnectBootstrapPeers() error {
 	var lastErr error
 	for _, addr := range addrsToConnect {
 		dialAddr := addr
+		expectedID := PeerID("")
 		if strings.HasPrefix(addr, "enode://") {
 			if node, err := enode.ParseV4(addr); err == nil {
 				dialAddr = fmt.Sprintf("%s:%d", node.IP().String(), node.TCP())
+				expectedID = h.enodeIDToPeerID(node.ID())
 			} else {
 				logging.Global().Warn("Failed to parse bootstrap peer enode URL for reconnection", map[string]any{
 					"address": addr,
@@ -5840,7 +5928,7 @@ func (h *Host) tryReconnectBootstrapPeers() error {
 			}
 		}
 		ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
-		err := h.Connect(ctx, dialAddr)
+		err := h.connectWithExpectedID(ctx, dialAddr, expectedID)
 		if err != nil {
 			logging.Global().Warn("Failed to reconnect to bootstrap peer", map[string]any{
 				"address": addr,

@@ -35,6 +35,7 @@ import (
 	"time"
 
 	qcrypto "github.com/quantaureum/qau/crypto"
+	"github.com/quantaureum/qau/wallet/tss/protocol"
 	"github.com/quantaureum/qau/wallet/tss/protocol/dilithium3v1"
 )
 
@@ -52,6 +53,33 @@ func (n *Node) offlineTDilithium3SealingActivation() (uint64, bool) {
 func (n *Node) offlineTDilithium3SealingArmed(currentEpoch uint64) bool {
 	activation, ok := n.offlineTDilithium3SealingActivation()
 	return ok && currentEpoch >= activation
+}
+
+// offlineTDilithium3LocalSharesAvailable reports whether the local threshold
+// share store holds an installed candidate share or an active share for the
+// Dilithium3 v1 offline ceremony.
+//
+// R122-DKG-NOISE (2026-12-21): with the offline path armed by config but no
+// local share artifacts (the mainnet posture after a partial single-node
+// ceremony was abandoned), RunDistributedDKG deterministically fails with "no
+// candidate share is installed" on every slot tick and logs a WARN every ~12s
+// per node. The producer checks this cheap stat before driving the runner: no
+// local shares means no sealing is possible by this node, exactly the
+// "no candidate at all means no sealing" fail-closed posture documented at the
+// top of this file, so the failed runner call is skipped instead of repeated.
+func (n *Node) offlineTDilithium3LocalSharesAvailable() bool {
+	if n == nil || n.config == nil || n.config.DataDir == "" {
+		return false
+	}
+	paths, err := newThresholdProtocolPaths(n.config.DataDir, protocol.ThresholdProtocolDilithium3V1, 1, 1, 1)
+	if err != nil {
+		return false
+	}
+	if _, err := os.Stat(paths.CandidateHead); err == nil {
+		return true
+	}
+	_, err = os.Stat(paths.Active)
+	return err == nil
 }
 
 // offlineTDilithium3SealingConfigured reports whether the operator armed the

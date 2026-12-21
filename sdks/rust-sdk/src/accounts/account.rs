@@ -5,18 +5,16 @@
 //! and deriving addresses.
 
 use k256::ecdsa::SigningKey;
-use k256::elliptic_curve::rand_core::OsRng;
 
 use crate::error::{Error, Result};
 use crate::types::Address;
-use crate::utils::keccak256;
 
 /// An account representing a blockchain identity with a private key.
 ///
-/// The Account struct manages a private key and derives the corresponding
-/// public address. It supports creating accounts from random keys or existing
-/// private keys. Mnemonic-based creation is fail-closed (see
-/// [`Account::from_mnemonic`]).
+/// The canonical Quantaureum account model is Dilithium3-based, which this
+/// secp256k1-only SDK cannot reproduce. All account creation entrypoints fail
+/// closed with [`Error::Secp256k1NotSupported`] so the SDK never hands out an
+/// address the node cannot spend from. The signing methods also fail closed.
 pub struct Account {
     /// The ECDSA signing key (private key)
     signing_key: SigningKey,
@@ -28,100 +26,71 @@ pub struct Account {
 }
 
 impl Account {
-    /// Creates a new account with a randomly generated private key.
+    /// Fail-closed: random secp256k1 account creation is not supported.
     ///
-    /// # Returns
+    /// Quantaureum requires Dilithium3 keys, so a randomly generated
+    /// secp256k1 address is unspendable on the network.
     ///
-    /// A `Result` containing the new Account, or an error if key generation fails.
+    /// # Errors
+    ///
+    /// Always returns [`Error::Secp256k1NotSupported`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use quantaureum_sdk::Account;
+    /// use quantaureum_sdk::{Account, Error};
     ///
-    /// let account = Account::new().unwrap();
-    /// println!("Address: {}", account.address());
+    /// let err = Account::new().unwrap_err();
+    /// assert!(matches!(err, Error::Secp256k1NotSupported));
     /// ```
     pub fn new() -> Result<Self> {
-        let signing_key = SigningKey::random(&mut OsRng);
-        let address = Self::derive_address(&signing_key)?;
-
-        Ok(Account {
-            signing_key,
-            address,
-            mnemonic: None,
-        })
+        Err(Error::Secp256k1NotSupported)
     }
 
-    /// Creates an account from a 32-byte private key.
+    /// Fail-closed: importing a secp256k1 private key is not supported.
     ///
     /// # Arguments
     ///
-    /// * `key` - A 32-byte slice containing the private key
-    ///
-    /// # Returns
-    ///
-    /// A `Result` containing the Account, or an error if the key is invalid.
+    /// * `key` - Accepted for API compatibility; not used.
     ///
     /// # Errors
     ///
-    /// Returns `Error::InvalidPrivateKey` if:
-    /// - The key is not exactly 32 bytes
-    /// - The key is all zeros
-    /// - The key is not a valid secp256k1 private key
+    /// Always returns [`Error::Secp256k1NotSupported`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use quantaureum_sdk::Account;
+    /// use quantaureum_sdk::{Account, Error};
     ///
-    /// let key = [1u8; 32]; // Example key (don't use in production!)
-    /// let account = Account::from_private_key(&key).unwrap();
+    /// let key = [1u8; 32];
+    /// let err = Account::from_private_key(&key).unwrap_err();
+    /// assert!(matches!(err, Error::Secp256k1NotSupported));
     /// ```
-    pub fn from_private_key(key: &[u8]) -> Result<Self> {
-        // Validate private key
-        crate::utils::validation::validate_private_key(key)?;
-
-        let signing_key = SigningKey::from_slice(key).map_err(|_| Error::InvalidPrivateKey)?;
-        let address = Self::derive_address(&signing_key)?;
-
-        Ok(Account {
-            signing_key,
-            address,
-            mnemonic: None,
-        })
+    pub fn from_private_key(_key: &[u8]) -> Result<Self> {
+        Err(Error::Secp256k1NotSupported)
     }
 
-    /// Creates an account from a hexadecimal private key string.
+    /// Fail-closed: importing a secp256k1 private key is not supported.
     ///
     /// # Arguments
     ///
-    /// * `hex` - A hexadecimal string (with or without "0x" prefix) containing the private key
-    ///
-    /// # Returns
-    ///
-    /// A `Result` containing the Account, or an error if the key is invalid.
+    /// * `hex` - Accepted for API compatibility; not used.
     ///
     /// # Errors
     ///
-    /// Returns `Error::InvalidPrivateKey` if the hex string is not 64 characters.
-    /// Returns `Error::InvalidHex` if the string contains invalid hex characters.
+    /// Always returns [`Error::Secp256k1NotSupported`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use quantaureum_sdk::Account;
+    /// use quantaureum_sdk::{Account, Error};
     ///
     /// let hex_key = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    /// let account = Account::from_private_key_hex(hex_key).unwrap();
+    /// let err = Account::from_private_key_hex(hex_key).unwrap_err();
+    /// assert!(matches!(err, Error::Secp256k1NotSupported));
     /// ```
-    pub fn from_private_key_hex(hex: &str) -> Result<Self> {
-        // Validate hex format
-        crate::utils::validation::validate_private_key_hex(hex)?;
-
-        let hex = hex.strip_prefix("0x").unwrap_or(hex);
-        let key_bytes = hex::decode(hex).map_err(|e| Error::InvalidHex(e.to_string()))?;
-        Self::from_private_key(&key_bytes)
+    pub fn from_private_key_hex(_hex: &str) -> Result<Self> {
+        Err(Error::Secp256k1NotSupported)
     }
 
     /// Creates an account from a BIP-39 mnemonic phrase.
@@ -242,89 +211,53 @@ impl Account {
         &self.signing_key
     }
 
-    /// Signs a transaction with EIP-155 replay protection.
+    /// Fail-closed: secp256k1 transaction signing is not supported.
     ///
     /// # Arguments
     ///
-    /// * `tx` - The transaction request to sign
-    /// * `chain_id` - The chain ID for EIP-155 replay protection
+    /// * `tx` - Accepted for API compatibility; not used.
+    /// * `chain_id` - Accepted for API compatibility; not used.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// A `Result` containing the SignedTransaction, or an error if signing fails.
+    /// Always returns [`Error::Secp256k1NotSupported`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use quantaureum_sdk::{Account, types::{TransactionRequest, U256, Address}};
+    /// use quantaureum_sdk::{Account, Error, types::TransactionRequest};
     ///
-    /// let account = Account::new().unwrap();
-    /// let to = Address::from_hex("0x1234567890123456789012345678901234567890").unwrap();
-    /// let tx = TransactionRequest::new()
-    ///     .to(to)
-    ///     .value(U256::from(1000))
-    ///     .gas(21000)
-    ///     .gas_price(U256::from(20_000_000_000u64))
-    ///     .nonce(0);
-    ///
-    /// let signed_tx = account.sign_transaction(&tx, 1).unwrap();
+    /// let account_api_is_fail_closed = Account::new().is_err();
+    /// assert!(account_api_is_fail_closed);
     /// ```
     pub fn sign_transaction(
         &self,
-        tx: &crate::types::TransactionRequest,
-        chain_id: u64,
+        _tx: &crate::types::TransactionRequest,
+        _chain_id: u64,
     ) -> Result<crate::types::SignedTransaction> {
-        super::signing::sign_transaction(&self.signing_key, tx, chain_id)
+        Err(Error::Secp256k1NotSupported)
     }
 
-    /// Signs a message using the Ethereum signed message format.
-    ///
-    /// The message is prefixed with "\x19Ethereum Signed Message:\n{length}"
-    /// before hashing and signing.
+    /// Fail-closed: secp256k1 message signing is not supported.
     ///
     /// # Arguments
     ///
-    /// * `message` - The message to sign
+    /// * `message` - Accepted for API compatibility; not used.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// A `Result` containing the Signature, or an error if signing fails.
+    /// Always returns [`Error::Secp256k1NotSupported`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use quantaureum_sdk::Account;
+    /// use quantaureum_sdk::{Account, Error};
     ///
-    /// let account = Account::new().unwrap();
-    /// let signature = account.sign_message(b"Hello, World!").unwrap();
+    /// let err = Account::new().unwrap_err();
+    /// assert!(matches!(err, Error::Secp256k1NotSupported));
     /// ```
-    pub fn sign_message(&self, message: &[u8]) -> Result<super::signing::Signature> {
-        super::signing::sign_message(&self.signing_key, message)
-    }
-
-    /// Derives the address from a signing key.
-    ///
-    /// The address is derived by:
-    /// 1. Getting the uncompressed public key (65 bytes, starting with 0x04)
-    /// 2. Taking the last 64 bytes (removing the 0x04 prefix)
-    /// 3. Computing keccak256 hash
-    /// 4. Taking the last 20 bytes
-    fn derive_address(signing_key: &SigningKey) -> Result<Address> {
-        use k256::ecdsa::VerifyingKey;
-
-        let verifying_key = VerifyingKey::from(signing_key);
-        let public_key = verifying_key.to_encoded_point(false);
-        let public_key_bytes = public_key.as_bytes();
-
-        // Skip the 0x04 prefix (uncompressed point indicator)
-        // and hash the remaining 64 bytes (x and y coordinates)
-        let hash = keccak256(&public_key_bytes[1..]);
-
-        // Take the last 20 bytes of the hash
-        let mut address_bytes = [0u8; 20];
-        address_bytes.copy_from_slice(&hash[12..]);
-
-        Ok(Address::from_bytes(address_bytes))
+    pub fn sign_message(&self, _message: &[u8]) -> Result<super::signing::Signature> {
+        Err(Error::Secp256k1NotSupported)
     }
 }
 
@@ -342,165 +275,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_account_new() {
-        let account = Account::new().unwrap();
-        // Address should be valid (20 bytes)
-        assert_eq!(account.address().as_bytes().len(), 20);
-        // Private key should be 32 bytes
-        assert_eq!(account.private_key_bytes().len(), 32);
+    fn test_account_new_fail_closed() {
+        let err = Account::new().unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
     }
 
     #[test]
-    fn test_account_from_private_key() {
+    fn test_account_from_private_key_fail_closed() {
         let key = [1u8; 32];
-        let account = Account::from_private_key(&key).unwrap();
-        assert_eq!(account.private_key_bytes(), key);
+        let err = Account::from_private_key(&key).unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
+        let err = Account::from_private_key(&[1u8; 16]).unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
     }
 
     #[test]
-    fn test_account_from_private_key_hex() {
+    fn test_account_from_private_key_hex_fail_closed() {
         let hex_key = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let account = Account::from_private_key_hex(hex_key).unwrap();
-
-        // Verify the private key matches
-        let expected_key =
-            hex::decode("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-                .unwrap();
-        assert_eq!(
-            account.private_key_bytes().as_slice(),
-            expected_key.as_slice()
-        );
+        let err = Account::from_private_key_hex(hex_key).unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
+        let err = Account::from_private_key_hex("0xgg").unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
     }
 
     #[test]
-    fn test_account_from_private_key_hex_no_prefix() {
-        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let account = Account::from_private_key_hex(hex_key).unwrap();
-
-        let expected_key = hex::decode(hex_key).unwrap();
-        assert_eq!(
-            account.private_key_bytes().as_slice(),
-            expected_key.as_slice()
-        );
+    fn test_account_from_mnemonic_fail_closed() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let err = Account::from_mnemonic(phrase, "m/44'/1668'/0'/0/0").unwrap_err();
+        assert!(matches!(err, Error::MnemonicNotSupported));
     }
 
     #[test]
-    fn test_account_address_derivation_consistency() {
-        let key = [42u8; 32];
-        let account1 = Account::from_private_key(&key).unwrap();
-        let account2 = Account::from_private_key(&key).unwrap();
-
-        // Same private key should derive same address
-        assert_eq!(account1.address(), account2.address());
-
-        // Multiple calls to address() should return same value
-        assert_eq!(account1.address(), account1.address());
+    fn test_secp256k1_error_names_canonical_alternative() {
+        let message = Error::Secp256k1NotSupported.to_string();
+        assert!(message.contains("Dilithium3"));
+        assert!(message.contains("unspendable"));
+        assert!(message.contains("Go SDK"));
     }
 
     #[test]
-    fn test_account_private_key_hex() {
-        let key = [0xab; 32];
-        let account = Account::from_private_key(&key).unwrap();
-
-        let hex = account.private_key_hex();
-        assert!(hex.starts_with("0x"));
-        assert_eq!(hex.len(), 66); // 0x + 64 hex chars
-    }
-
-    #[test]
-    fn test_account_invalid_private_key_length() {
-        let short_key = [1u8; 16];
-        let result = Account::from_private_key(&short_key);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_account_invalid_hex() {
-        let result = Account::from_private_key_hex("0xgg");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_account_no_mnemonic_by_default() {
-        let account = Account::new().unwrap();
-        assert!(account.mnemonic().is_none());
-    }
-
-    #[test]
-    fn test_known_address_derivation() {
-        // Synthetic, non-funded secp256k1 test key. It exists only to make the
-        // address derivation assertion deterministic.
-        let hex_key = "0000000000000000000000000000000000000000000000000000000000000001";
-        let account = Account::from_private_key_hex(hex_key).unwrap();
-
-        let expected_address = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
-        assert_eq!(
-            account.address().to_checksum().to_lowercase(),
-            expected_address.to_lowercase()
-        );
-    }
-}
-
-#[cfg(test)]
-mod property_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(100))]
-
-        // Feature: quantaureum-rust-sdk, Property 1: Account Address Derivation Consistency
-        // For any valid private key, creating an Account and calling address() multiple times
-        // SHALL always return the same address, and creating a new Account from the same
-        // private key SHALL derive the identical address.
-        // Validates: Requirements 2.2, 2.7
-        #[test]
-        fn prop_address_derivation_consistency(seed: [u8; 32]) {
-            // Skip invalid keys (all zeros or very small values can be invalid for secp256k1)
-            prop_assume!(seed.iter().any(|&b| b != 0));
-
-            // Try to create account, skip if key is invalid for the curve
-            if let Ok(account1) = Account::from_private_key(&seed) {
-                // Multiple calls to address() should return the same value
-                let addr1 = account1.address();
-                let addr2 = account1.address();
-                prop_assert_eq!(addr1, addr2, "Multiple address() calls should return same value");
-
-                // Creating another account from the same key should derive the same address
-                let account2 = Account::from_private_key(&seed).unwrap();
-                prop_assert_eq!(
-                    account1.address(),
-                    account2.address(),
-                    "Same private key should derive same address"
-                );
-
-                // Private keys should also match
-                prop_assert_eq!(
-                    account1.private_key_bytes(),
-                    account2.private_key_bytes(),
-                    "Same private key should be preserved"
-                );
-            }
-        }
-
-        // Feature: quantaureum-rust-sdk, Property 1: Account Address Derivation Consistency (hex variant)
-        // For any valid private key hex string, creating an Account should derive the same address
-        // as creating from raw bytes.
-        // Validates: Requirements 2.2, 2.7
-        #[test]
-        fn prop_address_derivation_from_hex_consistency(seed: [u8; 32]) {
-            prop_assume!(seed.iter().any(|&b| b != 0));
-
-            if let Ok(account_bytes) = Account::from_private_key(&seed) {
-                let hex_key = account_bytes.private_key_hex();
-                let account_hex = Account::from_private_key_hex(&hex_key).unwrap();
-
-                prop_assert_eq!(
-                    account_bytes.address(),
-                    account_hex.address(),
-                    "Address from bytes and hex should match"
-                );
-            }
-        }
+    fn test_generate_mnemonic_still_works() {
+        let mnemonic = Account::generate_mnemonic(12).unwrap();
+        assert_eq!(mnemonic.split_whitespace().count(), 12);
     }
 }

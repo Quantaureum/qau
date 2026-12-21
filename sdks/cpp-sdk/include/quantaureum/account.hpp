@@ -41,24 +41,34 @@ public:
 };
 
 /**
- * @brief Ethereum-compatible account for signing transactions and messages
+ * @brief Fail-closed: secp256k1 accounts are not supported
+ *
+ * Quantaureum requires Dilithium3 keys (address = last 20 bytes of SHA3-256
+ * over the 1952-byte public key). A secp256k1 address is unspendable on-chain,
+ * so this SDK refuses to create or import secp256k1 accounts. This method
+ * always throws std::runtime_error.
+ *
+ * @throws std::runtime_error always
  */
 class Account {
 public:
     /**
-     * @brief Create a new random account
+     * @brief Fail-closed: random secp256k1 account creation is not supported
+     * @throws std::runtime_error always
      */
     static Account create();
 
     /**
-     * @brief Create account from private key bytes
-     * @param privateKey 32-byte private key
+     * @brief Fail-closed: secp256k1 key import is not supported
+     * @param privateKey Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static Account fromPrivateKey(const std::array<uint8_t, 32>& privateKey);
 
     /**
-     * @brief Create account from private key hex string
-     * @param hex Private key as hex string (with or without 0x prefix)
+     * @brief Fail-closed: secp256k1 key import is not supported
+     * @param hex Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static Account fromPrivateKeyHex(const std::string& hex);
 
@@ -112,41 +122,38 @@ public:
     std::optional<std::string> getMnemonic() const;
 
     /**
-     * @brief Sign a transaction
-     * @param tx Transaction request to sign
-     * @param chainId Chain ID for EIP-155 replay protection
+     * @brief Fail-closed: secp256k1 transaction signing is not supported
+     * @throws std::runtime_error always
      */
     SignedTransaction signTransaction(const TransactionRequest& tx, uint64_t chainId) const;
 
     /**
-     * @brief Sign a message (Ethereum signed message format)
-     * @param message Message string to sign
+     * @brief Fail-closed: secp256k1 message signing is not supported
+     * @throws std::runtime_error always
      */
     Signature signMessage(const std::string& message) const;
 
     /**
-     * @brief Sign raw message bytes
-     * @param message Message bytes to sign
+     * @brief Fail-closed: secp256k1 message signing is not supported
+     * @throws std::runtime_error always
      */
     Signature signMessage(const std::vector<uint8_t>& message) const;
 
     /**
-     * @brief Sign a hash directly (32 bytes)
-     * @param hash Hash to sign
+     * @brief Fail-closed: secp256k1 hash signing is not supported
+     * @throws std::runtime_error always
      */
     Signature signHash(const Hash& hash) const;
 
     /**
-     * @brief Recover address from signed message
-     * @param message Original message
-     * @param sig Signature
+     * @brief Fail-closed: secp256k1 address recovery is not supported
+     * @throws std::runtime_error always
      */
     static Address recoverAddress(const std::string& message, const Signature& sig);
 
     /**
-     * @brief Recover address from signed hash
-     * @param hash Original hash
-     * @param sig Signature
+     * @brief Fail-closed: secp256k1 address recovery is not supported
+     * @throws std::runtime_error always
      */
     static Address recoverAddressFromHash(const Hash& hash, const Signature& sig);
 

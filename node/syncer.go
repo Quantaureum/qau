@@ -295,6 +295,12 @@ type Syncer struct {
 	// check so the node can track how long it has been diverging. Injected by
 	// node.go; nil in unit tests.
 	onStateRootResult func(height uint64, matched bool)
+	// R119-STATE-TRUST-AUTOHEAL (2026-12-21): invoked ONLY for genuine
+	// verified state-root matches (recomputed root == canonical header root):
+	// live per-block apply and a rebuild whose final root verified. The R63
+	// canonical-trust accept path never fires it. Injected by node.go; nil in
+	// unit tests.
+	onStateVerifiedMatch func(height uint64)
 	// R63-STATE-TRUST (2026-11-13): reports whether the R63 canonical-trust
 	// path accepted a header root the local derivation could not reproduce
 	// (diverged=true) or a rebuild verified the derivation (diverged=false).
@@ -1231,6 +1237,9 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 				syncLog.Info("ProcessBlock: advanced currentHeight to %d (block already in store)", s.currentHeight)
 			}
 		}
+		// R118-SYNC-CLEAR (2026-12-21): drop the transient syncing flags as
+		// soon as the local head reaches the highest known peer height.
+		s.clearSyncFlagIfCaughtUpLocked()
 		s.mu.Unlock()
 		if !s.isSyncActive() {
 			if latestHeight, err := s.blockStore.GetLatestHeight(); err == nil && blk.Header.Height > latestHeight {
@@ -1273,6 +1282,23 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 							blk.Header.Height, sigErr)
 						return ErrForkDetected
 					}
+				}
+
+				// R117-SELF-FORK-HEAL (2026-12-21): when the conflicting local
+				// block at forkPoint was produced by THIS node's own validator,
+				// a validly signed competing block from the network is enough
+				// to adopt the peer chain. Every peer gossips the SAME
+				// canonical child block, so the per-forkPoint unique-block
+				// counter (forkSeenBlocks) never climbs past 1 and the
+				// peerCount threshold below can never be reached — the node
+				// stayed wedged in the match=false loop forever.
+				selfFork := false
+				s.mu.RLock()
+				ownValidator := s.validatorAddress
+				s.mu.RUnlock()
+				if ownValidator != (types.Address{}) && ourBlock.Header != nil &&
+					ourBlock.Header.ProposerAddr == ownValidator {
+					selfFork = true
 				}
 
 				// Ethereum-style fork resolution: no artificial limit on reorg attempts.
@@ -1359,10 +1385,16 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 					return ErrForkDetected
 				}
 
-				if attempts+1 >= peerCount {
-					// All peers have been tried. Accept the fork as canonical and roll back.
-					syncLog.Warn("FORK ACCEPTED at height %d: all %d peers agree on this chain (attempts=%d). Rolling back to %d and re-syncing.",
-						forkPoint, peerCount, attempts+1, rollbackHeight)
+				if selfFork || attempts+1 >= peerCount {
+					// R117-SELF-FORK-HEAL: see selfFork above.
+					if selfFork {
+						syncLog.Warn("R117-SELF-FORK-HEAL at height %d: local block %x was produced by this node's own validator %x; a validly signed competing block from peers conflicts with it — accepting the peer chain and rolling back to %d",
+							forkPoint, ourHash[:8], ownValidator[:8], rollbackHeight)
+					} else {
+						// All peers have been tried. Accept the fork as canonical and roll back.
+						syncLog.Warn("FORK ACCEPTED at height %d: all %d peers agree on this chain (attempts=%d). Rolling back to %d and re-syncing.",
+							forkPoint, peerCount, attempts+1, rollbackHeight)
+					}
 
 					// R30 (2026-10-30) SAFETY: finality floor. Deleting at or below
 					// the floor removes blocks this node already finalized; the
@@ -1673,6 +1705,14 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 		// and the conflicting block is dropped. Fork resolution (reorg)
 		// must go through DeleteBlocksFromHeight + PutBlock explicitly.
 		if errors.Is(err, block.ErrBlockConflict) {
+			// R117-SELF-FORK-HEAL (2026-12-21): the block we hold at this
+			// height was produced by THIS node's own validator and a validly
+			// signed competing block arrived from the network. Adopt the peer
+			// chain: roll back our unfinalized block and let sync re-import
+			// the canonical branch.
+			if s.tryAcceptSelfSameHeightFork(blk, blockHash) {
+				return nil
+			}
 			syncLog.Warn("ProcessBlock: same-height fork conflict at %d — keeping existing canonical block, dropping peer block (hash=%x)",
 				blk.Header.Height, blockHash[:8])
 			return ErrForkDetected
@@ -1915,6 +1955,9 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 			}
 		}
 	}
+	// R118-SYNC-CLEAR (2026-12-21): a successfully applied block that closes
+	// the gap to highestKnown ends the transient sync immediately.
+	s.clearSyncFlagIfCaughtUpLocked()
 	s.mu.Unlock()
 
 	return nil
@@ -2056,6 +2099,15 @@ func (s *Syncer) SetStateRootLenientByConfig() {
 // state-root comparison during block application.
 func (s *Syncer) SetOnStateRootResult(fn func(height uint64, matched bool)) {
 	s.onStateRootResult = fn
+}
+
+// SetOnStateVerifiedMatch installs the R119-STATE-TRUST-AUTOHEAL hook invoked
+// only for genuine verified state-root matches (recomputed root == canonical
+// header root): live per-block apply and a rebuild whose final root verified.
+// It is never called on the R63 canonical-trust accept path, which is not a
+// proof of state equality.
+func (s *Syncer) SetOnStateVerifiedMatch(fn func(height uint64)) {
+	s.onStateVerifiedMatch = fn
 }
 
 // SetOnStateDerivationResult installs the R63-STATE-TRUST hook invoked when
@@ -2324,6 +2376,11 @@ func (s *Syncer) reportStateRoot(height uint64, matched bool) {
 		// path never reaches here during sync (applyBlock is skipped), so
 		// only genuinely re-executed blocks advance the baseline.
 		s.MarkStateVerified(height)
+		// R119-STATE-TRUST-AUTOHEAL: a genuine matched root is proof the
+		// local state equals the canonical chain at this height.
+		if s.onStateVerifiedMatch != nil {
+			s.onStateVerifiedMatch(height)
+		}
 	}
 	if s.onStateRootResult != nil {
 		s.onStateRootResult(height, matched)
@@ -3238,7 +3295,14 @@ func (s *Syncer) checkSync() {
 			syncLog.Info("checkSync: advancing currentHeight from %d to %d (storeHeight=%d, continuous check)", s.currentHeight, newHeight, storeHeight)
 			s.currentHeight = newHeight
 		} else if storeHeight > 0 && storeHeight < s.currentHeight {
-			continuousTip := s.findContinuousTip()
+			// R117-SYNC-TIP-FASTPATH (2026-12-21): use the block store's
+			// single-transaction continuity scan. The previous helper
+			// (Syncer.findContinuousTip) called GetBlockByHeight once per
+			// height from 1 while checkSync held s.mu — a benign
+			// produce/PutBlock race (currentHeight advanced one tick before
+			// the latest pointer moved) parked the syncer lock for minutes on
+			// a large block store and froze the node.
+			continuousTip := s.blockStore.FindContinuousTip()
 			// R62×R38-SNAP-PIVOT-MARKER: same floor rule as the sync-active
 			// branch above — a stale-head correction must never rewind the
 			// head below state that has been verifiably covered.
@@ -3247,7 +3311,16 @@ func (s *Syncer) checkSync() {
 					continuousTip, floor)
 				continuousTip = floor
 			}
-			if continuousTip < s.currentHeight {
+			if continuousTip >= s.currentHeight {
+				// R117-SYNC-TIP-FASTPATH: the lag was only the latest pointer
+				// — the block at currentHeight is present and continuous in
+				// the store. Re-anchor the pointer so later ticks see
+				// storeHeight == currentHeight instead of re-entering this
+				// branch every tick.
+				if blk, err := s.blockStore.GetBlockByHeight(s.currentHeight); err == nil && blk != nil {
+					s.blockStore.SetLatestBlock(blk)
+				}
+			} else if continuousTip < s.currentHeight {
 				syncLog.Warn("checkSync: currentHeight %d > continuousTip %d, resetting", s.currentHeight, continuousTip)
 				s.currentHeight = continuousTip
 				if blk, err := s.blockStore.GetBlockByHeight(continuousTip); err == nil {
@@ -3703,15 +3776,86 @@ func (s *Syncer) findForkRollbackPoint(forkHeight uint64) uint64 {
 	return forkHeight
 }
 
-func (s *Syncer) findContinuousTip() uint64 {
-	tip := uint64(0)
-	for h := uint64(1); h <= s.currentHeight; h++ {
-		if _, err := s.blockStore.GetBlockByHeight(h); err != nil {
-			break
-		}
-		tip = h
+// tryAcceptSelfSameHeightFork implements the R117-SELF-FORK-HEAL branch for a
+// same-height conflict (PutBlockWithIndex returned ErrBlockConflict): when the
+// block already stored at the conflicting height was produced by this node's
+// own validator and the incoming competing block carries a valid proposer
+// signature, roll back the own unfinalized block and let the syncer re-import
+// the canonical branch from peers. Returns true when the rollback was performed.
+func (s *Syncer) tryAcceptSelfSameHeightFork(conflictBlk *encoding.Block, conflictHash types.Hash) bool {
+	if s == nil || s.blockStore == nil || conflictBlk == nil || conflictBlk.Header == nil {
+		return false
 	}
-	return tip
+	height := conflictBlk.Header.Height
+	if height == 0 {
+		return false
+	}
+	s.mu.RLock()
+	own := s.validatorAddress
+	s.mu.RUnlock()
+	if own == (types.Address{}) {
+		return false
+	}
+	ourBlock, err := s.blockStore.GetBlockByHeight(height)
+	if err != nil || ourBlock == nil || ourBlock.Header == nil {
+		return false
+	}
+	if ourBlock.Header.ProposerAddr != own {
+		return false
+	}
+	ourHash := block.ComputeBlockHash(ourBlock.Header)
+	if ourHash == conflictHash {
+		return false
+	}
+	if s.blockValidator != nil {
+		if sigErr := s.blockValidator.ValidateSignature(conflictBlk.Header); sigErr != nil {
+			syncLog.Warn("R117-SELF-FORK-HEAL: rejecting unsigned/unverifiable competing block at %d: %v", height, sigErr)
+			return false
+		}
+	}
+	s.mu.RLock()
+	alreadyAccepted := s.forkAccepted[height]
+	s.mu.RUnlock()
+	if alreadyAccepted {
+		return false
+	}
+	if s.forkRollbackExhausted(height) {
+		return false
+	}
+	if blocked, floor := s.rollbackBelowFinality(height); blocked {
+		syncLog.Error("R117-SELF-FORK-HEAL refused at height %d: below finality floor (slot %d)", height, floor)
+		s.mu.Lock()
+		s.forkRefusedFinality[height] = true
+		s.mu.Unlock()
+		return false
+	}
+	deleted, derr := s.blockStore.DeleteBlocksFromHeight(height)
+	if derr != nil {
+		syncLog.Error("R117-SELF-FORK-HEAL: DeleteBlocksFromHeight(%d) failed: %v", height, derr)
+		return false
+	}
+	s.mu.Lock()
+	s.pendingBlocks = make(map[types.Hash]*pendingBlockEntry)
+	s.currentHeight = height - 1
+	atomic.StoreInt32(&s.syncActive, 1)
+	s.syncing = true
+	s.forkAccepted[height] = true
+	s.forkAbandonedHash[height] = ourHash
+	s.forkRecoveryAttempts = make(map[uint64]int)
+	s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
+	if conflictBlk.Header.Height > s.highestKnown {
+		s.highestKnown = conflictBlk.Header.Height
+	}
+	requestEnd := s.highestKnown
+	s.mu.Unlock()
+	s.noteStateRolledBackTo(height)
+	if s.onForkRollback != nil {
+		s.onForkRollback(height)
+	}
+	syncLog.Warn("R117-SELF-FORK-HEAL at height %d: local block %x (own validator %x) replaced by competing signed block %x — deleted %d blocks, re-syncing from %d",
+		height, ourHash[:8], own[:8], conflictHash[:8], deleted, height)
+	s.requestBlocksFromBestPeer(height, requestEnd)
+	return true
 }
 
 func (s *Syncer) requestMissingBlocks() {
@@ -4044,6 +4188,29 @@ func (s *Syncer) NotifyIncomingBlock(height uint64) {
 	}
 }
 
+// clearSyncFlagIfCaughtUpLocked drops the transient syncing flags as soon as
+// the local head reaches the highest known peer height.
+//
+// R118-SYNC-CLEAR (2026-12-21): NotifyIncomingBlock sets syncing/syncActive
+// the moment a peer announces a block, and previously those flags were only
+// cleared by the 5-second checkSync tick. A node that imported the previous
+// slot's block within milliseconds therefore still reported
+// IsSyncing()==true for up to 5 seconds — long enough to miss the very slot
+// it was elected to produce (a measured cause of skipped slots on mainnet).
+// Clearing on catch-up mirrors Ethereum's head update: once the local head
+// is at the known network head there is nothing to sync. A real sync (gap
+// still open), a snap sync in progress, or peers with no known height yet
+// (highestKnown == 0) keep the flags untouched. Caller holds s.mu.
+func (s *Syncer) clearSyncFlagIfCaughtUpLocked() {
+	if s.highestKnown == 0 || s.currentHeight < s.highestKnown || s.snapSyncing {
+		return
+	}
+	if s.syncing || atomic.LoadInt32(&s.syncActive) == 1 {
+		s.syncing = false
+		atomic.StoreInt32(&s.syncActive, 0)
+	}
+}
+
 // UpdateCurrentHeight updates the current synced height (called by block producer)
 func (s *Syncer) UpdateCurrentHeight(height uint64) {
 	s.mu.Lock()
@@ -4052,6 +4219,9 @@ func (s *Syncer) UpdateCurrentHeight(height uint64) {
 	if height > s.currentHeight {
 		s.currentHeight = height
 	}
+	// R118-SYNC-CLEAR: a locally produced block can also close the transient
+	// gap; clear the syncing flags at once instead of waiting for checkSync.
+	s.clearSyncFlagIfCaughtUpLocked()
 }
 
 // IsSyncing returns whether the syncer is currently syncing.
@@ -4628,17 +4798,19 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	if s.snapSyncing {
 		return
 	}
+	// Audit 2026-12-17: the snap pivot header must come from the canonical
+	// block store. Header-first skeleton headers are not execution-validated
+	// and skipping heights means their parent hash cannot be checked, so a
+	// peer-supplied skeleton header could poison the imported state root.
+	blk, err := s.blockStore.GetBlockByHeight(targetBlock)
+	if err != nil || blk == nil || blk.Header == nil {
+		syncLog.Warn("startSnapSyncLocked: snap target block %d not in canonical store — refusing unverified pivot header (err=%v)", targetBlock, err)
+		return
+	}
 	s.snapSyncing = true
 	s.snapTargetBlock = targetBlock
 	// R12-NODE-002: Store header for state root verification after import.
-	if blk, err := s.blockStore.GetBlockByHeight(targetBlock); err == nil && blk != nil && blk.Header != nil {
-		s.snapTargetHeader = blk.Header
-	} else if hdr, ok := s.skeletonHeaders[targetBlock]; ok && hdr != nil {
-		// ETHEREUM-PARITY SYNC (2026-08-13): the header-first skeleton may
-		// already hold the pivot header even when the full block has not been
-		// downloaded yet — use it so the post-import state-root check applies.
-		s.snapTargetHeader = hdr
-	}
+	s.snapTargetHeader = blk.Header
 	s.snapAccounts = make(map[types.Address][]byte)
 	s.snapAccountCh = make(chan struct{}, 1)
 	// AUDIT-FULL IN-05: new snap session — forget the previous server pin.
@@ -4911,10 +5083,9 @@ func (s *Syncer) completeSnapSync() {
 			if blk, err := s.blockStore.GetBlockByHeight(s.snapTargetBlock); err == nil && blk != nil && blk.Header != nil {
 				s.snapTargetHeader = blk.Header
 				syncLog.Info("R62-SNAP-ADVANCE: backfilled snapTargetHeader from blockStore at %d (was nil at snap start)", s.snapTargetBlock)
-			} else if hdr, ok := s.skeletonHeaders[s.snapTargetBlock]; ok && hdr != nil {
-				s.snapTargetHeader = hdr
-				syncLog.Info("R62-SNAP-ADVANCE: backfilled snapTargetHeader from skeletonHeaders at %d (was nil at snap start)", s.snapTargetBlock)
 			}
+			// Audit 2026-12-17: never backfill the pivot header from
+			// skeletonHeaders — those headers are not execution-validated.
 		}
 	}
 	// R111B-SNAP-FAIL-CLOSED (2026-10-18): the pivot header is REQUIRED to verify
@@ -4953,6 +5124,29 @@ func (s *Syncer) completeSnapSync() {
 		return
 	}
 	// every block instead of trusting downloaded state.
+	// Audit 2026-12-17: fail closed when no block validator is available —
+	// state-root verification must never be skipped silently.
+	if s.snapTargetHeader != nil && s.blockValidator == nil {
+		syncLog.Error("R111B-SNAP-FAIL-CLOSED: snap session finished without a block validator (target=%d) — state root CANNOT be verified; discarding imported state and forcing full sync",
+			s.snapTargetBlock)
+		if s.stateDB != nil {
+			if err := s.stateDB.ClearSnapImport(); err != nil {
+				syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+			}
+		}
+		s.snapSyncing = false
+		s.snapSyncCompleted = false
+		s.snapAccounts = nil
+		s.snapCodeWanted = nil
+		s.snapStorageWanted = nil
+		s.snapDataPhase = false
+		s.snapDataBytes = 0
+		s.snapServerChosen = false
+		s.snapServerPeer = ""
+		s.SetFullSyncMode(true)
+		s.mu.Unlock()
+		return
+	}
 	if s.blockValidator != nil && s.snapTargetHeader != nil {
 		// Audit 2026-12-15: verify the REBUILT trie root over the durable
 		// accounts, not stateDB.Root() — ImportAccount only writes raw DB
@@ -5564,12 +5758,21 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 		step = 1
 	}
 
+	// Audit 2026-12-17: fail closed when no block validator is configured.
+	// Accepting skeleton headers without consensus checks let a peer poison the
+	// snap-sync pivot state root.
+	if s.blockValidator == nil {
+		syncLog.Warn("HandleHeaderResponse: block validator unavailable — rejecting skeleton headers (reqID=%d)", resp.RequestID)
+		return
+	}
+
 	toHeight := pending.toHeight
 	if toHeight == 0 {
 		toHeight = pending.fromHeight + skeletonHeadersPerReq - 1
 	}
 	var prevHash types.Hash
 	var prevHeight uint64
+	var prevHeader *encoding.BlockHeader
 	imported := 0
 	for i, raw := range resp.Headers {
 		hdr, err := encoding.UnmarshalBlockHeader(raw)
@@ -5586,18 +5789,17 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 				hdr.Height, pending.fromHeight, toHeight, resp.RequestID)
 			break
 		}
-		if s.blockValidator != nil {
-			if sigErr := s.blockValidator.ValidateSignature(hdr); sigErr != nil {
-				syncLog.Warn("HandleHeaderResponse: rejecting header %d with invalid proposer signature (reqID=%d): %v",
-					hdr.Height, resp.RequestID, sigErr)
-				break
-			}
-			if eligErr := s.blockValidator.ValidateProposerEligibility(hdr); eligErr != nil {
-				syncLog.Warn("HandleHeaderResponse: rejecting header %d with ineligible proposer (reqID=%d): %v",
-					hdr.Height, resp.RequestID, eligErr)
-				break
-			}
+		if sigErr := s.blockValidator.ValidateSignature(hdr); sigErr != nil {
+			syncLog.Warn("HandleHeaderResponse: rejecting header %d with invalid proposer signature (reqID=%d): %v",
+				hdr.Height, resp.RequestID, sigErr)
+			break
 		}
+		if eligErr := s.blockValidator.ValidateProposerEligibility(hdr); eligErr != nil {
+			syncLog.Warn("HandleHeaderResponse: rejecting header %d with ineligible proposer (reqID=%d): %v",
+				hdr.Height, resp.RequestID, eligErr)
+			break
+		}
+		var parentHeader *encoding.BlockHeader
 		if i > 0 {
 			if hdr.Height != prevHeight+step {
 				syncLog.Warn("HandleHeaderResponse: height discontinuity at %d (expected %d, reqID=%d)", hdr.Height, prevHeight+step, resp.RequestID)
@@ -5608,6 +5810,7 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 				syncLog.Warn("HandleHeaderResponse: parent hash mismatch at height %d (reqID=%d) — peer served an inconsistent chain", hdr.Height, resp.RequestID)
 				break
 			}
+			parentHeader = prevHeader
 		} else {
 			// Audit 2026-12-15: anchor the first header of every response to
 			// the canonical block at height-1 we already hold (fail-closed when
@@ -5626,9 +5829,16 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 					hdr.Height, hdr.ParentHash[:8], want[:8], resp.RequestID)
 				break
 			}
+			parentHeader = prevBlk.Header
+		}
+		if valErr := s.blockValidator.ValidateSkeletonHeader(hdr, parentHeader); valErr != nil {
+			syncLog.Warn("HandleHeaderResponse: rejecting header %d (reqID=%d): %v",
+				hdr.Height, resp.RequestID, valErr)
+			break
 		}
 		prevHash = block.ComputeBlockHash(hdr)
 		prevHeight = hdr.Height
+		prevHeader = hdr
 
 		s.mu.Lock()
 		if _, exists := s.skeletonHeaders[hdr.Height]; !exists {
@@ -6836,7 +7046,13 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 	s.stateVerifiedHeight = toHeight
 	cb := s.onStateDBVerified
 	sr := s.onStateRootResult
+	svm := s.onStateVerifiedMatch
 	s.mu.Unlock()
+	// R119-STATE-TRUST-AUTOHEAL: the rebuild's final computed root matched
+	// the canonical header root — genuine proof, clear any hard break.
+	if svm != nil {
+		svm(toHeight)
+	}
 	// R119-REBUILD-TRUST (2026-10-20): the per-block state-root feed
 	// (reportStateRoot) is bypassed during rebuildRange by design
 	// (skipStateRootValidation=true), so Node.recordStateRootMatch — the

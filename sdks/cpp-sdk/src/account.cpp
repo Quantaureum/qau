@@ -43,37 +43,31 @@ std::vector<uint8_t> Signature::toBytes() const {
     return bytes;
 }
 
+namespace {
+
+const char* kSecp256k1NotSupported =
+    "secp256k1 accounts and signing are not supported: Quantaureum requires "
+    "Dilithium3 keys (address = last 20 bytes of SHA3-256 over the 1952-byte "
+    "public key), so secp256k1 addresses and signatures are unspendable. Use "
+    "the canonical Go SDK or a Dilithium3-capable signer";
+
+}  // namespace
+
 Account Account::create() {
-    Account account;
-
-    // Generate cryptographically secure random private key
-    auto randomBytes = utils::SecureRandom::generateBytes<32>();
-    account.privateKey_.fromArray(randomBytes);
-
-    // Lock memory to prevent swapping to disk
-    account.privateKey_.lock();
-
-    account.derivePublicKeyAndAddress();
-    return account;
+    // Fail-closed: this SDK only implements secp256k1, which Quantaureum does
+    // not accept. Returning a secp256k1 account would hand out an address the
+    // node can never spend from.
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Account Account::fromPrivateKey(const std::array<uint8_t, 32>& privateKey) {
-    Account account;
-    account.privateKey_.fromArray(privateKey);
-    account.privateKey_.lock();
-    account.derivePublicKeyAndAddress();
-    return account;
+    (void)privateKey;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Account Account::fromPrivateKeyHex(const std::string& hex) {
-    auto bytes = Hex::toBytes(hex);
-    if (bytes.size() != 32) {
-        throw std::invalid_argument("Invalid private key length: expected 32 bytes");
-    }
-
-    std::array<uint8_t, 32> privateKey;
-    std::copy(bytes.begin(), bytes.end(), privateKey.begin());
-    return fromPrivateKey(privateKey);
+    (void)hex;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Account Account::fromMnemonic(const std::string& mnemonic, const std::string& path) {
@@ -88,16 +82,15 @@ Account Account::fromMnemonic(const std::string& mnemonic, const std::string& pa
     //
     // To use a mnemonic with Quantaureum, derive the Dilithium3 key with the
     // canonical Go implementation (the go-sdk accounts package or the node's
-    // mnemonic2key tool), then import the resulting key with
-    // Account::fromPrivateKeyHex.
+    // mnemonic2key tool) and sign with a Dilithium3-capable signer; this SDK
+    // cannot import secp256k1 keys because they are unspendable on-chain.
     (void)mnemonic;
     (void)path;
     throw std::runtime_error(
         "Mnemonic derivation is not supported: the canonical Quantaureum "
         "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
         "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
-        "the key with the canonical Go SDK or the node's mnemonic2key tool, "
-        "then import it with Account::fromPrivateKeyHex");
+        "the key with the canonical Go SDK or the node's mnemonic2key tool");
 }
 
 std::string Account::generateMnemonic(int words) {
@@ -156,119 +149,36 @@ void Account::derivePublicKeyAndAddress() {
 }
 
 Signature Account::signMessage(const std::string& message) const {
-    // Quantaureum signed message format (consistent with Go SDK signing.go)
-    std::string prefix = "\x19Quantaureum Signed Message:\n" + std::to_string(message.length());
-    std::vector<uint8_t> data(prefix.begin(), prefix.end());
-    data.insert(data.end(), message.begin(), message.end());
-
-    Hash hash = Keccak256::hash(data);
-    return signHash(hash);
+    (void)message;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Signature Account::signMessage(const std::vector<uint8_t>& message) const {
-    // Quantaureum signed message format (consistent with Go SDK signing.go)
-    std::string prefix = "\x19Quantaureum Signed Message:\n" + std::to_string(message.size());
-    std::vector<uint8_t> data(prefix.begin(), prefix.end());
-    data.insert(data.end(), message.begin(), message.end());
-
-    Hash hash = Keccak256::hash(data);
-    return signHash(hash);
+    (void)message;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Signature Account::signHash(const Hash& hash) const {
-    // audit-fix CPP-CRIT-4: Use real ECDSA signing via crypto::ECDSA::sign()
-    // instead of hashing hash+privateKey to produce a fake "signature".
-    // The old code created a deterministic hash-based signature that:
-    //   1. Could NOT be verified by any ECDSA verifier
-    //   2. Provided ZERO cryptographic security (anyone who knows the public
-    //      key and message could compute the same "signature")
-    //   3. Was completely incompatible with the Quantaureum blockchain
-    auto hashBytes = hash.toBytes();
-    std::array<uint8_t, 32> hashArray;
-    std::copy(hashBytes.begin(), hashBytes.end(), hashArray.begin());
-
-    auto privateKeyArray = privateKey_.toArray();
-    auto [r, s, v] = crypto::ECDSA::sign(hashArray, privateKeyArray);
-
-    Signature sig;
-    std::copy(r.begin(), r.end(), sig.r.begin());
-    std::copy(s.begin(), s.end(), sig.s.begin());
-    sig.v = v + 27; // Convert recovery ID to Ethereum convention
-
-    return sig;
+    (void)hash;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 SignedTransaction Account::signTransaction(const TransactionRequest& tx, uint64_t chainId) const {
-    SignedTransaction signed_tx;
-
-    signed_tx.nonce = tx.getNonce().value_or(0);
-    signed_tx.gasPrice = tx.getGasPrice().value_or(Uint256::zero());
-    signed_tx.gasLimit = tx.getGas().value_or(Uint256(21000));
-    signed_tx.to = tx.getTo();
-    signed_tx.value = tx.getValue().value_or(Uint256::zero());
-    signed_tx.data = tx.getData().value_or(std::vector<uint8_t>{});
-    signed_tx.chainId = chainId;
-
-    // Create transaction hash for signing (simplified)
-    std::vector<uint8_t> txData;
-    auto nonceBytes = Uint256(signed_tx.nonce).toBytes();
-    txData.insert(txData.end(), nonceBytes.begin(), nonceBytes.end());
-    auto gasPriceBytes = signed_tx.gasPrice.toBytes();
-    txData.insert(txData.end(), gasPriceBytes.begin(), gasPriceBytes.end());
-    auto gasLimitBytes = signed_tx.gasLimit.toBytes();
-    txData.insert(txData.end(), gasLimitBytes.begin(), gasLimitBytes.end());
-
-    if (signed_tx.to) {
-        auto toBytes = signed_tx.to->toBytes();
-        txData.insert(txData.end(), toBytes.begin(), toBytes.end());
-    }
-
-    auto valueBytes = signed_tx.value.toBytes();
-    txData.insert(txData.end(), valueBytes.begin(), valueBytes.end());
-    txData.insert(txData.end(), signed_tx.data.begin(), signed_tx.data.end());
-
-    // EIP-155: include chainId in hash
-    auto chainIdBytes = Uint256(chainId).toBytes();
-    txData.insert(txData.end(), chainIdBytes.begin(), chainIdBytes.end());
-
-    Hash txHash = Keccak256::hash(txData);
-    Signature sig = signHash(txHash);
-
-    signed_tx.r = sig.r;
-    signed_tx.s = sig.s;
-    signed_tx.v = static_cast<uint8_t>(chainId * 2 + 35 + (sig.v - 27));
-
-    return signed_tx;
+    (void)tx;
+    (void)chainId;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Address Account::recoverAddress(const std::string& message, const Signature& sig) {
-    // Simplified: In production, use ECDSA recovery
-    // For now, return a deterministic address based on signature
-    std::vector<uint8_t> data;
-    data.insert(data.end(), sig.r.begin(), sig.r.end());
-    data.insert(data.end(), sig.s.begin(), sig.s.end());
-    data.push_back(sig.v);
-
-    Hash hash = Keccak256::hash(data);
-    auto hashBytes = hash.toBytes();
-    std::array<uint8_t, 20> addressBytes;
-    std::copy(hashBytes.begin() + 12, hashBytes.end(), addressBytes.begin());
-    return Address::fromBytes(addressBytes);
+    (void)message;
+    (void)sig;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Address Account::recoverAddressFromHash(const Hash& hash, const Signature& sig) {
-    // Simplified implementation
-    std::vector<uint8_t> data;
-    auto hashBytes = hash.toBytes();
-    data.insert(data.end(), hashBytes.begin(), hashBytes.end());
-    data.insert(data.end(), sig.r.begin(), sig.r.end());
-    data.insert(data.end(), sig.s.begin(), sig.s.end());
-
-    Hash recoveryHash = Keccak256::hash(data);
-    auto recoveryBytes = recoveryHash.toBytes();
-    std::array<uint8_t, 20> addressBytes;
-    std::copy(recoveryBytes.begin() + 12, recoveryBytes.end(), addressBytes.begin());
-    return Address::fromBytes(addressBytes);
+    (void)hash;
+    (void)sig;
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 } // namespace quantaureum

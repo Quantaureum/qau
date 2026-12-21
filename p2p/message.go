@@ -236,7 +236,11 @@ const (
 
 // Message header size and limits
 const (
-	MsgHeaderSize         = 9                // 1 byte flags+type + 4 bytes length + 4 bytes checksum
+	// Header layout: flags+type (1) + length (4) + sender timestamp millis (8)
+	// + checksum (4). The sender timestamp is authenticated by transport
+	// encryption and bound to the payload by the checksum, so replay freshness
+	// uses sender time instead of a locally synthesized decode time.
+	MsgHeaderSize         = 17               // 1 byte flags+type + 4 bytes length + 8 bytes timestamp + 4 bytes checksum
 	MaxMsgSize            = 10 * 1024 * 1024 // 10 MB max message size
 	MaxBatchMessages      = 1000             // Maximum sub-messages in a batch
 	MaxBlockRequestHashes = 256              // Maximum hashes in a block request
@@ -812,10 +816,14 @@ func EncodeMessage(msgType uint8, payload []byte) ([]byte, error) {
 		return nil, fmt.Errorf("compression failed: %w", err)
 	}
 
-	// Calculate checksum (simple CRC32) on the processed payload
-	checksum := crc32Checksum(processedPayload)
+	// Encode the sender timestamp into the header and bind it to the payload
+	// through the checksum so it cannot be altered independently.
+	timestamp := time.Now().UnixNano() // #nosec G115 -- wall-clock nanoseconds fit in int64
+	tsBytes := make([]byte, 8)
+	binary.BigEndian.PutUint64(tsBytes, uint64(timestamp))
+	checksum := crc32ChecksumWithPrefix(tsBytes, processedPayload)
 
-	// Build message: flags+type (1) + length (4) + checksum (4) + payload
+	// Build message: flags+type (1) + length (4) + timestamp (8) + checksum (4) + payload
 	msg := make([]byte, MsgHeaderSize+len(processedPayload))
 
 	// Set flags and type (compress flag in highest bit)
@@ -826,7 +834,8 @@ func EncodeMessage(msgType uint8, payload []byte) ([]byte, error) {
 	msg[0] = msgTypeWithFlags
 
 	binary.BigEndian.PutUint32(msg[1:5], uint32(len(processedPayload))) // #nosec G115 -- safe conversion: value range verified or bit-shift extraction
-	binary.BigEndian.PutUint32(msg[5:9], checksum)
+	copy(msg[5:13], tsBytes)
+	binary.BigEndian.PutUint32(msg[13:17], checksum)
 	copy(msg[MsgHeaderSize:], processedPayload)
 
 	return msg, nil
@@ -844,7 +853,8 @@ func DecodeMessage(data []byte) (*Message, error) {
 	isCompressed := (msgTypeWithFlags & MsgFlagCompressed) != 0
 
 	length := binary.BigEndian.Uint32(data[1:5])
-	checksum := binary.BigEndian.Uint32(data[5:9])
+	tsNanos := int64(binary.BigEndian.Uint64(data[5:13])) // #nosec G115 -- unix nanoseconds fit in int64
+	checksum := binary.BigEndian.Uint32(data[13:17])
 
 	if length > MaxMsgSize {
 		return nil, ErrMsgTooLarge
@@ -854,10 +864,14 @@ func DecodeMessage(data []byte) (*Message, error) {
 		return nil, ErrMalformedMessage
 	}
 
+	if tsNanos <= 0 {
+		return nil, ErrMalformedMessage
+	}
+
 	processedPayload := data[MsgHeaderSize : MsgHeaderSize+length]
 
-	// Verify checksum on processed payload
-	if crc32Checksum(processedPayload) != checksum {
+	// Verify checksum over the sender timestamp and processed payload
+	if crc32ChecksumWithPrefix(data[5:13], processedPayload) != checksum {
 		return nil, ErrInvalidChecksum
 	}
 
@@ -870,7 +884,7 @@ func DecodeMessage(data []byte) (*Message, error) {
 	return &Message{
 		Type:      msgType,
 		Payload:   payload,
-		Timestamp: time.Now(),
+		Timestamp: time.Unix(0, tsNanos),
 	}, nil
 }
 
@@ -885,8 +899,14 @@ func DecodeMessage(data []byte) (*Message, error) {
 // If a shared secret is available from the connection, consider replacing this
 // with HMAC-SHA256 for defense-in-depth.
 func crc32Checksum(data []byte) uint32 {
+	return crc32ChecksumWithPrefix(nil, data)
+}
+
+// crc32ChecksumWithPrefix computes the same CRC32 over prefix||data without
+// allocating a combined slice.
+func crc32ChecksumWithPrefix(prefix, data []byte) uint32 {
 	var crc uint32 = 0xFFFFFFFF
-	for _, b := range data {
+	update := func(b byte) {
 		crc ^= uint32(b)
 		for i := 0; i < 8; i++ {
 			if crc&1 != 0 {
@@ -895,6 +915,12 @@ func crc32Checksum(data []byte) uint32 {
 				crc >>= 1
 			}
 		}
+	}
+	for _, b := range prefix {
+		update(b)
+	}
+	for _, b := range data {
+		update(b)
 	}
 	return ^crc
 }

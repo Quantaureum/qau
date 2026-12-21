@@ -976,13 +976,48 @@ func (q *QPOS) shiftValidatorIndexedStateLocked(removedIdx int) {
 		}
 		q.slashedValidators = next
 	}
+	// Stored per-slot attestations are resolved against the live, index-
+	// addressed validators slice in tryUpdateFinality. Rewrite their
+	// ValidatorIndex: drop the removed validator's votes and decrement every
+	// index above removedIdx. Without this, a stale index is attributed to
+	// whichever validator shifted into that position. Run this BEFORE
+	// re-keying validatorAttestations because both maps can share the same
+	// *Attestation pointers — filtering must see the pre-shift indices.
+	if len(q.attestations) > 0 {
+		for slot, list := range q.attestations {
+			filtered := list[:0]
+			for _, att := range list {
+				if att == nil {
+					continue
+				}
+				switch {
+				case att.ValidatorIndex == removedIdx:
+					continue
+				case att.ValidatorIndex > removedIdx:
+					att.ValidatorIndex--
+				}
+				filtered = append(filtered, att)
+			}
+			q.attestations[slot] = filtered
+		}
+	}
 	if len(q.validatorAttestations) > 0 {
 		next := make(map[int]map[uint64]*Attestation, len(q.validatorAttestations))
 		for idx, slots := range q.validatorAttestations {
 			switch {
 			case idx < removedIdx:
+				for _, att := range slots {
+					if att != nil {
+						att.ValidatorIndex = idx
+					}
+				}
 				next[idx] = slots
 			case idx > removedIdx:
+				for _, att := range slots {
+					if att != nil {
+						att.ValidatorIndex = idx - 1
+					}
+				}
 				next[idx-1] = slots
 			}
 		}

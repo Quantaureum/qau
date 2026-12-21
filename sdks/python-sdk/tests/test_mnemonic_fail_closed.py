@@ -54,7 +54,7 @@ class TestMnemonicFailClosed:
         message = str(excinfo.value)
         assert "Dilithium3" in message
         assert "m/44'/1668'/0'/0/0" in message
-        assert "Wallet.from_private_key" in message
+        assert "Go SDK" in message
 
     def test_error_does_not_leak_mnemonic(self) -> None:
         with pytest.raises(ValidationError) as excinfo:
@@ -82,8 +82,9 @@ class TestMnemonicSurfaceArea:
             phrase = Wallet.generate_mnemonic(strength)
             assert len(phrase.split()) == words
 
-    def test_wallet_from_private_key_unaffected(self) -> None:
-        # Regular key-based wallet creation keeps working.
-        wallet = Wallet.from_private_key("0x" + "11" * 32)
-        assert wallet.address.startswith("0x")
-        assert len(wallet.address) == 42
+    def test_from_private_key_fail_closed(self) -> None:
+        # Importing a secp256k1 private key would also produce an unspendable
+        # address, so it is fail-closed as well.
+        with pytest.raises(ValidationError) as excinfo:
+            Wallet.from_private_key("0x" + "11" * 32)
+        assert "not supported" in str(excinfo.value)

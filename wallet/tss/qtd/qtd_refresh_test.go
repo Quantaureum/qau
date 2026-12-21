@@ -2,6 +2,7 @@
 package qtd
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -422,7 +423,7 @@ func TestRefreshAndReshare_Combined(t *testing.T) {
 	}
 }
 
-func TestCombineSubShareForParticipant(t *testing.T) {
+func TestCombineSubShareForParticipantRejectsUnverifiableContributions(t *testing.T) {
 	publicKey, shares, err := GenerateDKGSharesShamir(2, 3)
 	if err != nil {
 		t.Fatalf("Shamir DKG failed: %v", err)
@@ -444,17 +445,72 @@ func TestCombineSubShareForParticipant(t *testing.T) {
 	}
 
 	reshared, err := CombineSubShareForParticipant(contributions, 4, 2, oldIDs, publicKey)
+	if !errors.Is(err, ErrUnverifiableReshare) {
+		t.Fatalf("CombineSubShareForParticipant error = %v, want %v", err, ErrUnverifiableReshare)
+	}
+	if reshared != nil {
+		t.Fatal("CombineSubShareForParticipant returned a share for unverifiable contributions")
+	}
+}
+
+func TestCombineSubSharesRejectsTamperedContribution(t *testing.T) {
+	publicKey, shares, err := GenerateDKGSharesShamir(2, 3)
 	if err != nil {
-		t.Fatalf("CombineSubShareForParticipant failed: %v", err)
+		t.Fatalf("Shamir DKG failed: %v", err)
 	}
-	if reshared.ParticipantID != 4 {
-		t.Fatalf("reshared participant ID = %d, want 4", reshared.ParticipantID)
+
+	oldIDs := []int{1, 2, 3}
+	newIDs := []int{1, 2, 3, 4}
+	allSubShares := make([][]*SubShare, 0, len(shares))
+	for _, share := range shares {
+		batch, err := GenerateSubShares(share.ParticipantID, share, newIDs, 2)
+		if err != nil {
+			t.Fatalf("GenerateSubShares failed for %d: %v", share.ParticipantID, err)
+		}
+		allSubShares = append(allSubShares, batch)
 	}
-	if len(reshared.S1ShareBytes) == 0 || len(reshared.S2ShareBytes) == 0 || len(reshared.T0ShareBytes) == 0 {
-		t.Fatal("reshared share contains an empty component")
+
+	// Corrupt the first dealer's contribution for the extra evaluation point
+	// (participant 4). With threshold 2 the polynomial through participants
+	// 1 and 2 predicts the value at 4, so the tampering must be rejected.
+	var tampered *SubShare
+	for _, contribution := range allSubShares[0] {
+		if contribution.ToParticipant == 4 {
+			tampered = contribution
+			break
+		}
 	}
-	if len(reshared.Rho) != len(publicKey.Rho) || len(reshared.T1Bytes) != len(publicKey.T1) {
-		t.Fatal("reshared share does not retain public-key metadata")
+	if tampered == nil {
+		t.Fatal("missing contribution for participant 4")
+	}
+	tampered.S1SubShare[0] ^= 0x01
+
+	if _, err := CombineSubShares(allSubShares, newIDs, 2, oldIDs, publicKey); !errors.Is(err, ErrInvalidShare) {
+		t.Fatalf("CombineSubShares error = %v, want %v", err, ErrInvalidShare)
+	}
+}
+
+func TestAddParticipantPreservesGroupSecret(t *testing.T) {
+	publicKey, shares, err := GenerateDKGSharesShamir(2, 3)
+	if err != nil {
+		t.Fatalf("Shamir DKG failed: %v", err)
+	}
+
+	newShares, err := AddParticipant(shares, 4, 2, publicKey)
+	if err != nil {
+		t.Fatalf("AddParticipant failed: %v", err)
+	}
+
+	oldS1, oldS2, oldT0, err := shamirSecretAtZero(shares)
+	if err != nil {
+		t.Fatalf("old secret reconstruction failed: %v", err)
+	}
+	newS1, newS2, newT0, err := shamirSecretAtZero(newShares)
+	if err != nil {
+		t.Fatalf("new secret reconstruction failed: %v", err)
+	}
+	if !polyVecEqual(oldS1, newS1) || !polyVecEqual(oldS2, newS2) || !polyVecEqual(oldT0, newT0) {
+		t.Fatal("AddParticipant did not preserve the group secret")
 	}
 }
 

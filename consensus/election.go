@@ -512,6 +512,42 @@ func (vs *ValidatorSet) Validators() []*Validator {
 	return result
 }
 
+// ValidatorLivenessEntry is a lightweight projection of a validator used by
+// the R118 proposer-liveness gate and its census resolver. It carries only
+// the fields liveness needs so the per-slot proposer path does not pay the
+// deep-copy cost of Validators()/GetValidatorByIndex (stakes + pubkeys).
+type ValidatorLivenessEntry struct {
+	Address types.Address
+	Active  bool
+}
+
+// LivenessSnapshot returns the live validator list projected to
+// (Address, Active) in live insertion order. The snapshot is a copy made
+// under vs.mu, so callers may retain it without holding the lock.
+func (vs *ValidatorSet) LivenessSnapshot() []ValidatorLivenessEntry {
+	vs.mu.RLock()
+	defer vs.mu.RUnlock()
+	out := make([]ValidatorLivenessEntry, len(vs.validators))
+	for i, v := range vs.validators {
+		if v == nil {
+			continue
+		}
+		out[i] = ValidatorLivenessEntry{Address: v.Address, Active: v.Active}
+	}
+	return out
+}
+
+// ValidatorAddressAt returns the address at live index idx without copying
+// the full validator. Used by the R118 liveness exclusion scan.
+func (vs *ValidatorSet) ValidatorAddressAt(idx int) (types.Address, bool) {
+	vs.mu.RLock()
+	defer vs.mu.RUnlock()
+	if idx < 0 || idx >= len(vs.validators) || vs.validators[idx] == nil {
+		return types.Address{}, false
+	}
+	return vs.validators[idx].Address, true
+}
+
 // TotalStake returns the total stake of all active validators
 func (vs *ValidatorSet) TotalStake() *big.Int {
 	// CON-ELEC-01 FIX: read under the lock (see Validators()); ReduceStake and

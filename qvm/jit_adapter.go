@@ -7,6 +7,7 @@ import (
 	"math/big"
 
 	"github.com/quantaureum/qau/qvm/jit"
+	"github.com/quantaureum/qau/qvm/precompiled"
 )
 
 func wordToJIT(w Word) jit.Word   { return jit.Word(w) }
@@ -343,6 +344,50 @@ func (a *jitEnvAdapter) SetTransientState(addr jit.Address, key, value jit.Hash)
 
 // --- Call operations delegated to the interpreter ---
 
+// tryPrecompiled dispatches a call whose target is a registered precompiled
+// contract, mirroring Interpreter.executePrecompiled. The JIT compiler already
+// consumed the callee gas budget from the parent meter before invoking the
+// adapter, so this helper only reports the gas actually used; on failure the
+// caller must revert its snapshot and report a failed call (success flag 0).
+func (a *jitEnvAdapter) tryPrecompiled(addr Address, input []byte, gas uint64, static bool,
+	caller, origin Address, value *big.Int, kind precompiled.CallKind) (output []byte, gasUsed uint64, executed, failed bool) {
+	if a.env.precompiled == nil {
+		return nil, 0, false, false
+	}
+	addrTypes := typesAddr(addr)
+	if !a.env.precompiled.IsPrecompiled(addrTypes) {
+		return nil, 0, false, false
+	}
+	if static {
+		if pc := a.env.precompiled.Get(addrTypes); pc != nil {
+			if sp, ok := pc.(precompiled.StatefulPrecompiledContract); ok && sp.IsStateful() {
+				// Stateful precompiles are rejected under a static guarantee;
+				// the interpreter refunds the whole forwarded budget.
+				return nil, 0, true, true
+			}
+		}
+	}
+	callerT := typesAddr(caller)
+	originT := typesAddr(origin)
+	var valueT *big.Int
+	if value != nil {
+		valueT = new(big.Int).Set(value)
+	}
+	effKind := kind
+	if static {
+		effKind = precompiled.CallKindStaticCall
+	}
+	out, used, err := executePrecompiledAtomicV2(a.env.precompiled, addrTypes, a.env.stateDB,
+		callerT, originT, valueT, a.env.ctx.Timestamp, a.env.ctx.ChainID, effKind, input, gas)
+	if used > gas {
+		used = gas
+	}
+	if err != nil {
+		return nil, used, true, true
+	}
+	return out, used, true, false
+}
+
 func (a *jitEnvAdapter) Call(caller jit.Address, addr jit.Address, input []byte, gas uint64, value *big.Int) ([]byte, uint64, error) {
 	qCaller := addrFromJIT(caller)
 	qAddr := addrFromJIT(addr)
@@ -387,6 +432,19 @@ func (a *jitEnvAdapter) Call(caller jit.Address, addr jit.Address, input []byte,
 		a.env.stateDB.SetBalance(qAddr, new(big.Int).Add(calleeBalance, value))
 	}
 
+	// Dispatch precompiled contracts (no bytecode lives at those addresses).
+	if out, used, executed, failed := a.tryPrecompiled(qAddr, input, gas, a.env.ctx.ReadOnly,
+		a.env.ctx.Address, a.env.ctx.Origin, value, precompiled.CallKindCall); executed {
+		if failed {
+			a.env.stateDB.RevertToSnapshot(snapshot)
+			a.lastReturnData = nil
+			return nil, used, fmt.Errorf("precompiled contract execution failed")
+		}
+		releaseFrame(a.env.stateDB, snapshot)
+		a.lastReturnData = out
+		return out, used, nil
+	}
+
 	callCtx := &ExecutionContext{
 		Origin:      a.env.ctx.Origin,
 		GasPrice:    a.env.ctx.GasPrice,
@@ -405,6 +463,7 @@ func (a *jitEnvAdapter) Call(caller jit.Address, addr jit.Address, input []byte,
 		Input:       input,
 		Gas:         gas,
 		Depth:       a.env.ctx.Depth + 1,
+		ReadOnly:    a.env.ctx.ReadOnly,
 		ParentEnv:   a.env,
 		// AUDIT H-9: propagate EVMCompatible flag so EVM-translated callees
 		// keep EVM stack semantics in JIT sub-calls, mirroring the
@@ -489,6 +548,19 @@ func (a *jitEnvAdapter) CallCode(caller jit.Address, addr jit.Address, input []b
 		// Intentionally empty: self→self transfer is a no-op.
 	}
 
+	// Dispatch precompiled contracts (no bytecode lives at those addresses).
+	if out, used, executed, failed := a.tryPrecompiled(qAddr, input, gas, a.env.ctx.ReadOnly,
+		a.env.ctx.Address, a.env.ctx.Origin, value, precompiled.CallKindCallCode); executed {
+		if failed {
+			a.env.stateDB.RevertToSnapshot(snapshot)
+			a.lastReturnData = nil
+			return nil, used, fmt.Errorf("precompiled contract execution failed")
+		}
+		releaseFrame(a.env.stateDB, snapshot)
+		a.lastReturnData = out
+		return out, used, nil
+	}
+
 	callCtx := &ExecutionContext{
 		Origin:      a.env.ctx.Origin,
 		GasPrice:    a.env.ctx.GasPrice,
@@ -507,6 +579,7 @@ func (a *jitEnvAdapter) CallCode(caller jit.Address, addr jit.Address, input []b
 		Input:       input,
 		Gas:         gas,
 		Depth:       a.env.ctx.Depth + 1,
+		ReadOnly:    a.env.ctx.ReadOnly,
 		ParentEnv:   a.env,
 		// AUDIT H-9: propagate EVMCompatible (see Call).
 		EVMCompatible: isEVMTranslatedCode(a.env.stateDB.GetCode(qAddr)),
@@ -580,6 +653,7 @@ func (a *jitEnvAdapter) DelegateCall(caller jit.Address, addr jit.Address, input
 		Input:       input,
 		Gas:         gas,
 		Depth:       a.env.ctx.Depth + 1,
+		ReadOnly:    a.env.ctx.ReadOnly,
 		ParentEnv:   a.env,
 		// AUDIT H-9: propagate EVMCompatible (see Call).
 		EVMCompatible: isEVMTranslatedCode(a.env.stateDB.GetCode(qAddr)),
@@ -614,6 +688,21 @@ func (a *jitEnvAdapter) DelegateCall(caller jit.Address, addr jit.Address, input
 	if snapshot < 0 {
 		// R4-08: see the Call guard.
 		return nil, gas, fmt.Errorf("state journal depth exhausted")
+	}
+
+	// Dispatch precompiled contracts (no bytecode lives at those addresses).
+	// DELEGATECALL runs the precompile in the caller's context: caller and
+	// value are inherited from the enclosing frame, matching opDelegateCall.
+	if out, used, executed, failed := a.tryPrecompiled(qAddr, input, gas, a.env.ctx.ReadOnly,
+		a.env.ctx.Caller, a.env.ctx.Origin, a.env.ctx.Value, precompiled.CallKindDelegateCall); executed {
+		if failed {
+			a.env.stateDB.RevertToSnapshot(snapshot)
+			a.lastReturnData = nil
+			return nil, used, fmt.Errorf("precompiled contract execution failed")
+		}
+		releaseFrame(a.env.stateDB, snapshot)
+		a.lastReturnData = out
+		return out, used, nil
 	}
 
 	result := a.interpreter.Execute(callCtx, a.env.stateDB)
@@ -694,6 +783,19 @@ func (a *jitEnvAdapter) StaticCall(caller jit.Address, addr jit.Address, input [
 	if snapshot < 0 {
 		// R4-08: see the Call guard.
 		return nil, gas, fmt.Errorf("state journal depth exhausted")
+	}
+
+	// Dispatch precompiled contracts (no bytecode lives at those addresses).
+	if out, used, executed, failed := a.tryPrecompiled(qAddr, input, gas, true,
+		a.env.ctx.Address, a.env.ctx.Origin, nil, precompiled.CallKindStaticCall); executed {
+		if failed {
+			a.env.stateDB.RevertToSnapshot(snapshot)
+			a.lastReturnData = nil
+			return nil, used, fmt.Errorf("precompiled contract execution failed")
+		}
+		releaseFrame(a.env.stateDB, snapshot)
+		a.lastReturnData = out
+		return out, used, nil
 	}
 
 	result := a.interpreter.Execute(callCtx, a.env.stateDB)
@@ -1064,6 +1166,19 @@ func (a *jitEnvAdapter) AuthCall(caller jit.Address, addr jit.Address, input []b
 		effectiveCaller = *a.env.authorizedAddress
 	}
 
+	// Dispatch precompiled contracts (no bytecode lives at those addresses).
+	if out, used, executed, failed := a.tryPrecompiled(qAddr, input, gas, a.env.ctx.ReadOnly,
+		effectiveCaller, a.env.ctx.Origin, value, precompiled.CallKindCall); executed {
+		if failed {
+			a.env.stateDB.RevertToSnapshot(snapshot)
+			a.lastReturnData = nil
+			return nil, used, fmt.Errorf("precompiled contract execution failed")
+		}
+		releaseFrame(a.env.stateDB, snapshot)
+		a.lastReturnData = out
+		return out, used, nil
+	}
+
 	callCtx := &ExecutionContext{
 		Origin:      a.env.ctx.Origin,
 		GasPrice:    a.env.ctx.GasPrice,
@@ -1082,6 +1197,7 @@ func (a *jitEnvAdapter) AuthCall(caller jit.Address, addr jit.Address, input []b
 		Input:       input,
 		Gas:         gas,
 		Depth:       a.env.ctx.Depth + 1,
+		ReadOnly:    a.env.ctx.ReadOnly,
 		ParentEnv:   a.env,
 		// AUDIT H-9: propagate EVMCompatible (see Call).
 		EVMCompatible: isEVMTranslatedCode(a.env.stateDB.GetCode(qAddr)),

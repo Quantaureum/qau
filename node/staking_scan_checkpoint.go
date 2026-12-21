@@ -239,6 +239,83 @@ func (n *Node) removeStakingScanCheckpoint() {
 	}
 }
 
+// repairStakingScanCheckpointAfterFork truncates the staking scan checkpoint
+// when a fork rollback replaced the block its anchor covered (and everything
+// above it).
+//
+// R121-STAKING-CKPT-FORK (2026-12-21): the checkpoint is anchored to the block
+// hash at LastHeight. A self-produced fork block that R117 heals away leaves a
+// checkpoint anchored to a block that is no longer canonical; every later boot
+// rejected it ("anchor hash no longer matches the canonical chain") and fell
+// back to a full-genesis rescan — 35-56 minutes on slow validator disks during
+// which the node serves no RPC and cannot attest (hit on two validators after
+// the R119 restart). Records for blocks below forkHeight are still canonical
+// (the fork replaced blocks >= forkHeight), so truncating to forkHeight-1 and
+// re-anchoring to the canonical hash at that height preserves them and keeps
+// the next boot fast. If the checkpoint already anchors to the current chain
+// (e.g. a rescan completed while this repair waited for the scan lock), it is
+// left untouched. It runs in its own goroutine from the fork-rollback callback
+// so it never blocks the syncer.
+func (n *Node) repairStakingScanCheckpointAfterFork(forkHeight uint64) {
+	if n == nil || n.blockStore == nil || forkHeight == 0 {
+		return
+	}
+	path := n.stakingScanCheckpointPath()
+	if path == "" {
+		return
+	}
+	n.stakingScanMu.Lock()
+	defer n.stakingScanMu.Unlock()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return // no checkpoint (or unreadable): nothing to repair
+	}
+	var cp stakingScanCheckpoint
+	if err := json.Unmarshal(data, &cp); err != nil || cp.validate() != nil {
+		// Corrupt or incompatible checkpoint: drop it so it cannot fail
+		// validation on every boot.
+		n.removeStakingScanCheckpoint()
+		return
+	}
+	if hash, err := n.blockStore.GetBlockHash(cp.LastHeight); err == nil && hash.String() == cp.LastBlockHash {
+		return // already anchored to the canonical chain
+	}
+	if forkHeight <= 1 || cp.LastHeight < forkHeight {
+		// Nothing below the fork can be salvaged (or the mismatch was not
+		// caused by this fork): remove the unusable checkpoint.
+		n.removeStakingScanCheckpoint()
+		return
+	}
+	newHeight := forkHeight - 1
+	hash, err := n.blockStore.GetBlockHash(newHeight)
+	if err != nil {
+		n.removeStakingScanCheckpoint()
+		return
+	}
+	cp.LastHeight = newHeight
+	cp.LastBlockHash = hash.String()
+	cp.Stakes = stakingRecordsUpTo(cp.Stakes, newHeight)
+	cp.Unstakes = stakingRecordsUpTo(cp.Unstakes, newHeight)
+	cp.Rewards = stakingRecordsUpTo(cp.Rewards, newHeight)
+	out, err := json.Marshal(&cp)
+	if err != nil {
+		n.removeStakingScanCheckpoint()
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0600); err != nil {
+		nodeLog.Warn("Staking scan checkpoint fork repair: write failed: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		nodeLog.Warn("Staking scan checkpoint fork repair: rename failed: %v", err)
+		return
+	}
+	nodeLog.Info("R121-STAKING-CKPT-FORK: truncated staking scan checkpoint to height %d after fork rollback at height %d",
+		newHeight, forkHeight)
+}
+
 // loadValidatedStakingScanCheckpoint loads the persisted checkpoint and
 // accepts it only when the current chain still confirms its coverage: the
 // block at LastHeight must exist and hash to the recorded anchor. Any mismatch

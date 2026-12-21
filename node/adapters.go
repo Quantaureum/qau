@@ -1950,6 +1950,7 @@ func (a *forkRecoveryBackend) RollbackToFork(forkHeight uint64) (int, error) {
 	// truncated store ended up with a head pointing at a deleted block.
 	ancestor, aerr := a.node.blockStore.GetBlockByHeight(forkHeight - 1)
 	if aerr != nil || ancestor == nil || ancestor.Header == nil {
+		nodeLog.Error("ForkRecovery: rollback refused, cannot read target block %d: %v", forkHeight-1, aerr)
 		return 0, fmt.Errorf("cannot read the rollback target block %d: %v", forkHeight-1, aerr)
 	}
 	ancestorHash := block.ComputeBlockHash(ancestor.Header)
@@ -1961,6 +1962,8 @@ func (a *forkRecoveryBackend) RollbackToFork(forkHeight uint64) (int, error) {
 			// the (checkpoint, boundary] band as final and refused rollbacks
 			// that only dropped blocks above the checkpoint.
 			if checkpointSlot, ok := qpos.FinalizedCheckpointSlot(); ok && ancestor.Header.Slot < checkpointSlot {
+				nodeLog.Error("ForkRecovery: rollback refused, finality gate: surviving block %d slot %d below checkpoint slot %d",
+					forkHeight-1, ancestor.Header.Slot, checkpointSlot)
 				return 0, fmt.Errorf("refusing rollback to height %d: the surviving block %d sits below the finality checkpoint (slot %d) — the finalized blocks above it would be deleted",
 					forkHeight, forkHeight-1, checkpointSlot)
 			}
@@ -1988,6 +1991,7 @@ func (a *forkRecoveryBackend) RollbackToFork(forkHeight uint64) (int, error) {
 	// would otherwise target a stale block.
 	if fresh, ferr := a.node.blockStore.GetBlockByHeight(forkHeight - 1); ferr != nil || fresh == nil || fresh.Header == nil || block.ComputeBlockHash(fresh.Header) != ancestorHash {
 		a.node.mu.Unlock()
+		nodeLog.Error("ForkRecovery: rollback refused, target block %d changed concurrently under lock (ferr=%v)", forkHeight-1, ferr)
 		return 0, fmt.Errorf("refusing rollback to height %d: the rollback target block %d changed concurrently", forkHeight, forkHeight-1)
 	}
 	oldHead := a.node.currentBlock
@@ -1999,6 +2003,7 @@ func (a *forkRecoveryBackend) RollbackToFork(forkHeight uint64) (int, error) {
 	// i.e. exactly the three-way mismatch this function now avoids. Refuse.
 	if oldHead != nil && oldHead.Header != nil && ancestor.Header.Height > oldHead.Header.Height {
 		a.node.mu.Unlock()
+		nodeLog.Error("ForkRecovery: rollback refused, head %d is below target %d (not a rollback)", oldHead.Header.Height, forkHeight)
 		return 0, fmt.Errorf("refusing rollback to height %d: the current head is at height %d, so this is not a rollback",
 			forkHeight, oldHead.Header.Height)
 	}
@@ -2013,6 +2018,8 @@ func (a *forkRecoveryBackend) RollbackToFork(forkHeight uint64) (int, error) {
 		hint := &reanchorAncestorHint{slot: ancestor.Header.Slot, hash: ancestorHash}
 		if oldHash != ancestorHash && !a.node.commitHeadSwitchWithHintLocked("forkRecoveryRollback", ancestor, ancestorHash, oldHead, oldHash, a.node.forkChoiceQPOS(), hint) {
 			a.node.mu.Unlock()
+			nodeLog.Error("ForkRecovery: rollback refused, fork choice vetoed head switch from %d to %d (finality floor or unbounded abandoned range)",
+				oldHead.Header.Height, forkHeight-1)
 			return 0, fmt.Errorf("refusing rollback to height %d: fork choice vetoed moving the head to block %d — the boundary is above this node's finality floor, or the abandoned range could not be bounded",
 				forkHeight, forkHeight-1)
 		}

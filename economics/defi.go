@@ -1865,9 +1865,19 @@ func (lm *LendingManager) Supply(poolID string, user types.Address, amount *big.
 	// attacker creating many dust accounts would make every Borrow/Repay/
 	// Liquidate call O(N). Reject new suppliers (not existing ones topping
 	// up) once the cap is reached.
-	if pool.Supplies[user] == nil && len(pool.Supplies) >= MaxSuppliersPerLendingPool {
-		return fmt.Errorf("lending pool %s has reached max supplier cap %d (accrueInterest DoS defense)",
-			poolID, MaxSuppliersPerLendingPool)
+	if pool.Supplies[user] == nil || pool.Supplies[user].Sign() <= 0 {
+		// Only positive-balance entries count toward the supplier cap, so
+		// zeroed-out entries can never permanently exhaust it.
+		activeSuppliers := 0
+		for _, bal := range pool.Supplies {
+			if bal != nil && bal.Sign() > 0 {
+				activeSuppliers++
+			}
+		}
+		if activeSuppliers >= MaxSuppliersPerLendingPool {
+			return fmt.Errorf("lending pool %s has reached max supplier cap %d (accrueInterest DoS defense)",
+				poolID, MaxSuppliersPerLendingPool)
+		}
 	}
 
 	// FIX: enforce global maximum total supply cap across ALL pools.
@@ -2055,9 +2065,19 @@ func (lm *LendingManager) Withdraw(poolID string, user types.Address, amount *bi
 	// equivalent to stealing the user's deposit.
 	lm.addUserBalanceLocked(user, pool.Asset, amount)
 
+	// Remove fully withdrawn supplier entries so they do not consume the
+	// per-pool supplier cap.
+	if pool.Supplies[user].Sign() == 0 {
+		delete(pool.Supplies, user)
+	}
+
+	newUserSupply := "0"
+	if s := pool.Supplies[user]; s != nil {
+		newUserSupply = s.String()
+	}
 	log.Printf("lendingWithdraw: pool=%s user=%x asset=%s amount=%s newTotalSupply=%s newUserSupply=%s",
 		poolID, user[:min(8, len(user))], pool.Asset, amount.String(),
-		pool.TotalSupply.String(), pool.Supplies[user].String())
+		pool.TotalSupply.String(), newUserSupply)
 
 	return nil
 }

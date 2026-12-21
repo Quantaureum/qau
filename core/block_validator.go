@@ -1341,6 +1341,74 @@ func (v *BlockValidator) ValidateHeader(header, parent *encoding.BlockHeader) er
 	return nil
 }
 
+// ValidateSkeletonHeader validates a header received through header-first
+// (skeleton) sync. Contiguous headers (height == parent.Height+1) go through
+// the full ValidateHeader rules; skipped headers (step > 1) cannot check the
+// parent hash or VRF accumulator because the intermediate headers are unknown,
+// but they must still satisfy chain-id, epoch/slot binding, finality
+// checkpoints, height/slot/timestamp monotonicity and future-timestamp bounds.
+// Without these checks a single validator elected for one slot could reuse
+// that slot with Epoch 0/1 to fabricate headers at arbitrary heights.
+func (v *BlockValidator) ValidateSkeletonHeader(header, parent *encoding.BlockHeader) error {
+	if parent == nil {
+		return fmt.Errorf("ValidateSkeletonHeader: parent block header is nil")
+	}
+	if header == nil {
+		return ErrEmptyBlock
+	}
+	if header.Height == parent.Height+1 {
+		return v.ValidateHeader(header, parent)
+	}
+	if header.Height <= parent.Height {
+		return ErrInvalidBlockHeight
+	}
+	if header.Version == 0 {
+		return ErrInvalidBlockVersion
+	}
+	if header.ChainID != v.chainID {
+		return fmt.Errorf("%w: expected %d, got %d", ErrInvalidChainID, v.chainID, header.ChainID)
+	}
+	if header.Epoch != consensus.SlotToEpoch(header.Slot) {
+		return fmt.Errorf("%w: epoch %d, slot %d maps to epoch %d",
+			ErrEpochSlotMismatch, header.Epoch, header.Slot, consensus.SlotToEpoch(header.Slot))
+	}
+	if !consensus.HeaderFinalityCheckpointsValid(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch) {
+		return fmt.Errorf("%w: justified=%d finalized=%d but the block is in epoch %d (slot %d)",
+			ErrInvalidFinalityCheckpoint, header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch, header.Slot)
+	}
+	if header.Slot <= parent.Slot {
+		return fmt.Errorf("invalid slot: header slot %d is not greater than parent slot %d",
+			header.Slot, parent.Slot)
+	}
+	if header.Timestamp <= parent.Timestamp {
+		return ErrInvalidTimestamp
+	}
+	slotSecs := int64(consensus.SlotDuration.Seconds())
+	if slotSecs < 1 {
+		slotSecs = 12
+	}
+	if header.Timestamp > parent.Timestamp+int64(header.Slot-parent.Slot)*slotSecs+15 {
+		return ErrFutureBlock
+	}
+	if header.ProposerAddr.IsEmpty() {
+		return ErrInvalidProposer
+	}
+	if header.GasLimit < MinGasLimit {
+		return fmt.Errorf("%w: gas limit %d below minimum %d",
+			ErrInvalidGasLimit, header.GasLimit, uint64(MinGasLimit))
+	}
+	if header.GasLimit > MaxBlockGasLimitProtocol {
+		return fmt.Errorf("%w: gas limit %d exceeds protocol ceiling %d",
+			ErrInvalidGasLimit, header.GasLimit, uint64(MaxBlockGasLimitProtocol))
+	}
+	maxBlobGas := uint64(encoding.MaxBlobsPerBlock) * uint64(encoding.BlobGasPerBlob)
+	if header.BlobGasUsed > maxBlobGas {
+		return fmt.Errorf("%w: %d exceeds max %d",
+			ErrInvalidBlobGasUsed, header.BlobGasUsed, maxBlobGas)
+	}
+	return nil
+}
+
 // baseFeeString returns a log-safe representation of a possibly-nil BaseFee.
 func baseFeeString(b *big.Int) string {
 	if b == nil {

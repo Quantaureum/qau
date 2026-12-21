@@ -8,32 +8,24 @@
 //!
 //! - **Type Safety**: Idiomatic Rust types with compile-time guarantees
 //! - **Async/Await**: Full async support using Tokio runtime
-//! - **Account Management**: Create, import, and manage blockchain accounts
-//! - **Transaction Signing**: Sign transactions with EIP-155 replay protection
+//! - **Account Management**: Fail-closed account API (Dilithium3 keys required)
+//! - **Transaction Signing**: Fail-closed signing API (Dilithium3 signatures required)
 //! - **Smart Contracts**: Deploy and interact with smart contracts via ABI
 //! - **Utility Functions**: Common blockchain operations (hashing, unit conversion, etc.)
 //!
 //! ## Quick Start
 //!
 //! ```rust,ignore
-//! use quantaureum_sdk::{Client, Account, Provider};
+//! use quantaureum_sdk::{Client, Provider};
 //!
 //! #[tokio::main]
 //! async fn main() -> quantaureum_sdk::Result<()> {
 //!     // Connect to a Quantaureum node
 //!     let client = Client::new("http://localhost:8545").await?;
 //!
-//!     // Create a new account
-//!     let account = Account::new()?;
-//!     println!("Address: {}", account.address());
-//!
 //!     // Get current block number
 //!     let block_number = client.block_number().await?;
 //!     println!("Current block: {}", block_number);
-//!
-//!     // Get account balance
-//!     let balance = client.balance_at(account.address(), None).await?;
-//!     println!("Balance: {} wei", balance);
 //!
 //!     Ok(())
 //! }
@@ -41,49 +33,29 @@
 //!
 //! ## Account Management
 //!
-//! Create accounts from random keys or private keys. Mnemonic-based key
-//! derivation is fail-closed (see [`Account::from_mnemonic`]):
+//! Account creation and signing are fail-closed: Quantaureum requires
+//! Dilithium3 keys and signatures, which this secp256k1-only SDK cannot
+//! produce. Any secp256k1 address or signature is unspendable, so
+//! [`Account::new`], [`Account::from_private_key`],
+//! [`Account::from_private_key_hex`], and [`Account::from_mnemonic`] always
+//! return an error, and the signing functions fail closed as well. Use the
+//! canonical Go SDK (`sdks/go-sdk`) or a Dilithium3-capable signer.
 //!
 //! ```rust
-//! use quantaureum_sdk::Account;
+//! use quantaureum_sdk::{Account, Error};
 //!
-//! // Create a random account
-//! let account = Account::new().unwrap();
+//! let err = Account::new().unwrap_err();
+//! assert!(matches!(err, Error::Secp256k1NotSupported));
 //!
-//! // Create from private key
-//! let key = [1u8; 32];
-//! let account = Account::from_private_key(&key).unwrap();
+//! let err = Account::from_private_key(&[1u8; 32]).unwrap_err();
+//! assert!(matches!(err, Error::Secp256k1NotSupported));
 //! ```
 //!
 //! ## Transaction Signing
 //!
-//! Sign and send transactions:
-//!
-//! ```rust,ignore
-//! use quantaureum_sdk::{Account, Client, Provider, types::{TransactionRequest, U256, Address}};
-//!
-//! #[tokio::main]
-//! async fn main() -> quantaureum_sdk::Result<()> {
-//!     let client = Client::new("http://localhost:8545").await?;
-//!     let account = Account::new()?;
-//!
-//!     let to = Address::from_hex("0x1234567890123456789012345678901234567890")?;
-//!     let tx = TransactionRequest::new()
-//!         .to(to)
-//!         .value(U256::from(1_000_000_000_000_000_000u64)) // 1 ETH
-//!         .gas(21000)
-//!         .gas_price(U256::from(20_000_000_000u64))
-//!         .nonce(0);
-//!
-//!     let chain_id = client.chain_id().await?;
-//!     let signed_tx = account.sign_transaction(&tx, chain_id)?;
-//!
-//!     let tx_hash = client.send_raw_transaction(&signed_tx.rlp_encode()).await?;
-//!     println!("Transaction hash: {}", tx_hash);
-//!
-//!     Ok(())
-//! }
-//! ```
+//! Transaction signing is fail-closed for the same reason; the node rejects
+//! secp256k1 signatures. Read-only JSON-RPC interaction, ABI encoding, and
+//! utility functions remain available.
 //!
 //! ## Smart Contract Interaction
 //!
@@ -159,18 +131,18 @@
 
 /// Account management module.
 ///
-/// Provides account creation, key management, and signing functionality.
+/// Account creation and signing entrypoints are fail-closed because
+/// Quantaureum requires Dilithium3 keys and signatures. They return
+/// [`error::Error::Secp256k1NotSupported`] or
+/// [`error::Error::MnemonicNotSupported`].
 ///
 /// # Examples
 ///
 /// ```rust
-/// use quantaureum_sdk::accounts::{Account, Signature};
+/// use quantaureum_sdk::{Account, Error};
 ///
-/// // Create a new random account
-/// let account = Account::new().unwrap();
-///
-/// // Sign a message
-/// let signature = account.sign_message(b"Hello, Quantaureum!").unwrap();
+/// let err = Account::new().unwrap_err();
+/// assert!(matches!(err, Error::Secp256k1NotSupported));
 /// ```
 pub mod accounts;
 
@@ -236,15 +208,16 @@ pub mod utils;
 // Re-exports - Core Types
 // ============================================================================
 
-/// Re-export of the Account struct for account management.
+/// Re-export of the Account struct (account creation is fail-closed; see
+/// [`accounts`]).
 ///
 /// # Examples
 ///
 /// ```rust
-/// use quantaureum_sdk::Account;
+/// use quantaureum_sdk::{Account, Error};
 ///
-/// let account = Account::new().unwrap();
-/// println!("Address: {}", account.address());
+/// let err = Account::new().unwrap_err();
+/// assert!(matches!(err, Error::Secp256k1NotSupported));
 /// ```
 pub use accounts::Account;
 
@@ -399,8 +372,8 @@ mod tests {
 
     #[test]
     fn test_account_reexport() {
-        let account = Account::new().unwrap();
-        assert_eq!(account.address().as_bytes().len(), 20);
+        let err = Account::new().unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
     }
 
     #[test]
@@ -431,8 +404,8 @@ mod tests {
     fn test_prelude_imports() {
         use crate::prelude::*;
 
-        let account = Account::new().unwrap();
-        let _addr: Address = account.address();
+        let err = Account::new().unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
         let _hash: H256 = H256::ZERO;
         let _value: U256 = U256::from(100u64);
     }

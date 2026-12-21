@@ -197,7 +197,12 @@ type Node struct {
 	reloadMu   sync.Mutex // serializes concurrent reload attempts (SIGHUP + file watcher)
 
 	// Core components
-	blockStore            *block.BlockStore
+	blockStore *block.BlockStore
+	// R118-ETH-LIVENESS: evidence resolver for the proposer-liveness gate
+	// (attestation_liveness.go). Stored atomically because the fork-rollback
+	// callback registered in NewNode reads it while the block producer may
+	// still be initializing it.
+	livenessResolver      atomic.Pointer[proposerLivenessResolver]
 	stateDB               *state.StateDB
 	stateAlreadyPersisted bool
 	// R10-01 (2026-10-21 tenth-round audit): set by replayBlocksToRestoreState
@@ -757,6 +762,23 @@ func NewNode(cfg *Config) (*Node, error) {
 	// verifying path (syncer) must translate census indices identically. A
 	// value of 0 keeps the legacy live-order translation.
 	SetEpochRewardsCanonicalOrderActivation(cfg.EpochRewardsCanonicalOrderActivationEpoch)
+
+	// M4-F4 fork guard: chain history produced before this epoch was settled
+	// under the legacy live-order index domain. Replaying it with the value
+	// armed derives a different state root at the first non-zero epoch-boundary
+	// reward and forks from the canonical chain (v0.2.0 fleet incident,
+	// 2026-12-19). Arming therefore requires a fully coordinated network-wide
+	// activation; warn loudly so a stale or divergent value cannot slip in.
+	if cfg.EpochRewardsCanonicalOrderActivationEpoch != 0 {
+		nodeLog.Warn("epochRewardsCanonicalOrderActivationEpoch is armed (%d): "+
+			"epochs at or after it derive epoch rewards in the canonical "+
+			"address-sorted index domain, while all chain history before it was "+
+			"settled under the legacy live-order domain. Replaying history with "+
+			"this value enabled diverges from the canonical chain at the first "+
+			"non-zero epoch-boundary reward. This value must be armed on every "+
+			"node of the network in the same coordinated activation, or set to 0.",
+			cfg.EpochRewardsCanonicalOrderActivationEpoch)
+	}
 
 	// CENSUS-PROP-STRICT: gate the strict census-proposer semantics behind a
 	// network-coordinated activation epoch. The switch is process-wide for
@@ -1660,7 +1682,11 @@ func (n *Node) cleanupPartialInit() {
 		n.shardProducer.Stop()
 	}
 	if n.blockProducer != nil {
-		n.blockProducer.Stop()
+		// R114 (2026-12-20, mainnet postmortem): use StopAsync, not Stop.
+		// This runs from Start()'s failure/panic defer with n.mu still held;
+		// produceLoop's commit path needs n.mu, so waiting here deadlocked
+		// startup forever (Start never returned, n.mu never released).
+		n.blockProducer.StopAsync()
 		// CONS-FIX: also stop QPOS background goroutines in abort path.
 		if qpos := n.blockProducer.QPOS(); qpos != nil {
 			qpos.Stop()
@@ -4485,6 +4511,13 @@ func (n *Node) initSyncer() error {
 		}
 		n.recordStateRootMismatch(height)
 	})
+	// R119-STATE-TRUST-AUTOHEAL (2026-12-21): a GENUINE verified root match
+	// (recomputed root == canonical header root) after a hard break proves the
+	// local state equals the canonical chain again and re-enables production.
+	// The R63 canonical-trust accept path does not fire this hook.
+	n.syncer.SetOnStateVerifiedMatch(func(height uint64) {
+		n.clearStateTrustAfterVerifiedMatch(height)
+	})
 	// R63-STATE-TRUST (2026-11-13): when the R63 canonical-trust path accepts
 	// a header root our derivation cannot reproduce, gate production (the
 	// node keeps following). A verified rebuild re-enables it.
@@ -4503,7 +4536,7 @@ func (n *Node) initSyncer() error {
 	// M4-F6: a single height that exhausted its bounded retry budget is
 	// unrecoverable in-process; stop producing and let an operator rebuild.
 	n.syncer.SetOnStateRootRetryExhausted(func(height uint64, attempts int) {
-		n.markStateTrustBroken(fmt.Sprintf("M4-F6: state-root mismatch retry limit reached at height %d after %d attempts", height, attempts))
+		n.markStateTrustBrokenAt(height, fmt.Sprintf("M4-F6: state-root mismatch retry limit reached at height %d after %d attempts", height, attempts))
 	})
 	// SNAP-ORPHAN-FIX (F6): the fail-closed heal for a rebuild escalation that
 	// could not reproduce the canonical root. The M4-F6 callback above already
@@ -4545,6 +4578,18 @@ func (n *Node) initSyncer() error {
 		nodeLog.Warn("stateRootLenient=true: live state-root mismatches will be LOGGED, not rejected (RPC/follower posture; sync-completion strict backstop suppressed by operator config)")
 	}
 	n.syncer.SetOnForkRollback(func(forkHeight uint64) {
+		// R118-ETH-LIVENESS: a fork rollback can replace recent blocks whose
+		// headers carried the epoch attestation censuses; drop cached
+		// evidence so the next election re-reads the canonical boundary
+		// headers.
+		if r := n.livenessResolver.Load(); r != nil {
+			r.Invalidate()
+		}
+		// R121-STAKING-CKPT-FORK (2026-12-21): a fork rollback can replace a
+		// block the staking scan checkpoint is anchored to; repair (truncate +
+		// re-anchor) in the background so a later boot does not fall back to a
+		// full-genesis rescan.
+		go n.repairStakingScanCheckpointAfterFork(forkHeight)
 		n.syncBufMu.Lock()
 		// During cascade: only evict blocks at or above forkHeight.
 		// Blocks below forkHeight are still valid and should be kept
@@ -4611,7 +4656,7 @@ func (n *Node) initSyncer() error {
 				} else {
 					nodeLog.Error("OnForkRollback: failed to roll back stateDB to height %d: %v", forkHeight, err)
 				}
-				n.markStateTrustBroken(fmt.Sprintf(
+				n.markStateTrustBrokenAt(forkHeight, fmt.Sprintf(
 					"fork rollback to height %d failed: %v — chain history was already "+
 						"truncated, so local account state belongs to the abandoned branch",
 					forkHeight, err))
@@ -6256,8 +6301,17 @@ func (n *Node) replayBlocksToRestoreState() error {
 			latestHeight, computed[:8])
 	}
 	if computed != tipStateRoot {
-		return fmt.Errorf("R10-01: restored state root %x != tip block %d header StateRoot %x — state is NOT verified",
-			computed[:8], latestHeight, tipStateRoot[:8])
+		if n.config.ReplayTrustMode == "self" {
+			// Operator-declared untrusted header roots (replayTrustMode=self):
+			// the integrity checks above passed (full range, tip read, non-zero
+			// root), so trust the replayed execution state instead of the
+			// proposer-stamped tip header and boot verified. Loud, counted.
+			nodeLog.Warn("R10-01: restored state root %x != tip block %d header StateRoot %x — replayTrustMode=self: operator-declared untrusted header roots; trusting the replayed execution state (replayed %d/%d blocks, %d/%d transactions successful)",
+				computed[:8], latestHeight, tipStateRoot[:8], replayedHeights, latestHeight, successTxs, totalTxs)
+		} else {
+			return fmt.Errorf("R10-01: restored state root %x != tip block %d header StateRoot %x — state is NOT verified",
+				computed[:8], latestHeight, tipStateRoot[:8])
+		}
 	}
 	n.stateRestoreVerified = true
 	n.stateRestoreVerifiedHeight = latestHeight
@@ -7865,6 +7919,44 @@ func (n *Node) truncateFragmentedChain(continuousTip, latestHeight uint64) (trun
 	return truncated, false, nil
 }
 
+// persistedVerifyDecision is the outcome of the R45-STATE-PERSIST-FIX
+// restart check: whether a state loaded from persistent storage may be
+// trusted up to the continuous tip without a replay.
+type persistedVerifyDecision int
+
+const (
+	// persistedVerifyRootMatch: the persisted root reproduces the tip
+	// header's StateRoot — the same trust IsStateReady's zero-height
+	// shortcut uses; no replay needed.
+	persistedVerifyRootMatch persistedVerifyDecision = iota
+	// persistedVerifySelfModeTrust: roots disagree but the operator has
+	// declared header roots untrusted (replayTrustMode=self) and the
+	// persisted state covers the full tip — trust the execution state.
+	persistedVerifySelfModeTrust
+	// persistedVerifyDeferredRebuild: no proof either way — leave the
+	// state unverified and let rebuildState own the repair.
+	persistedVerifyDeferredRebuild
+	// persistedVerifyNoTipBlock: the continuous tip cannot be loaded —
+	// nothing to verify against; defer to rebuildState.
+	persistedVerifyNoTipBlock
+)
+
+// decidePersistedStateVerify maps the restart-time facts to one of the four
+// outcomes above. tipLoaded=false means the tip block is unavailable; in
+// that case the roots are not consulted (tipRoot is a placeholder).
+func decidePersistedStateVerify(computedRoot, tipRoot types.Hash, tipLoaded bool, replayTrustMode string, lastCommittedHeight, tipHeight uint64) persistedVerifyDecision {
+	if !tipLoaded {
+		return persistedVerifyNoTipBlock
+	}
+	if computedRoot == tipRoot {
+		return persistedVerifyRootMatch
+	}
+	if replayTrustMode == "self" && lastCommittedHeight == tipHeight {
+		return persistedVerifySelfModeTrust
+	}
+	return persistedVerifyDeferredRebuild
+}
+
 func (n *Node) startServices() error {
 	// Start block producer in dev mode (unless sync-only mode is enabled)
 	if n.config.DevMode && !n.config.SyncOnlyMode {
@@ -8096,11 +8188,26 @@ func (n *Node) startServices() error {
 						tipEpoch := tipBlk.Header.Epoch
 						tipAcc := tipBlk.Header.VRFAccumulator
 						if persistedAcc, ok := persistedAccs[tipEpoch]; ok && persistedAcc == tipAcc {
+							// R112-FASTBOOT-BATCH (2026-12-20): suppress the
+							// per-epoch persist callback while bulk-restoring
+							// the checkpoint. SetEpochVRFAccumulator fires
+							// SetVRFPersistCallback synchronously under qpos's
+							// lock, and every callback ran its own bolt Update
+							// + fdatasync — one disk commit per epoch. On a
+							// 34GB store (~23k epochs) that is 25-40 minutes
+							// of silent single-queue grinding on the
+							// synchronous startup path before the P2P listener
+							// binds, so the node looks wedged with peers=0.
+							// These values were JUST loaded from the store, so
+							// re-persisting them verbatim is pure waste; the
+							// in-memory assignment is all this path needs.
+							replayingVRF.Store(true)
 							for e, acc := range persistedAccs {
 								if e <= tipEpoch {
 									qpos.SetEpochVRFAccumulator(e, acc)
 								}
 							}
+							replayingVRF.Store(false)
 							if cleared := qpos.ClearColdStartEpochs(); cleared > 0 {
 								nodeLog.Info("FIX: cleared %d stale QPOS cold-start epoch flags after R52 rebuild (chain tip=%d)", cleared, continuousTip)
 							}
@@ -8242,17 +8349,31 @@ func (n *Node) startServices() error {
 				// canonical header (stateRoot match), no replay is needed.
 				if n.syncer != nil && n.stateDB != nil {
 					tipBlk, tipErr := n.blockStore.GetBlockByHeight(continuousTip)
-					if tipErr == nil && tipBlk != nil {
-						computed := n.stateDB.Root()
-						if computed == tipBlk.Header.StateRoot {
-							n.syncer.MarkStateVerified(continuousTip)
-							nodeLog.Info("FIX: marked persisted state as verified at height %d (stateRoot match=%x)",
-								continuousTip, computed[:8])
-						} else {
-							nodeLog.Warn("FIX: persisted stateRoot %x != tip block %d stateRoot %x — NOT marking verified; rebuildState will run on first incoming block",
-								computed[:8], continuousTip, tipBlk.Header.StateRoot[:8])
-						}
-					} else {
+					tipLoaded := tipErr == nil && tipBlk != nil
+					var tipRoot types.Hash
+					if tipLoaded {
+						tipRoot = tipBlk.Header.StateRoot
+					}
+					computed := n.stateDB.Root()
+					// R45-STATE-PERSIST-FIX (2026-08-12) decision matrix, extracted
+					// to decidePersistedStateVerify for testability (todo #19).
+					// R45 self-mode extension (2026-12-19): the committed-height
+					// guard inside the self branch is fail-closed — a state left
+					// behind by a mid-replay restart has lastCommittedHeight below
+					// the tip and is never trusted.
+					switch decidePersistedStateVerify(computed, tipRoot, tipLoaded, n.config.ReplayTrustMode, n.stateDB.LastCommittedHeight(), continuousTip) {
+					case persistedVerifyRootMatch:
+						n.syncer.MarkStateVerified(continuousTip)
+						nodeLog.Info("FIX: marked persisted state as verified at height %d (stateRoot match=%x)",
+							continuousTip, computed[:8])
+					case persistedVerifySelfModeTrust:
+						nodeLog.Warn("FIX: persisted stateRoot %x != tip block %d stateRoot %x — replayTrustMode=self: operator-declared untrusted header roots; trusting the persisted execution state (lastCommittedHeight=%d)",
+							computed[:8], continuousTip, tipRoot[:8], n.stateDB.LastCommittedHeight())
+						n.syncer.MarkStateVerified(continuousTip)
+					case persistedVerifyDeferredRebuild:
+						nodeLog.Warn("FIX: persisted stateRoot %x != tip block %d stateRoot %x — NOT marking verified; rebuildState will run on first incoming block",
+							computed[:8], continuousTip, tipRoot[:8])
+					default:
 						nodeLog.Warn("FIX: could not load tip block %d to verify stateRoot (err=%v) — deferring to rebuildState", continuousTip, tipErr)
 					}
 				}

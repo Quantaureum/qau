@@ -135,6 +135,16 @@ var (
 	ErrDuplicateMessage = errors.New("duplicate message detected")
 	// P2P-R11-CRIT-002 (2026-07-20): payload signature verification failed
 	ErrPayloadSignatureInvalid = errors.New("payload signature verification failed")
+	// R119-STALE-TIMESTAMP-NONPENALTY (2026-12-21): timestamp-window rejections
+	// are drop-only and never counted as bad_message violations. A peer that
+	// stalls (e.g. a multi-second state commit) drains its outbound queue late,
+	// so receivers legitimately see timestamps older than the drift window;
+	// penalizing those escalated honest peers to perm_ban IP+/24 blacklists
+	// (a stalled proposer was perm-banned by peers for "timestamp too old"
+	// messages). The message is still rejected and replay protection is
+	// unchanged.
+	ErrStaleTimestamp  = errors.New("timestamp too old")
+	ErrFutureTimestamp = errors.New("timestamp too far in future")
 )
 
 // MessageTypeValidator validates specific message types
@@ -548,14 +558,17 @@ func (v *MessageValidator) ValidateMessage(msg *Message) error {
 	} else {
 		now := time.Now()
 
+		// R119-STALE-TIMESTAMP-NONPENALTY (2026-12-21): wrap the timestamp
+		// window rejections in sentinels so the host drops them WITHOUT a
+		// bad_message violation (see ErrStaleTimestamp).
 		// Check timestamp is not too far in the future (with drift tolerance)
 		if msg.Timestamp.After(now.Add(maxTimestampFuture + clockDriftTolerance)) {
-			return fmt.Errorf("timestamp too far in future: %v", msg.Timestamp)
+			return fmt.Errorf("%w: %v", ErrFutureTimestamp, msg.Timestamp)
 		}
 
 		// Check timestamp is not too old (with drift tolerance)
 		if msg.Timestamp.Before(now.Add(-maxTimestampDrift - clockDriftTolerance)) {
-			return fmt.Errorf("timestamp too old: %v", msg.Timestamp)
+			return fmt.Errorf("%w: %v", ErrStaleTimestamp, msg.Timestamp)
 		}
 
 		// SECURITY (audit 2026-06-24, M-6): Use message content hash for replay
@@ -604,17 +617,36 @@ func (v *MessageValidator) ValidateMessage(msg *Message) error {
 			}
 		}
 
+		// DKG/signing envelopes are explicitly idempotent retransmissions at the
+		// application layer (see R42-DKG-RETRANSMIT); for those, equal sender
+		// timestamps are tolerated while moving backwards is still rejected.
+		exemptRetransmit := isTDilithium3DKGMessageType(msg.Type) ||
+			isTDilithium3SigningMessageType(msg.Type) ||
+			msg.Type == MsgTypeTDilithium3DKGActivationCertificate ||
+			msg.Type == MsgTypeTDilithium3ProposalTrigger
 		lastTime, exists := v.lastMessages[key]
 		if exists {
-			// If this message's timestamp is not strictly after the last seen timestamp,
-			// it could be a replay. Allow small drift for legitimate clock differences.
-			if msg.Timestamp.Before(lastTime.Add(-clockDriftTolerance)) {
+			if !exemptRetransmit && !msg.Timestamp.After(lastTime) {
+				v.lastMessagesMu.Unlock()
+				// R117-REPLAY-DUP-CLASSIFY (2026-12-21): a byte-identical
+				// resend carrying the SAME timestamp is a duplicate /
+				// retransmission (e.g. the same ReceiptResp answering a
+				// repeated request), not an adversarial replay. Classify it as
+				// ErrDuplicateMessage (drop silently, no bad_message penalty);
+				// only a strictly older timestamp remains ErrReplayedMessage.
+				// A production fleet incident: repeated identical responses were
+				// classified as replays and escalated to perm_ban blacklists.
+				if msg.Timestamp.Equal(lastTime) {
+					return ErrDuplicateMessage
+				}
+				return ErrReplayedMessage
+			}
+			if exemptRetransmit && msg.Timestamp.Before(lastTime) {
 				v.lastMessagesMu.Unlock()
 				return ErrReplayedMessage
 			}
 		}
-		// Only update if this is actually newer (within tolerance)
-		if !exists || msg.Timestamp.After(lastTime.Add(-clockDriftTolerance)) {
+		if !exists || msg.Timestamp.After(lastTime) {
 			v.lastMessages[key] = msg.Timestamp
 		}
 		v.lastMessagesMu.Unlock()

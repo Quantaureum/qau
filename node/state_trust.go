@@ -56,6 +56,9 @@ type stateTrustReason struct {
 	Detail string
 	// At is when the break was recorded.
 	At time.Time
+	// Height is the height at which trust broke (fork rollback height /
+	// exhausted retry height); 0 when unknown.
+	Height uint64
 	// Hard is true for a known-inconsistent state (failed rollback) and false
 	// for evidence-based suspicion (mismatch streak).
 	Hard bool
@@ -89,14 +92,52 @@ func newStateTrust() *stateTrust {
 
 // breakHard marks the state as known-inconsistent. Idempotent: the first
 // reason is kept so operators see the original cause. Returns true if this
-// call is the one that broke trust.
+// call is the one that broke trust. Break height unknown (0).
 func (t *stateTrust) breakHard(detail string) bool {
+	return t.breakHardAt(0, detail)
+}
+
+// breakHardAt is breakHard with the height at which trust broke. The height
+// lets a later GENUINE verified state-root match at or above it clear the
+// break (R119-STATE-TRUST-AUTOHEAL); 0 means unknown (any verified match with
+// height > 0 may clear).
+func (t *stateTrust) breakHardAt(height uint64, detail string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.broken != nil {
 		return false
 	}
-	t.broken = &stateTrustReason{Detail: detail, At: time.Now(), Hard: true}
+	t.broken = &stateTrustReason{Detail: detail, At: time.Now(), Hard: true, Height: height}
+	return true
+}
+
+// clearHardAfterVerifiedMatch clears a HARD break once the state root has been
+// genuinely re-verified against a canonical header at or above the height at
+// which trust broke. Returns true if this call cleared the break.
+//
+// R119-STATE-TRUST-AUTOHEAL (2026-12-21): a failed fork rollback (no in-memory
+// before-images) used to lock a node out of production until an operator
+// restarted it, even after the syncer had re-imported canonical blocks and the
+// recomputed state root matched the canonical header root block after block
+// (mainnet: a validator whose self-produced fork was healed by R117 stayed
+// stateTrusted=false: it kept attesting but never proposing, so its slots were
+// lost). A RECOMPUTED root equal to the canonical header root is a
+// cryptographic proof that local state equals canonical state at that height.
+// The R63 canonical-trust accept path is NOT a real match and must never call
+// this; only genuine matches (live apply or a verified rebuild) do.
+func (t *stateTrust) clearHardAfterVerifiedMatch(height uint64) bool {
+	if height == 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.broken == nil || !t.broken.Hard {
+		return false
+	}
+	if t.broken.Height > 0 && height < t.broken.Height {
+		return false
+	}
+	t.broken = nil
 	return true
 }
 

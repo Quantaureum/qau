@@ -200,3 +200,34 @@ func TestM4Replay_StrictFailClosedOnTamperedTip(t *testing.T) {
 		t.Fatal("boot replay accepted a restored state whose root does not match the tampered tip header — fail-closed broken")
 	}
 }
+
+// TestM4Replay_ReplayTrustModeSelfAcceptsStampedTip pins the
+// replayTrustMode=self contract: an operator-declared untrusted header root
+// (the proposer-stamped-roots posture, R10-01 follow-up) must boot verified —
+// the replay stays an integrity check (full range, tip read, non-zero root)
+// and the computed execution state is trusted instead of the tip header.
+func TestM4Replay_ReplayTrustModeSelfAcceptsStampedTip(t *testing.T) {
+	bs := block.NewBlockStore(db.NewMemDB())
+	blocks := m4r_produce(t, bs, true) // tip header root is deliberately stamped
+
+	replayState := state.NewStateDB(db.NewMemDB())
+	m4r_seed(t, replayState)
+	replayNode := &Node{
+		config:       &Config{Name: "m4r-replay-self", MaxGasLimit: m4rGasLimit, ReplayTrustMode: "self"},
+		chainID:      m4rChainID,
+		blockStore:   bs,
+		stateDB:      replayState,
+		receiptCache: make(map[types.Hash]uint64),
+	}
+	if err := replayNode.replayBlocksToRestoreState(); err != nil {
+		t.Fatalf("boot replay under replayTrustMode=self must accept the execution state, got error: %v", err)
+	}
+	if !replayNode.stateRestoreVerified {
+		t.Fatal("replayTrustMode=self must set stateRestoreVerified")
+	}
+	tip := blocks[len(blocks)-1]
+	if replayNode.stateRestoreVerifiedHeight != tip.Header.Height {
+		t.Fatalf("stateRestoreVerifiedHeight = %d, want tip height %d",
+			replayNode.stateRestoreVerifiedHeight, tip.Header.Height)
+	}
+}

@@ -18,6 +18,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -58,11 +60,14 @@ const (
 // RPC: admin_generateAPIKey (admin-only)
 // Params: {"name": "<id>", "permissions": ["method", ...], "days": <uint>,
 //
-//	       "rateLimit": <req/min>}
+//	       "rateLimit": <req/min>, "ipWhitelist": ["<ip|cidr>", ...]}
 //	- permissions: allowed RPC methods; empty/omitted allows all methods.
 //	- days: expiry in days (1..3650); omit or 0 for a non-expiring key.
 //	- rateLimit: per-key throttle in requests/minute (QR-41: how paid keys
 //	  "buy higher rate limits"); omit or 0 for the unthrottled default.
+//	- ipWhitelist: source IPs/CIDRs allowed to use the key. When omitted the
+//	  key is bound to the caller's IP (loopback if the caller IP is unknown),
+//	  so admin keys can never be minted without an effective IP allowlist.
 //
 // The response carries the plaintext apiKey exactly once — this is the only
 // opportunity to hand it to the consumer — plus the effective "rateLimit"
@@ -80,6 +85,7 @@ func (api *AdminKeyAPI) Generate(ctx context.Context, params json.RawMessage) (a
 		Permissions []string `json:"permissions"`
 		Days        int      `json:"days"`
 		RateLimit   int      `json:"rateLimit"`
+		IPWhitelist []string `json:"ipWhitelist"`
 	}
 	if err := json.Unmarshal(unwrapped, &req); err != nil {
 		return nil, &Error{Code: -32602, Message: "invalid params: " + err.Error()}
@@ -94,11 +100,28 @@ func (api *AdminKeyAPI) Generate(ctx context.Context, params json.RawMessage) (a
 	if req.RateLimit < 0 {
 		return nil, &Error{Code: -32602, Message: "invalid params: rateLimit must be >= 0 (0 = unthrottled)"}
 	}
+	ipWhitelist, werr := normalizeAdminKeyIPWhitelist(req.IPWhitelist)
+	if werr != nil {
+		return nil, &Error{Code: -32602, Message: "invalid params: " + werr.Error()}
+	}
+	if len(ipWhitelist) == 0 {
+		// Fail closed: an admin key without a per-key whitelist would skip the
+		// admin IP check whenever no global allowlist is configured. Bind the
+		// key to the caller's IP instead.
+		if callerIP := adminKeyCallerIP(ctx, api.am); callerIP != "" {
+			ipWhitelist = []string{callerIP}
+		} else {
+			ipWhitelist = []string{"127.0.0.1", "::1"}
+		}
+		if _, werr := normalizeAdminKeyIPWhitelist(ipWhitelist); werr != nil {
+			return nil, &Error{Code: -32602, Message: "invalid caller IP: " + werr.Error()}
+		}
+	}
 	var expires time.Duration
 	if req.Days > 0 {
 		expires = time.Duration(req.Days) * 24 * time.Hour
 	}
-	info, err := api.am.GenerateAPIKey(req.Name, req.Permissions, expires)
+	info, err := api.am.GenerateAPIKeyWithIPWhitelist(req.Name, req.Permissions, expires, ipWhitelist)
 	if err != nil {
 		return nil, &Error{Code: -32000, Message: "key generation failed: " + err.Error()}
 	}
@@ -111,10 +134,11 @@ func (api *AdminKeyAPI) Generate(ctx context.Context, params json.RawMessage) (a
 		}
 	}
 	resp := map[string]any{
-		"apiKey":    info.Key, // plaintext: returned exactly once
-		"keyHash":   info.KeyHash,
-		"name":      info.Name,
-		"createdAt": info.CreatedAt.UTC().Format(time.RFC3339),
+		"apiKey":      info.Key, // plaintext: returned exactly once
+		"keyHash":     info.KeyHash,
+		"name":        info.Name,
+		"createdAt":   info.CreatedAt.UTC().Format(time.RFC3339),
+		"ipWhitelist": ipWhitelist,
 	}
 	if !info.ExpiresAt.IsZero() {
 		resp["expiresAt"] = info.ExpiresAt.UTC().Format(time.RFC3339)
@@ -123,6 +147,52 @@ func (api *AdminKeyAPI) Generate(ctx context.Context, params json.RawMessage) (a
 		resp["rateLimit"] = req.RateLimit
 	}
 	return resp, nil
+}
+
+// normalizeAdminKeyIPWhitelist validates IP/CIDR entries for an admin key
+// whitelist, rejecting malformed and over-broad entries.
+func normalizeAdminKeyIPWhitelist(entries []string) ([]string, error) {
+	out := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, network, err := net.ParseCIDR(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CIDR %q in ipWhitelist", entry)
+			}
+			ones, bits := network.Mask.Size()
+			if ones == 0 && bits > 0 {
+				return nil, fmt.Errorf("refusing over-broad CIDR %q in ipWhitelist", entry)
+			}
+		} else {
+			ip := net.ParseIP(entry)
+			if ip == nil {
+				return nil, fmt.Errorf("invalid IP %q in ipWhitelist", entry)
+			}
+			if ip.IsUnspecified() {
+				return nil, fmt.Errorf("refusing unspecified IP %q in ipWhitelist", entry)
+			}
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+// adminKeyCallerIP extracts the requesting client's IP from the RPC context.
+func adminKeyCallerIP(ctx context.Context, am *AuthManager) string {
+	if ip, ok := ctx.Value(contextKeyClientIP{}).(string); ok && ip != "" {
+		return ip
+	}
+	if r, ok := ctx.Value(contextKeyHTTPRequest{}).(*http.Request); ok && r != nil {
+		am.mu.RLock()
+		trustedProxies := append([]string(nil), am.config.TrustedProxies...)
+		am.mu.RUnlock()
+		return getClientIPWithTrust(r, trustedProxies)
+	}
+	return ""
 }
 
 // List returns all registered keys, plaintext-free.
@@ -145,6 +215,9 @@ func (api *AdminKeyAPI) List(ctx context.Context, params json.RawMessage) (any, 
 		}
 		if len(s.Permissions) > 0 {
 			entry["permissions"] = s.Permissions
+		}
+		if len(s.IPWhitelist) > 0 {
+			entry["ipWhitelist"] = s.IPWhitelist
 		}
 		if s.RateLimit > 0 {
 			entry["rateLimit"] = s.RateLimit

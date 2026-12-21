@@ -157,13 +157,6 @@ func publicKeyToAddress(pubKey *mode3.PublicKey) common.Address {
 	return common.BytesToAddress(hash[12:])
 }
 
-// keccak256 calculates the Keccak-256 hash of the input data.
-func keccak256(data []byte) []byte {
-	hasher := sha3.NewLegacyKeccak256()
-	hasher.Write(data)
-	return hasher.Sum(nil)
-}
-
 // Sign signs a message hash with this account's Dilithium3 private key.
 // Returns the signature bytes (3293 bytes for Dilithium3).
 func (a *Account) Sign(hash []byte) ([]byte, error) {

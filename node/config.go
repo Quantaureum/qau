@@ -189,6 +189,16 @@ type Config struct {
 	// the network — proposer election is cross-verified ("invalid block
 	// proposer"), so a divergent value forks the chain at the cutover epoch.
 	WeightedConsensusCutoverEpoch uint64 `json:"weightedConsensusCutoverEpoch,omitempty"`
+	// R118-ETH-LIVENESS (2026-12-21): first epoch at which validators that
+	// attested in NONE of the evidence epochs (epoch-2, epoch-3, read from
+	// the on-chain epoch-boundary attestation censuses) are excluded from
+	// proposer election — the Ethereum inactivity-leak idea adapted to a
+	// per-slot elected proposer. 0 / unset = disabled (legacy behavior,
+	// byte-identical). MUST be identical on every node of the network —
+	// proposer election is cross-verified ("invalid block proposer"), so a
+	// divergent value forks the chain at the activation epoch. See
+	// docs/qpos-proposer-liveness-ethereum-model.md.
+	ProposerLivenessActivationEpoch uint64 `json:"proposerLivenessActivationEpoch,omitempty"`
 	// ExecutiveRestrictionEndEpoch is the first epoch at which an active
 	// executive chamber's member regains the proposing and attesting rights of
 	// every other validator. 0 / unset = never (the member of an active chamber
@@ -305,6 +315,21 @@ type Config struct {
 	// the follower's state stays on the majority lineage. Validators must
 	// leave this false: a producer must never stamp a root it cannot derive.
 	StateRootLenient bool `json:"stateRootLenient,omitempty"`
+	// ReplayTrustMode controls how the boot-time state restoration (R10-01)
+	// treats a final state-root mismatch against the canonical tip header.
+	// "header" (default, any value other than "self") keeps the strict
+	// head-verified semantics: a restored root that differs from the tip
+	// header fails the boot replay and the node boots unverified. "self" is
+	// an operator declaration that historical canonical headers carry
+	// proposer-stamped roots a clean genesis replay cannot reproduce (e.g.
+	// validators restored from state snapshots kept stamping their restored
+	// root into empty-block headers). Under "self" the replay stays a strict
+	// integrity check — full range coverage, tip read, non-zero root — but
+	// the computed execution root is trusted as the chain's state truth and
+	// the node boots verified. This only relaxes the boot replay verdict;
+	// live block validation, consensus and the syncer are unchanged, so the
+	// flag is safe to set on a single node and never forks the chain.
+	ReplayTrustMode string `json:"replayTrustMode,omitempty"`
 	// StateRootMismatchRetryLimit bounds how many consecutive state-root
 	// mismatches a single block height may accumulate before the syncer stops
 	// retrying that height (M4-F6). 0 / unset = the built-in default of 8.

@@ -34,6 +34,15 @@ const (
 	// probe (PING) response before declaring the oldest entry stale.
 	// R32-P1-06 FIX (2026-07-28).
 	udpProbeTimeout = 5 * time.Second
+
+	// maxUnverifiedCandidates bounds the quarantine pool for ENR-less nodes.
+	// Nodes in this pool are not returned by lookups or dialed until endpoint
+	// ownership has been proven with a completed PING/PONG exchange.
+	maxUnverifiedCandidates = 256
+
+	// maxUnverifiedPerIP bounds how many ENR-less candidates a single IP may
+	// occupy in the quarantine pool, preventing candidate-pool churn floods.
+	maxUnverifiedPerIP = 4
 )
 
 var (
@@ -76,6 +85,12 @@ type bucket struct {
 	lastUpdated  time.Time
 }
 
+// unverifiedCandidate is an ENR-less node awaiting endpoint proof.
+type unverifiedCandidate struct {
+	node  *enode.Node
+	added time.Time
+}
+
 // Table is a Kademlia-like routing table for node discovery
 type Table struct {
 	mu      sync.RWMutex
@@ -83,6 +98,11 @@ type Table struct {
 	buckets [nBuckets]*bucket
 	closed  bool
 	stopCh  chan struct{} // audit-fix: stop channel for reputationDecayLoop goroutine
+
+	// unverified quarantines ENR-less nodes until endpoint ownership is proven
+	// via PING/PONG (see AddEndpointVerifiedNode). Kept out of buckets so
+	// injected neighbors cannot occupy routing slots or be dialed.
+	unverified map[enode.ID]*unverifiedCandidate
 
 	// Sybil attack protection
 	reputationMgr *ReputationManager
@@ -120,6 +140,7 @@ func NewTable(cfg *Config) (*Table, error) {
 		reputationMgr:    NewReputationManager(),
 		stopCh:           make(chan struct{}),
 		skipIDValidation: cfg.SkipIDValidation,
+		unverified:       make(map[enode.ID]*unverifiedCandidate),
 	}
 
 	// Initialize buckets
@@ -255,8 +276,81 @@ func (t *Table) AddTrustedNode(n *enode.Node) error {
 	return nil
 }
 
-// addNode adds a node without locking (internal use)
+// addNode adds a node without locking (internal use). ENR-less nodes are
+// quarantined in the unverified candidate pool until endpoint proof arrives.
 func (t *Table) addNode(n *enode.Node) error {
+	return t.addNodeInternal(n, false)
+}
+
+// AddEndpointVerifiedNode adds a node whose endpoint ownership has been proven
+// by a completed PING/PONG exchange. ENR-less nodes are accepted directly into
+// the routing table from this path.
+func (t *Table) AddEndpointVerifiedNode(n *enode.Node) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.closed {
+		return ErrTableClosed
+	}
+	return t.addNodeInternal(n, true)
+}
+
+// recordQuota charges one per-IP/subnet slot for n.
+func (t *Table) recordQuota(n *enode.Node) error {
+	if ip := n.IP(); ip != nil {
+		return t.reputationMgr.RecordIPConnection(ip.String())
+	}
+	return nil
+}
+
+// swapNodeIP moves the IP quota slot when an existing node rotates endpoint.
+func (t *Table) swapNodeIP(oldNode, newNode *enode.Node) error {
+	if newIP := newNode.IP(); newIP != nil {
+		if err := t.reputationMgr.RecordIPConnection(newIP.String()); err != nil {
+			return err
+		}
+	}
+	if oldIP := oldNode.IP(); oldIP != nil {
+		t.reputationMgr.ReleaseIPConnection(oldIP.String())
+	}
+	return nil
+}
+
+// addUnverified stores an ENR-less node in the quarantine pool. Caller must
+// hold t.mu.
+func (t *Table) addUnverified(n *enode.Node) error {
+	if t.unverified == nil {
+		t.unverified = make(map[enode.ID]*unverifiedCandidate)
+	}
+	if existing, ok := t.unverified[n.ID()]; ok {
+		existing.node = n
+		return nil
+	}
+	if ip := n.IP(); ip != nil {
+		ipStr := ip.String()
+		perIP := 0
+		for id, c := range t.unverified {
+			if id == n.ID() || c.node.IP() == nil {
+				continue
+			}
+			if c.node.IP().String() == ipStr {
+				perIP++
+			}
+		}
+		if perIP >= maxUnverifiedPerIP {
+			return nil
+		}
+	}
+	if len(t.unverified) >= maxUnverifiedCandidates {
+		// Fail closed: never evict existing candidates just to admit new ones.
+		return nil
+	}
+	t.unverified[n.ID()] = &unverifiedCandidate{node: n, added: time.Now()}
+	return nil
+}
+
+// addNodeInternal inserts a node. Caller must hold t.mu.
+func (t *Table) addNodeInternal(n *enode.Node, endpointVerified bool) error {
 	if n == nil {
 		return nil
 	}
@@ -275,6 +369,47 @@ func (t *Table) addNode(n *enode.Node) error {
 		}
 	}
 
+	// Find the appropriate bucket
+	bucketIdx := t.bucketIndex(n.ID())
+	b := t.buckets[bucketIdx]
+
+	// Deduplicate before charging IP quota so repeated refreshes of an
+	// already-known node cannot drain the per-IP connection budget.
+	for i, entry := range b.entries {
+		if entry.ID() == n.ID() {
+			if !entry.IP().Equal(n.IP()) {
+				if err := t.swapNodeIP(entry, n); err != nil {
+					return err
+				}
+			}
+			// Move to front (most recently seen)
+			copy(b.entries[1:i+1], b.entries[:i])
+			b.entries[0] = n
+			b.lastUpdated = time.Now()
+			// Increase reputation for active nodes
+			t.reputationMgr.IncreaseReputation(n.ID(), 1)
+			return nil
+		}
+	}
+	for i, entry := range b.replacements {
+		if entry.ID() == n.ID() {
+			if !entry.IP().Equal(n.IP()) {
+				if err := t.swapNodeIP(entry, n); err != nil {
+					return err
+				}
+			}
+			copy(b.replacements[1:i+1], b.replacements[:i])
+			b.replacements[0] = n
+			return nil
+		}
+	}
+
+	// Quarantine ENR-less nodes until endpoint ownership is proven via
+	// PING/PONG; skipIDValidation is only used by scale tests.
+	if !n.HasENR() && !t.skipIDValidation && !endpointVerified {
+		return t.addUnverified(n)
+	}
+
 	// Check reputation threshold (allow bootstrap nodes to bypass)
 	reputation := t.reputationMgr.GetReputation(n.ID())
 	if reputation < MinReputationThreshold {
@@ -286,32 +421,11 @@ func (t *Table) addNode(n *enode.Node) error {
 		}
 	}
 
-	// Check IP connection limits
-	if n.IP() != nil {
-		if err := t.reputationMgr.RecordIPConnection(n.IP().String()); err != nil {
-			return err
-		}
-	}
-
-	// Find the appropriate bucket
-	bucketIdx := t.bucketIndex(n.ID())
-	b := t.buckets[bucketIdx]
-
-	// Check if node already exists
-	for i, entry := range b.entries {
-		if entry.ID() == n.ID() {
-			// Move to front (most recently seen)
-			copy(b.entries[1:i+1], b.entries[:i])
-			b.entries[0] = n
-			b.lastUpdated = time.Now()
-			// Increase reputation for active nodes
-			t.reputationMgr.IncreaseReputation(n.ID(), 1)
-			return nil
-		}
-	}
-
 	// Add to bucket if not full
 	if len(b.entries) < bucketSize {
+		if err := t.recordQuota(n); err != nil {
+			return err
+		}
 		b.entries = append([]*enode.Node{n}, b.entries...)
 		b.lastUpdated = time.Now()
 		if t.onNodeAdded != nil {
@@ -319,29 +433,28 @@ func (t *Table) addNode(n *enode.Node) error {
 		}
 		// Increase reputation for successfully added nodes
 		t.reputationMgr.IncreaseReputation(n.ID(), 2)
+		if endpointVerified {
+			delete(t.unverified, n.ID())
+		}
 		return nil
 	}
 
 	// R32-P1-06 FIX (2026-07-28): Bucket is full. Instead of silently
 	// dropping the new node, probe the oldest entry (tail of b.entries).
 	// If it doesn't respond, evict it and add the new node in its place.
-	// This prevents stale/offline nodes from permanently occupying bucket
-	// slots. The ping runs asynchronously to avoid blocking addNode (which
+	// The ping runs asynchronously to avoid blocking addNode (which
 	// holds t.mu) on a multi-second network round-trip.
 	if t.pinger != nil && len(b.entries) > 0 {
 		oldest := b.entries[len(b.entries)-1]
 		// Add to replacements first so the probe can promote it on success.
-		alreadyInReplacements := false
-		for i, entry := range b.replacements {
-			if entry.ID() == n.ID() {
-				copy(b.replacements[1:i+1], b.replacements[:i])
-				b.replacements[0] = n
-				alreadyInReplacements = true
-				break
+		if len(b.replacements) < maxReplacements {
+			if err := t.recordQuota(n); err != nil {
+				return err
 			}
-		}
-		if !alreadyInReplacements && len(b.replacements) < maxReplacements {
 			b.replacements = append([]*enode.Node{n}, b.replacements...)
+			if endpointVerified {
+				delete(t.unverified, n.ID())
+			}
 		}
 		// Async probe: if oldest fails to respond, evict it and promote
 		// the new node (or the most recent replacement) into entries.
@@ -351,17 +464,14 @@ func (t *Table) addNode(n *enode.Node) error {
 	}
 
 	// Bucket is full and no pinger configured — add to replacements
-	for i, entry := range b.replacements {
-		if entry.ID() == n.ID() {
-			// Already in replacements, move to front
-			copy(b.replacements[1:i+1], b.replacements[:i])
-			b.replacements[0] = n
-			return nil
-		}
-	}
-
 	if len(b.replacements) < maxReplacements {
+		if err := t.recordQuota(n); err != nil {
+			return err
+		}
 		b.replacements = append([]*enode.Node{n}, b.replacements...)
+		if endpointVerified {
+			delete(t.unverified, n.ID())
+		}
 	}
 
 	return nil
@@ -415,6 +525,11 @@ func (t *Table) probeAndEvict(bucketIdx int, oldest *enode.Node, candidateID eno
 	}
 	// Evict the oldest.
 	b.entries = b.entries[:len(b.entries)-1]
+	// Release the evicted node's IP quota slot so repeated evictions cannot
+	// permanently drain the per-IP/subnet budget.
+	if ip := oldest.IP(); ip != nil {
+		t.reputationMgr.ReleaseIPConnection(ip.String())
+	}
 	if t.onNodeRemoved != nil {
 		t.onNodeRemoved(oldest)
 	}
