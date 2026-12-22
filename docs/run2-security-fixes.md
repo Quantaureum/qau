@@ -8,9 +8,13 @@ applied in the local `fix/audit-run2-20261222` worktree.
 
 ## Consensus, staking and contracts
 
-- **R9 header finality lowering**: `HeaderFinalityCheckpointsValidForHeader`
-  now rejects justified/finalized epochs lower than the parent's values, so a
-  malicious proposer cannot wedge subsequent honest headers after activation.
+- **R9 header finality guard**: parent-relative jump/decrease bounds were
+  removed from `HeaderFinalityCheckpointsValidForHeader`. Post-activation
+  header finality values are never adopted (`adoptHeaderFinality` returns
+  false), and per-node local QPOS checkpoints legitimately differ after a
+  restart; parent-relative bounds rejected honest headers and stalled the
+  chain during the rollout. Validation now enforces only structural bounds
+  (`justifiedEpoch < headerEpoch`, `finalizedEpoch <= justifiedEpoch`).
 - **stQAU `extractForStaking`**: the liquid-backing gate now computes
   `SELFBALANCE - totalQueued` directly and reverts when `totalQueued >
   SELFBALANCE` (the previous effective-backing minus outstanding subtraction
