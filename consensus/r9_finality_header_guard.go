@@ -49,31 +49,14 @@ func HeaderFinalityCheckpointsValidForHeader(justifiedEpoch, finalizedEpoch, hea
 	if justifiedEpoch >= headerEpoch || finalizedEpoch > justifiedEpoch {
 		return false
 	}
-	if parentEpoch > headerEpoch {
-		return false
-	}
-	// Parent bound: finality may advance or retreat at most one epoch per
-	// elapsed epoch plus one within-epoch step. Audit run-2 originally
-	// rejected *any* decrease relative to the parent, but honest QPOS
-	// justified/finalized values can legitimately lag a parent header by one
-	// epoch (post-activation adoption is disabled and local quorum
-	// attestations can arrive at slightly different times per node), which
-	// would reject honest blocks and halt the chain. Bounding the absolute
-	// change in either direction still rejects a proposer dropping
-	// checkpoints to zero/1 (the wedge described by the audit) while
-	// tolerating honest one-step lag.
-	allowance := headerEpoch - parentEpoch + 1
-	if justifiedEpoch > parentJustifiedEpoch && justifiedEpoch-parentJustifiedEpoch > allowance {
-		return false
-	}
-	if parentJustifiedEpoch > justifiedEpoch && parentJustifiedEpoch-justifiedEpoch > allowance {
-		return false
-	}
-	if finalizedEpoch > parentFinalizedEpoch && finalizedEpoch-parentFinalizedEpoch > allowance {
-		return false
-	}
-	if parentFinalizedEpoch > finalizedEpoch && parentFinalizedEpoch-finalizedEpoch > allowance {
-		return false
-	}
+	// Header-supplied finality values are never adopted into QPOS at/after
+	// this activation (node/r30_header_finality_bounds.go returns false), so
+	// parent-relative progression bounds only add a liveness hazard: honest
+	// nodes restore slightly different local QPOS checkpoints after a
+	// restart and their headers legitimately jump/lag across epochs. Keep
+	// only the structural bounds above so the fields remain inert metadata.
+	_ = parentEpoch
+	_ = parentJustifiedEpoch
+	_ = parentFinalizedEpoch
 	return true
 }

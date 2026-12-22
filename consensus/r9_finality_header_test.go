@@ -24,8 +24,11 @@ func TestR9_HeaderFinalityCheckpointsForHeader(t *testing.T) {
 		{"current-epoch-justified-rejected", 10, 10, 10, 9, 8, 7, false},
 		{"current-epoch-justified-equal-header", 10, 9, 10, 9, 8, 7, false},
 		{"finalized-gt-justified-rejected", 9, 10, 10, 9, 8, 7, false},
-		{"parent-bound-justified-jump-rejected", 9, 8, 10, 10, 7, 6, false},
-		{"parent-bound-huge-jump-rejected", 9, 8, 10, 9, 0, 0, false},
+		// Header finality values are inert at/after activation (adoption is
+		// disabled), so per-node checkpoint jumps relative to the parent are
+		// allowed as long as the structural past/finalized bounds hold.
+		{"parent-relative-jump-accepted-structurally", 9, 8, 10, 10, 7, 6, true},
+		{"parent-relative-lowering-accepted-structurally", 9, 8, 10, 9, 0, 0, true},
 		{"inactive-below-activation", 9, 8, 9, 8, 7, 6, true},
 	}
 	for _, tc := range cases {
