@@ -900,9 +900,21 @@ func (q *QPOS) AddStakingValidator(addr types.Address, stake *big.Int) bool {
 	if validatorsCapExceeded(vs.Size()) {
 		return false
 	}
+	// EPOCH-PENALTY-ATOMICITY: a base stake update must not erase a previously
+	// persisted strict epoch stake penalty. Apply the recorded cumulative
+	// penalty to the effective stake passed to the ValidatorSet.
+	effectiveStake := stake
+	if stake != nil {
+		if p := q.epochStakePenalties[addr]; p != nil && p.Sign() > 0 {
+			effectiveStake = new(big.Int).Sub(effectiveStake, p)
+			if effectiveStake.Sign() < 0 {
+				effectiveStake = big.NewInt(0)
+			}
+		}
+	}
 	// C21-004 FIX: Use ValidatorSet's public API instead of directly accessing
 	// internal fields. This ensures proper locking via vs.mu and invariant enforcement.
-	added := vs.AddValidator(addr, stake)
+	added := vs.AddValidator(addr, effectiveStake)
 
 	// Clear shuffle cache when validators change
 	q.shuffleCache = make(map[uint64][]int)

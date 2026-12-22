@@ -4,7 +4,8 @@ Source audit run-2 was executed against commit `7c6ddc9` (branch
 `fix/ghsa-r9-20261222`). The full structured report, coverage ledger,
 needs-validation list and evidence live outside the repository under
 `security-audit-skill/qau/run-2`. This document summarizes the source fixes
-applied in the local `fix/audit-run2-20261222` worktree.
+applied in the local `fix/audit-run2-20261222` worktree and its
+`fix/audit-run2-consensus` follow-up branch.
 
 ## Consensus, staking and contracts
 
@@ -85,12 +86,53 @@ applied in the local `fix/audit-run2-20261222` worktree.
   `stakeall` no longer accepts the keystore password in argv (env, TTY prompt or
   piped stdin; password slice zeroized).
 
-## Open findings requiring coordinated consensus / rollup work
+## Consensus remediation follow-up (audit run-2)
 
-The audit also confirmed source findings left open in this patch: the epoch
-census proposer table is not authenticated against elected proposers;
-session-key rotation/revocation is not enforced for block proposal signatures;
-epoch penalty collection mutates shared QPOS stake outside StateDB rollback;
-and rollup fraud-proof verification still conflates deterministic batch
-execution failure with an invalid proof (tracked in NEEDS-VALIDATION.md). Deployment-dependent activation/config checks and CI deploy-workflow
-controls are tracked in the external `NEEDS-VALIDATION.md`.
+The three remaining confirmed consensus findings are fixed behind coordinated
+activation epochs (all default 0 so historical replay stays byte-identical):
+
+- **Census proposer-table authentication**
+  (`audit2/census-proposer-table-unauthenticated`,
+  `epochRewardsCensusProposerVerifyActivationEpoch`): from the activation
+  epoch onward, every `slot -> proposer index` entry in an epoch-boundary
+  census must equal the deterministic elected proposer for that slot,
+  translated into the canonical reward index domain; entries for slots outside
+  the rewarded epoch are rejected, and a missing entry voids the slot's
+  proposer share instead of falling back to canonical index 0. The producer
+  filter applies the same predicate. `VerifyAttestationCensus` runs the
+  proposer-table gate independently of CENSUS-VERIFY.
+- **Session-key / revocation enforcement for block proposals**
+  (`audit2/session-key-block-signing-gap`,
+  `blockSessionKeyEnforcementActivationEpoch`): block proposals are resolved
+  through `BlockProducer.activeSigningKey(epoch)` (fail-closed on missing or
+  mismatched local session key, refusal at/after revocation) and block
+  signature validation resolves the epoch-effective key via the new optional
+  `core.EpochValidatorLookup` interface. Revoked identities are rejected
+  before TSS/group fallback paths; an active session key bypasses TSS/group
+  acceptance so only the session key can authorize the header. The node
+  `epochValidatorKeyLookup` adapter joins `ValidatorManager` and the QPOS
+  session-key registry; far-behind sync and fork rollback queue a canonical
+  registry replay so validation never runs on a stale registry.
+- **State-atomic epoch stake penalties**
+  (`audit2/epoch-penalty-outside-state-rollback`,
+  `epochPenaltyStateAtomicityActivationEpoch`): strict epoch penalties record
+  stake-backed debits in deterministic staking-contract storage (cumulative
+  per-validator ledger slot) and apply them to QPOS only after block
+  acceptance (`Promote` in production, final root validation in the syncer).
+  StateDB rollback reverts the ledger entry, startup hydrates QPOS from the
+  ledger (and `AddStakingValidator` preserves recorded penalties across base
+  stake updates), and fork/rebuild rollbacks reconcile QPOS from the restored
+  state. Storage-only dirty accounts now capture an account before-image so
+  rollback restores rather than deletes pre-existing accounts.
+
+Regression coverage: `consensus/audit2_census_proposer_table_test.go`,
+`core/audit2_block_session_key_test.go`,
+`node/audit2_session_key_signing_test.go` and
+`node/audit2_epoch_penalty_atomicity_test.go`.
+
+## Open findings requiring coordinated rollup work
+
+Rollup fraud-proof verification still conflates deterministic batch execution
+failure with an invalid proof (tracked in NEEDS-VALIDATION.md).
+Deployment-dependent activation/config checks and CI deploy-workflow controls
+are tracked in the external `NEEDS-VALIDATION.md`.

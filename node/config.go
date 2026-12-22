@@ -276,6 +276,36 @@ type Config struct {
 	// epoch that is armed but strictly earlier than the canonical-order
 	// epoch.
 	EpochRewardsCensusVerifyActivationEpoch uint64 `json:"epochRewardsCensusVerifyActivationEpoch,omitempty"`
+	// EpochRewardsCensusProposerVerifyActivationEpoch is the first epoch whose
+	// epoch-boundary census proposer table is bound to the deterministic
+	// proposer election: every table entry must name the elected proposer for
+	// its slot (in the canonical reward index domain) instead of any in-range
+	// index. Fixes audit run-2 finding
+	// audit2/census-proposer-table-unauthenticated, where an epoch-boundary
+	// proposer could redirect the whole proposer reward pool. 0 / unset =
+	// legacy range-only check for every epoch (required for historical replay).
+	// Arm only at a coordinated network upgrade with the SAME future epoch on
+	// every node; a divergent value changes block validity at the boundary.
+	EpochRewardsCensusProposerVerifyActivationEpoch uint64 `json:"epochRewardsCensusProposerVerifyActivationEpoch,omitempty"`
+	// BlockSessionKeyEnforcementActivationEpoch is the first block epoch whose
+	// proposal signature is verified against the epoch-bounded effective
+	// validator key (active session key when registered) and rejected when
+	// the validator identity is revoked at that epoch. 0 / unset = legacy
+	// base-identity-key verification for every epoch (historical replay).
+	// Fixes audit run-2 finding audit2/session-key-block-signing-gap. MUST be
+	// identical on every node and armed only at a coordinated future epoch.
+	BlockSessionKeyEnforcementActivationEpoch uint64 `json:"blockSessionKeyEnforcementActivationEpoch,omitempty"`
+	// EpochPenaltyStateAtomicityActivationEpoch is the first boundary block
+	// epoch whose strict epoch penalties record stake-backed debits in
+	// deterministic state storage and defer the QPOS stake mutation until the
+	// block is accepted (rolled back with StateDB, hydrated on restart).
+	// 0 / unset = legacy settlement without the state ledger (historical
+	// replay; accepted blocks still apply the debit only after acceptance).
+	// Fixes audit run-2 finding
+	// audit2/epoch-penalty-outside-state-rollback. MUST be identical on every
+	// node and armed only at a coordinated future epoch because the ledger
+	// storage entry participates in the state root when a stake penalty fires.
+	EpochPenaltyStateAtomicityActivationEpoch uint64 `json:"epochPenaltyStateAtomicityActivationEpoch,omitempty"`
 	// ProposerRootSelfCheckActivationEpoch is the first epoch in which the
 	// block producer refuses to sign an empty non-boundary block whose
 	// computed state root differs from the parent header's root: an identity

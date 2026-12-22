@@ -9,6 +9,7 @@ package core
 // significant portions of chain history.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -99,6 +100,10 @@ var (
 	ErrInvalidProposer       = errors.New("invalid block proposer")
 	ErrInvalidVRFProof       = errors.New("invalid VRF proof")
 	ErrInvalidSignature      = errors.New("invalid block signature")
+	// ErrValidatorRevoked is returned when a block header is proposed by a
+	// validator whose identity was revoked at or before the header epoch.
+	// Enforced only under consensus.BlockSessionKeyEnforcementActive.
+	ErrValidatorRevoked = errors.New("validator identity revoked at epoch")
 	// ErrSlotGapTooLarge is returned when header.Slot jumps more than
 	// MaxSlotGap slots ahead of parent.Slot (R37-P0-01 slot inflation).
 	ErrSlotGapTooLarge = errors.New("slot gap exceeds maximum allowed")
@@ -136,6 +141,17 @@ type ValidatorLookup interface {
 	GetValidatorPublicKey(addr types.Address) ([]byte, error)
 	// IsValidator returns true if the address is a registered validator
 	IsValidator(addr types.Address) bool
+}
+
+// EpochValidatorLookup is an optional extension of ValidatorLookup that
+// resolves the effective block-signing key for a validator at a specific
+// header epoch, applying session-key rotation history and revocation state.
+// Implementations MUST return an error wrapping ErrValidatorRevoked when the
+// identity is revoked at that epoch and MUST fail closed when the session-key
+// registry is unavailable. Enforced in ValidateSignature only at or after
+// consensus.BlockSessionKeyEnforcementActive(header.Epoch).
+type EpochValidatorLookup interface {
+	GetValidatorPublicKeyAtEpoch(addr types.Address, epoch uint64) ([]byte, error)
 }
 
 // MultiSigRosterProvider supplies the on-chain signer roster for verifying
@@ -2743,6 +2759,45 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 		return ErrInvalidSignature
 	}
 
+	// Audit run-2: epoch-bounded session-key and revocation enforcement for
+	// block proposal signatures. Below the activation epoch this block is
+	// inert (legacy base-key verification stays byte-for-byte identical for
+	// historical replay). At/after it, the effective key for header.Epoch is
+	// resolved first: a revoked identity is rejected before any fallback
+	// verification path (including TSS/group signatures), and when an active
+	// session key differs from the base identity key the TSS/group acceptance
+	// branches are bypassed so only the session key can authorize the header.
+	enforceEpochKey := consensus.BlockSessionKeyEnforcementActive(header.Epoch)
+	var epochKeyBytes []byte
+	sessionKeyActive := false
+	if enforceEpochKey {
+		epochLookup, ok := validatorLookup.(EpochValidatorLookup)
+		if validatorLookup == nil || !ok {
+			return fmt.Errorf("%w: epoch validator key lookup not configured", ErrInvalidSignature)
+		}
+		keyBytes, keyErr := epochLookup.GetValidatorPublicKeyAtEpoch(header.ProposerAddr, header.Epoch)
+		if keyErr != nil {
+			if errors.Is(keyErr, ErrValidatorRevoked) {
+				return fmt.Errorf("%w: %w", ErrInvalidSignature, keyErr)
+			}
+			if errors.Is(keyErr, ErrInvalidProposer) {
+				return ErrInvalidProposer
+			}
+			logging.Global().Debug("epoch validator key lookup failed", map[string]any{
+				"height": header.Height,
+				"epoch":  header.Epoch,
+				"err":    keyErr.Error(),
+			})
+			return fmt.Errorf("%w: %v", ErrInvalidSignature, keyErr)
+		}
+		baseKeyBytes, baseErr := validatorLookup.GetValidatorPublicKey(header.ProposerAddr)
+		if baseErr != nil {
+			return ErrInvalidProposer
+		}
+		epochKeyBytes = keyBytes
+		sessionKeyActive = !bytes.Equal(epochKeyBytes, baseKeyBytes)
+	}
+
 	// C21-006 FIX (R49e, 2026-08-05): TSS threshold signing via SignWithRetry
 	// produces a standard Dilithium3-format signature (3293 bytes) signed with
 	// the GROUP key, not a 4064-byte GM-QTD combined signature. The previous
@@ -2759,7 +2814,7 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 	// is exclusively TSS). If TSS verification fails AND the signature is 3293
 	// bytes, fall through to individual Dilithium3 verification (the signature
 	// might be a genuine individual signature, not a TSS signature).
-	if tssVerifier != nil && tssVerifier.HasGroupPublicKey() {
+	if !sessionKeyActive && tssVerifier != nil && tssVerifier.HasGroupPublicKey() {
 		if err := tssVerifier.VerifyCombinedSignature(header.Signature, signingData); err != nil {
 			bound := consensus.ComputeTSSCanonicalBinding(header.ChainID, header.Epoch, header.Slot, header.ProposerAddr, "block", signingData)
 			if err := tssVerifier.VerifyCombinedSignature(header.Signature, bound[:]); err == nil {
@@ -2787,7 +2842,7 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 	// a proposer is allowed to legitimately fall back to an individual
 	// signature at any time. With the gate unset (the default) the branch is
 	// inert and behavior is byte-for-byte identical to main 792226b.
-	if tssV1ActivationEpoch > 0 && header.Epoch >= tssV1ActivationEpoch &&
+	if !sessionKeyActive && tssV1ActivationEpoch > 0 && header.Epoch >= tssV1ActivationEpoch &&
 		sigLen == crypto.Dilithium3SignatureSize && tssV1GroupKeyLookup != nil {
 		if groupKeyBytes := tssV1GroupKeyLookup(header.Epoch); len(groupKeyBytes) > 0 {
 			if groupKey, err := crypto.PublicKeyFromBytes(groupKeyBytes); err == nil {
@@ -2810,9 +2865,15 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 		return fmt.Errorf("%w: validator lookup not configured", ErrInvalidSignature)
 	}
 
-	pubKeyBytes, err := validatorLookup.GetValidatorPublicKey(header.ProposerAddr)
-	if err != nil {
-		return ErrInvalidProposer
+	var pubKeyBytes []byte
+	if enforceEpochKey {
+		pubKeyBytes = epochKeyBytes
+	} else {
+		var err error
+		pubKeyBytes, err = validatorLookup.GetValidatorPublicKey(header.ProposerAddr)
+		if err != nil {
+			return ErrInvalidProposer
+		}
 	}
 
 	pubKey, err := crypto.PublicKeyFromBytes(pubKeyBytes)

@@ -2070,6 +2070,12 @@ func (a *forkRecoveryBackend) RollbackToFork(forkHeight uint64) (int, error) {
 			nodeLog.Error("ForkRecovery: stateDB.RollbackToHeight(%d) failed: %v", forkHeight, err)
 			return deleted, fmt.Errorf("stateDB.RollbackToHeight: %w", err)
 		}
+		var qpos *consensus.QPOS
+		if a.node.blockProducer != nil {
+			qpos = a.node.blockProducer.QPOS()
+		}
+		reconcileQPOSStakePenaltiesFromState(qpos, a.node.stateDB)
+		a.node.validatorKeysResyncPending.Store(true)
 		nodeLog.Info("ForkRecovery: stateDB rolled back to height %d", forkHeight)
 	}
 

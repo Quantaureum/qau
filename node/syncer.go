@@ -2035,6 +2035,7 @@ func (s *Syncer) rollbackFailedApply(blk *encoding.Block) error {
 	if err := s.stateDB.RollbackToHeight(height); err != nil {
 		return fmt.Errorf("%w: height=%d: %v", ErrStateRollbackAfterApply, height, err)
 	}
+	reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
 
 	if err := s.blockStore.DeleteBlockAtHeight(height); err != nil {
 		return fmt.Errorf("%w: height=%d: block delete failed after state rollback: %v",
@@ -2068,9 +2069,13 @@ func (s *Syncer) rollbackRebuildApply(height uint64) error {
 	if s.stateDB == nil || height == 0 {
 		return nil
 	}
-	return s.stateDB.WithExecutionFrame(func() error {
+	if err := s.stateDB.WithExecutionFrame(func() error {
 		return s.stateDB.RollbackToHeight(height)
-	})
+	}); err != nil {
+		return err
+	}
+	reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
+	return nil
 }
 
 // SetStrictStateRoot enables or disables strict state-root validation.
@@ -2321,6 +2326,10 @@ func (s *Syncer) escalateStateRootRetryExhaustion(height uint64, attempts int) {
 // the live insert loop apply tip blocks over a half-rebuilt state); the
 // replay's own completion releases it with a fresh retry budget.
 func (s *Syncer) RestartStateFromGenesis() {
+	// EPOCH-PENALTY-ATOMICITY: the caller wiped/replaced state, so the
+	// persisted stake-penalty ledger is now empty/restored; reconcile QPOS
+	// before replaying blocks so replayed penalties are not applied twice.
+	reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
 	s.SetFullSyncMode(true)
 	s.mu.Lock()
 	s.stateVerifiedHeight = 0
@@ -2488,16 +2497,32 @@ func (s *Syncer) applyEpochRewards(blk *encoding.Block) error {
 // Below the activation epoch the legacy unverified settlement applies
 // unchanged, keeping from-zero replay of chain history byte-identical.
 func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encoding.Block) error {
+	debits, err := applyEpochRewardsDetailed(qpos, stateDB, blk)
+	if err != nil {
+		return err
+	}
+	// Package-level wrapper retains immediate application semantics for the
+	// boot-time replay throwaway QPOS; block application paths call
+	// applyEpochRewardsDetailed and defer QPOS application until acceptance.
+	applyEpochStakePenalties(qpos, debits)
+	return nil
+}
+
+// applyEpochRewardsDetailed is ApplyEpochRewards for block-application paths:
+// under EPOCH-PENALTY-ATOMICITY it returns the state-persisted stake debits
+// without mutating QPOS, so the caller applies them only after commit and
+// state-root/root validation succeed.
+func applyEpochRewardsDetailed(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encoding.Block) ([]epochStakeDebit, error) {
 	if qpos == nil || stateDB == nil || blk == nil || blk.Header == nil {
-		return nil
+		return nil, nil
 	}
 	slot := blk.Header.Slot
 	if slot == 0 {
-		return nil
+		return nil, nil
 	}
 	slotInEpoch := slot % consensus.SlotsPerEpoch
 	if slotInEpoch != 0 {
-		return nil
+		return nil, nil
 	}
 	blockEpoch := consensus.SlotToEpoch(slot)
 	prevEpoch := blockEpoch - 1
@@ -2510,81 +2535,53 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	if stateDB.EpochRewardApplied(prevEpoch) {
 		syncLog.Info("M4-F2: epoch %d rewards already applied — skipping duplicate application for block %d slot %d",
 			prevEpoch, blk.Header.Height, slot)
-		return nil
+		return nil, nil
 	}
 
-	// CNS-EPH-001: Recompute rewards deterministically from the on-chain census
-	// embedded in this epoch-boundary block's header, so ALL nodes derive the
-	// SAME rewards as the proposer (path-independent). This is the root-cause
-	// fix for forks caused by differing P2P-collected attestation sets. Fall
-	// back to the locally computed rewards only if the header carries no usable
-	// census (e.g. pre-upgrade blocks).
-	// R57-EPH-REWARD-FIX (2026-08-09): Ethereum-aligned determinism fix.
-	//
-	// The epoch reward is now a PURE function of the census embedded in the
-	// block header (CNS-EPH-001). It is computed EXCLUSIVELY from that census;
-	// the previous GetEpochRewards(prevEpoch) fallback was REMOVED because it
-	// depended on each node's P2P-collected attestation set, which could differ
-	// across honest nodes → divergent rewards → divergent state roots → fork.
-	//
-	// If the header carries no valid census (or it fails to deserialize), we
-	// apply ZERO rewards — deterministically, on every node, because the
-	// proposer applies the same rule (it embeds the census it used, or embeds
-	// nothing and applies zero). There is no local fallback on either side, so
-	// the reward is byte-identical across proposer and all validators.
+	// R57-EPH-REWARD-FIX: rewards are computed EXCLUSIVELY from the on-chain
+	// census embedded in the boundary block header. No local fallback exists on
+	// either side, so every node derives the same reward/reward-zero verdict.
 	var rewards *consensus.EpochRewards
 	if censusData := blk.Header.Attestations; len(censusData) > 0 {
 		if atts, prop, err := consensus.DeserializeAttestationCensus(censusData); err == nil {
-			// R8-GHSA-mf75-3m76-43c8: in strict mode a boundary census must
-			// contain at least one attestation; omission/empty census can no
-			// longer skip rewards+penalties settlement.
 			if strictCensus && len(atts) == 0 {
-				return fmt.Errorf("block %d epoch %d attestation census is empty: %w: %w",
+				return nil, fmt.Errorf("block %d epoch %d attestation census is empty: %w: %w",
 					blk.Header.Height, prevEpoch, ErrCensusInvalid, errors.New("census contains no attestations"))
 			}
-			// GHSA-vgrq-2x72-7m5h (QNT-01): verify every census attestation
-			// signature against the chain-reconstructed signed payload BEFORE
-			// the census may influence settlement. Fail-closed: an error here
-			// rejects the block (the caller propagates it), so a fabricated
-			// census can neither mint attester/proposer rewards nor impose
-			// inactivity penalties on honest validators.
 			if err := qpos.VerifyAttestationCensus(prevEpoch, atts, prop); err != nil {
 				syncLog.Error("applyEpochRewards: block %d header census for epoch %d FAILED verification — rejecting block: %v",
 					blk.Header.Height, prevEpoch, err)
-				// GHSA-vgrq-2x72-7m5h: wrap the sentinel so ProcessBlock's
-				// M4-F1 removal path and rebuildRange's fail-closed stop can
-				// identify this as an INVALID block (not a transient apply
-				// failure) via errors.Is.
-				return fmt.Errorf("block %d epoch %d census failed verification: %w: %w",
+				return nil, fmt.Errorf("block %d epoch %d census failed verification: %w: %w",
 					blk.Header.Height, prevEpoch, ErrCensusInvalid, err)
 			}
 			rewards = qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
 		} else {
 			if strictCensus {
-				return fmt.Errorf("block %d epoch %d attestation census malformed: %w: %w",
+				return nil, fmt.Errorf("block %d epoch %d attestation census malformed: %w: %w",
 					blk.Header.Height, prevEpoch, ErrCensusInvalid, err)
 			}
 			syncLog.Warn("applyEpochRewards: block %d header census failed to deserialize: %v (applying zero rewards)",
 				blk.Header.Height, err)
 		}
 	} else if strictCensus {
-		return fmt.Errorf("block %d epoch %d missing attestation census: %w: %w",
+		return nil, fmt.Errorf("block %d epoch %d missing attestation census: %w: %w",
 			blk.Header.Height, prevEpoch, ErrCensusInvalid, errors.New("missing census"))
 	}
 	if rewards == nil {
-		return nil
+		return nil, nil
 	}
 	// Legacy mode keeps the historical zero-total early return; strict mode
 	// must still apply inactivity penalties and write the applied marker when
 	// TotalRewards happens to be zero.
 	if !strictCensus && rewards.TotalRewards.Sign() == 0 {
-		return nil
+		return nil, nil
 	}
 	validators := qpos.GetValidatorSet()
 	if validators == nil {
-		return nil
+		return nil, nil
 	}
 	vList := epochRewardTargets(validators.Validators(), prevEpoch)
+	settlement := newEpochPenaltySettlement(qpos, stateDB, strictCensus, consensus.EpochPenaltyStateAtomicityActive(blockEpoch))
 	if r87Diag() {
 		addrs := make([]string, 0, len(vList))
 		for i, v := range vList {
@@ -2613,18 +2610,18 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	}
 	for idx, penalty := range rewards.Penalties {
 		if penalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
-			applyEpochPenalty(qpos, stateDB, vList[idx].Address, penalty, strictCensus)
+			settlement.apply(vList[idx].Address, penalty)
 		}
 	}
 	for idx, slashPenalty := range rewards.SlashingPenalties {
 		if slashPenalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
-			applyEpochPenalty(qpos, stateDB, vList[idx].Address, slashPenalty, strictCensus)
+			settlement.apply(vList[idx].Address, slashPenalty)
 		}
 	}
 	stateDB.MarkEpochRewardPending(prevEpoch, blk.Header.Height)
 	syncLog.Info("applyEpochRewards: block %d slot %d prevEpoch %d rewards=%s penalties=%s",
 		blk.Header.Height, slot, prevEpoch, rewards.TotalRewards.String(), rewards.TotalPenalties.String())
-	return nil
+	return settlement.deferred(), nil
 }
 
 // applyBlockInternal applies a block's transactions to the state.
@@ -2636,6 +2633,7 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	if blk == nil || blk.Header == nil || s.stateDB == nil {
 		return nil
 	}
+	var deferredStake []epochStakeDebit
 
 	// R4-07 (2026-10-21 audit) FIX: claim the exclusive execution frame of the
 	// live StateDB for the whole block transition (transaction execution, epoch
@@ -2733,8 +2731,10 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		// create a rebuild-to-resync failure loop. Applying rewards here is
 		// correct and cannot double-credit, because the replayed blocks are not
 		// in state.
-		if err := s.applyEpochRewards(blk); err != nil {
-			return err
+		var rewardErr error
+		deferredStake, rewardErr = applyEpochRewardsDetailed(s.qpos, s.stateDB, blk)
+		if rewardErr != nil {
+			return rewardErr
 		}
 		// AUDIT (2026) R2-HIGH-02 (NODE-): Empty blocks MUST also
 		// validate the state root. Previously the committed root was discarded
@@ -2773,6 +2773,7 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		} else {
 			s.reportStateRoot(blk.Header.Height, true)
 		}
+		applyEpochStakePenalties(s.qpos, deferredStake)
 		return nil
 	}
 
@@ -2876,10 +2877,12 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// state-root mismatch → rebuild↔resync death loop. rebuildRange replays
 	// only blocks not yet in state (R57), so their rewards are not credited and
 	// applying them here cannot double-credit.
-	if err := s.applyEpochRewards(blk); err != nil {
+	var rewardErr error
+	deferredStake, rewardErr = applyEpochRewardsDetailed(s.qpos, s.stateDB, blk)
+	if rewardErr != nil {
 		// GHSA-vgrq-2x72-7m5h: a boundary block whose header census fails
 		// signature verification is INVALID — reject it before commit.
-		return err
+		return rewardErr
 	}
 
 	if r87Diag() {
@@ -3014,6 +3017,7 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		}
 	}
 
+	applyEpochStakePenalties(s.qpos, deferredStake)
 	return nil
 }
 
@@ -6727,6 +6731,8 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) bool {
 				})
 				if err != nil {
 					syncLog.Error("rebuildState: failed to rollback stateDB to baseline %d: %v (continuing anyway, rebuild may fail)", baseline, err)
+				} else {
+					reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
 				}
 				// R123-ROLLBACK-EATS-BASELINE (2026-10-24): RollbackToHeight
 				// is >=-INCLUSIVE — it restores the post-(baseline-1) state

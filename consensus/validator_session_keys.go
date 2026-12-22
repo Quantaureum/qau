@@ -8,12 +8,16 @@
 //	    → QPOS.ApplyValidatorKeyTx(from, data, height)
 //	      → registry updated (lazy epoch-boundary promotion)
 //
-// Verification hot path:
+// Verification hot paths:
 //
 //	verifyAttestationSignature resolves the EFFECTIVE pubkey via
 //	EffectiveSessionPubKey(addr, currentEpoch). If a session key is active
 //	it — and ONLY it — is accepted; otherwise the validator's genesis
 //	base identity key is used. Fail-closed, no dual-acceptance window.
+//	Block header verification applies the same epoch-bounded resolution
+//	(plus revocation) through core.EpochValidatorLookup when
+//	BlockSessionKeyEnforcementActive(header.Epoch) is armed, and the
+//	block producer signs through activeSigningKey(epoch).
 //
 // Revocation semantics: a validator whose identity is revoked by its bound
 // Master address stops producing/attesting; attestations are rejected at the
@@ -46,6 +50,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/quantaureum/qau/types"
 )
@@ -56,6 +61,38 @@ const (
 	VKOpRotateSession byte = 0x02
 	VKOpRevoke        byte = 0x03
 )
+
+// blockSessionKeyEnforcementActivation gates epoch-bounded session-key and
+// revocation enforcement for block proposal signatures (audit run-2 finding
+// audit2/session-key-block-signing-gap). 0 (the default) keeps the legacy
+// base-identity-key verification for every block header, which is required so
+// from-zero replay of historical blocks reproduces the canonical chain. From
+// the configured epoch onward a block header's individual signature must be
+// signed by the validator's effective key at header.Epoch (the active session
+// key when one is registered) and a revoked validator's block is rejected.
+// Must be identical on every node and armed only at a coordinated future
+// epoch.
+var blockSessionKeyEnforcementActivation atomic.Uint64
+
+// SetBlockSessionKeyEnforcementActivation installs the activation epoch for
+// block proposal session-key/revocation enforcement. 0 disables it.
+func SetBlockSessionKeyEnforcementActivation(epoch uint64) {
+	blockSessionKeyEnforcementActivation.Store(epoch)
+}
+
+// BlockSessionKeyEnforcementActivation returns the configured activation epoch
+// (0 = disabled).
+func BlockSessionKeyEnforcementActivation() uint64 {
+	return blockSessionKeyEnforcementActivation.Load()
+}
+
+// BlockSessionKeyEnforcementActive reports whether block header signatures for
+// the given epoch must resolve the epoch-bounded effective key and revocation
+// state.
+func BlockSessionKeyEnforcementActive(epoch uint64) bool {
+	activation := blockSessionKeyEnforcementActivation.Load()
+	return activation != 0 && epoch >= activation
+}
 
 var vkMagic = []byte("QVK1")
 
@@ -426,6 +463,21 @@ func (q *QPOS) LoadVKSnapshot(data []byte) error {
 		reg.entries[e.ValidatorAddress] = e
 	}
 	return nil
+}
+
+// ResetVKRegistry clears the in-memory session-key registry. Node startup and
+// far-behind catch-up use it before replaying the canonical ValidatorKey
+// transaction history from the block store, so a stale snapshot can never
+// retain an orphaned key or revocation. Pure local maintenance; no consensus
+// state is mutated on-chain.
+func (q *QPOS) ResetVKRegistry() {
+	if q == nil {
+		return
+	}
+	reg := q.vkRegistry()
+	reg.mu.Lock()
+	reg.entries = make(map[types.Address]*ValidatorKeyState)
+	reg.mu.Unlock()
 }
 
 // vkRegistry returns the QPOS-attached registry, lazily initialized.

@@ -559,6 +559,13 @@ type QPOS struct {
 	// Reward tracking per epoch
 	epochRewards map[uint64]*EpochRewards
 
+	// EPOCH-PENALTY-ATOMICITY (audit run-2): cumulative strict epoch stake
+	// penalties already reflected in the ValidatorSet stakes, keyed by
+	// validator address. Populated from deterministic state storage at startup
+	// and reconciled after rollbacks; AddStakingValidator subtracts the recorded
+	// penalty from a base stake update so a restake cannot erase it.
+	epochStakePenalties map[types.Address]*big.Int
+
 	// CENSUS-PROP-STRICT (audit R7): number of epoch-census slots this node
 	// skipped because the on-chain proposer table carried no entry for an
 	// attested slot. The map zero value is not a proposer, so those slots are
@@ -745,6 +752,7 @@ func NewQPOS(validators *ValidatorSet) (*QPOS, error) {
 		slashingValidator:       sv,
 		slashingAuditLog:        NewSlashingAuditLog(),
 		vkReg:                   newVKRegistry(), // R131
+		epochStakePenalties:     make(map[types.Address]*big.Int),
 		evidenceQueue:           make([]*SlashingEvidence, 0),
 		stopCh:                  make(chan struct{}),
 		// R40-P0 FIX (2026-08-04): Wire the Dilithium3 verifier into the sync

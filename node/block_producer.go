@@ -2176,6 +2176,7 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 				newBlock.Header.Height, err))
 			return
 		}
+		applyEpochStakePenalties(bp.qpos, buildState.stakePenalties)
 	}
 
 	// Replace live state with our built state (and sync syncer's reference)
@@ -3236,8 +3237,9 @@ func (bp *BlockProducer) waitForFallback(slot uint64) bool {
 // Inspired by go-ethereum's miner.environment — separates block building
 // from the live chain state to prevent races.
 type blockBuildState struct {
-	stateDB     *state.StateDB
-	parentBlock *encoding.Block
+	stateDB        *state.StateDB
+	parentBlock    *encoding.Block
+	stakePenalties []epochStakeDebit
 }
 
 // buildBlock builds a complete block WITHOUT holding n.mu or modifying n.currentBlock.
@@ -3573,6 +3575,8 @@ func (bp *BlockProducer) buildBlock(
 				validators := bp.qpos.GetValidatorSet()
 				if validators != nil {
 					vList := epochRewardTargets(validators.Validators(), prevEpoch)
+					penaltySettlement := newEpochPenaltySettlement(bp.qpos, stateDB, strictCensus,
+						consensus.EpochPenaltyStateAtomicityActive(epoch))
 					if r87Diag() {
 						addrs := make([]string, 0, len(vList))
 						for i, v := range vList {
@@ -3605,7 +3609,7 @@ func (bp *BlockProducer) buildBlock(
 					for idx, penalty := range rewards.Penalties {
 						if penalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
 							addr := vList[idx].Address
-							applyEpochPenalty(bp.qpos, stateDB, addr, penalty, strictCensus)
+							penaltySettlement.apply(addr, penalty)
 							bpLog.Info("Epoch %d: Applied %s qau-wei inactivity penalty to validator %x",
 								prevEpoch, penalty.String(), addr[:8])
 						}
@@ -3613,10 +3617,13 @@ func (bp *BlockProducer) buildBlock(
 					for idx, slashPenalty := range rewards.SlashingPenalties {
 						if slashPenalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
 							addr := vList[idx].Address
-							applyEpochPenalty(bp.qpos, stateDB, addr, slashPenalty, strictCensus)
+							penaltySettlement.apply(addr, slashPenalty)
 							bpLog.Info("Epoch %d: Applied %s qau-wei slashing penalty to validator %x",
 								prevEpoch, slashPenalty.String(), addr[:8])
 						}
+					}
+					if buildState != nil {
+						buildState.stakePenalties = penaltySettlement.deferred()
 					}
 				}
 				// FIXED: Moved bpLog.Info INSIDE the `if rewards != nil && ...` block.
@@ -3846,16 +3853,39 @@ func (bp *BlockProducer) buildBlock(
 	}
 
 	// --- Sign block ---
+	// R131 + audit run-2 (session-key-block-signing-gap): resolve the epoch's
+	// effective signing key up front. A revoked identity fails closed before
+	// any signing path, and an active session key is used for the block header
+	// (bypassing the base-key TSS/group paths) so the base identity key never
+	// authorizes proposals after rotation.
+	signingKey, keyErr := bp.blockSigningKey(epoch)
+	if keyErr != nil {
+		bpLog.Error("Refusing to sign block %d: signing key unavailable: %v", newHeight, keyErr)
+		return nil
+	}
+	usingSessionKey := signingKey != nil && bp.qpos != nil && bp.sessionKey != nil && signingKey == bp.sessionKey
+
 	// TSS-R3-B-1 P1: when both proposal feature layers are open (env opt-in +
-	// activation epoch), the header is signed by the Dilithium3 v1 four-signer
-	// proposal session over the canonical TSS binding; on success the group
-	// signature is the header signature and the legacy paths below are skipped.
-	// A closed gate or a failed session returns nil, and every legacy path
-	// below runs byte-for-byte unchanged (the individual fallback preserved).
-	// Try TSS threshold signing first (for QTD integration). If TSS is not available
-	// or fails (e.g., insufficient participants for multi-node coordination), fall back
-	// to individual Dilithium3 signing. The block validator handles both signature types.
-	if v1GroupSig := bp.node.tdilithium3V1ProposalHeaderSignature(newBlock.Header); len(v1GroupSig) > 0 {
+	// activation epoch) and no session key is active, the header is signed by
+	// the Dilithium3 v1 four-signer proposal session over the canonical TSS
+	// binding; on success the group signature is the header signature and the
+	// legacy paths below are skipped. A closed gate or a failed session returns
+	// nil, and every legacy path below runs unchanged (individual fallback
+	// preserved). Try TSS threshold signing first (for QTD integration). If TSS
+	// is not available or fails, fall back to individual Dilithium3 signing.
+	// The block validator handles both signature types.
+	if usingSessionKey {
+		signingData := bp.computeSigningData(newBlock.Header)
+		if signingData == nil {
+			return nil
+		}
+		sig, err := signingKey.Sign(signingData)
+		if err != nil {
+			bpLog.Error("Failed to sign block %d with session key: %v", newHeight, err)
+			return nil
+		}
+		newBlock.Header.Signature = sig
+	} else if v1GroupSig := bp.node.tdilithium3V1ProposalHeaderSignature(newBlock.Header); len(v1GroupSig) > 0 {
 		newBlock.Header.Signature = v1GroupSig
 	} else if bp.qpos != nil && bp.qpos.HasThresholdSigner() {
 		signingData := bp.computeSigningData(newBlock.Header)
@@ -3912,9 +3942,11 @@ func (bp *BlockProducer) buildBlock(
 							bpLog.Debug("TSS signing failed for block %d, falling back to individual Dilithium3: %v", newHeight, err)
 						}
 					}
-					// Fall back to individual Dilithium3 signing
-					if bp.validatorKey != nil {
-						sig, err = bp.validatorKey.Sign(signingData)
+					// Fall back to individual Dilithium3 signing (legacy: a
+					// producer with no individual key still leaves the header
+					// unsigned, matching pre-session-key behavior).
+					if signingKey != nil {
+						sig, err = signingKey.Sign(signingData)
 						if err != nil {
 							bpLog.Error("Failed to sign block %d with individual key: %v", newHeight, err)
 							return nil
@@ -3924,8 +3956,8 @@ func (bp *BlockProducer) buildBlock(
 				newBlock.Header.Signature = sig
 			} else {
 				bpLog.Warn("Could not determine elected proposer for TSS signing block %d, using individual Dilithium3", newHeight)
-				if bp.validatorKey != nil {
-					sig, err := bp.validatorKey.Sign(signingData)
+				if signingKey != nil {
+					sig, err := signingKey.Sign(signingData)
 					if err != nil {
 						bpLog.Error("Failed to sign block %d with individual key: %v", newHeight, err)
 						return nil
@@ -3934,10 +3966,10 @@ func (bp *BlockProducer) buildBlock(
 				}
 			}
 		}
-	} else if bp.validatorKey != nil {
+	} else if signingKey != nil {
 		signingData := bp.computeSigningData(newBlock.Header)
 		if signingData != nil {
-			sig, err := bp.validatorKey.Sign(signingData)
+			sig, err := signingKey.Sign(signingData)
 			if err != nil {
 				bpLog.Error("Failed to sign block %d: %v", newHeight, err)
 				return nil
@@ -4617,6 +4649,7 @@ func (bp *BlockProducer) produceBlock(slot uint64) {
 				newBlock.Header.Height, err))
 			return
 		}
+		applyEpochStakePenalties(bp.qpos, buildState.stakePenalties)
 	}
 
 	if stateCopy != nil {

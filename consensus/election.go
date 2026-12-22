@@ -883,6 +883,47 @@ func (vs *ValidatorSet) ReduceStake(index int, penalty *big.Int) bool {
 	return true
 }
 
+// AdjustStake adds delta (negative to reduce, positive to increase) to the
+// validator's stake, clamping at zero, preserving its Active flag and updating
+// cumulative stakes/callback. Audit run-2: rollback reconciliation can restore
+// a previously collected epoch penalty, which needs an increase path that does
+// not reactivate the validator via AddValidator.
+func (vs *ValidatorSet) AdjustStake(index int, delta *big.Int) bool {
+	vs.mu.Lock()
+	if index < 0 || index >= len(vs.validators) {
+		vs.mu.Unlock()
+		return false
+	}
+	if delta == nil {
+		vs.mu.Unlock()
+		return false
+	}
+	v := vs.validators[index]
+	if v.Stake == nil {
+		v.Stake = big.NewInt(0)
+	}
+	newStake := new(big.Int).Add(v.Stake, delta)
+	if newStake.Sign() < 0 {
+		newStake = big.NewInt(0)
+	}
+	v.Stake = newStake
+	vs.recomputeCumulativeStakesLocked()
+
+	var cb func(types.Address, *big.Int)
+	var cbAddr types.Address
+	var cbStake *big.Int
+	if vs.onStakeChanged != nil {
+		cb = vs.onStakeChanged
+		cbAddr = v.Address
+		cbStake = new(big.Int).Set(v.Stake)
+	}
+	vs.mu.Unlock()
+	if cb != nil {
+		safeCallback("ValidatorSet.onStakeChanged", func() { cb(cbAddr, cbStake) })
+	}
+	return true
+}
+
 // FIX: SetStakeChangedCallback registers a callback invoked whenever
 // a validator's stake changes (slash, reduce, etc.). The node layer (L6) uses
 // this to sync the economics StakingManager's totalStaked tracker with the

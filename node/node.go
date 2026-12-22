@@ -696,6 +696,15 @@ type Node struct {
 	// syncStakingFromChain rescan (guarded by stakingResyncRunning).
 	stakingResyncPending atomic.Bool
 	stakingResyncRunning atomic.Bool
+	// R131-BLOCK-SIG: set when a block carrying a ValidatorKey op was committed
+	// while far behind (the live hook is skipped in that window). A full
+	// registry replay from the block store runs once the node catches up.
+	validatorKeysResyncPending   atomic.Bool
+	validatorKeysResyncRunning   atomic.Bool
+	validatorKeysResyncLastCheck atomic.Int64
+	// vkMu serializes live ValidatorKey op application with a full registry
+	// replay so a far-behind resync cannot drop a concurrent rotation/revoke.
+	vkMu sync.Mutex
 	// GHSA-j5w9: unix timestamp of the last rescan attempt. A node whose
 	// receipt frontier is still behind re-queues the rescan on every block;
 	// the truncated scan is cheap but must not run per-block.
@@ -813,6 +822,21 @@ func NewNode(cfg *Config) (*Node, error) {
 	// unverified settlement for every epoch, which is what from-zero replay
 	// of chain history requires until the network arms the verification.
 	consensus.SetEpochRewardsCensusVerifyActivation(cfg.EpochRewardsCensusVerifyActivationEpoch)
+
+	// CENSUS-PROPOSER-VERIFY: bind census proposer-table entries to the
+	// deterministic elected proposer per slot from the configured epoch
+	// onward. 0 keeps the legacy range-only check for historical replay.
+	consensus.SetEpochRewardsCensusProposerVerifyActivation(cfg.EpochRewardsCensusProposerVerifyActivationEpoch)
+
+	// R131-BLOCK-SIG: enforce epoch-bounded session-key and revocation
+	// resolution on block proposal signatures from the configured epoch
+	// onward. 0 preserves the legacy base-key path for historical replay.
+	consensus.SetBlockSessionKeyEnforcementActivation(cfg.BlockSessionKeyEnforcementActivationEpoch)
+
+	// EPOCH-PENALTY-ATOMICITY: record strict epoch stake debits in state
+	// storage and apply them to QPOS only after block acceptance. 0 preserves
+	// legacy immediate behavior for historical replay.
+	consensus.SetEpochPenaltyStateAtomicityActivation(cfg.EpochPenaltyStateAtomicityActivationEpoch)
 
 	// R136-PROPOSER-ROOT-SELF-CHECK: gate the producer's empty-block root
 	// self-check behind a network-coordinated activation epoch. 0 keeps the
@@ -2673,7 +2697,7 @@ func (n *Node) initConsensus() error {
 	// reachable by the branch.
 	n.blockValidator.SetTSSV1ProposalActivationEpoch(n.config.TSSV1ProposalActivationEpoch)
 
-	n.blockValidator.SetValidatorLookup(n.validatorManager)
+	n.blockValidator.SetValidatorLookup(&epochValidatorKeyLookup{node: n})
 	n.blockValidator.SetKeyVersionValidator(&defaultKeyVersionValidator{})
 
 	// AUDIT (2026) R4-ECON-02: Wire NonceReader so block validation
@@ -4603,6 +4627,9 @@ func (n *Node) initSyncer() error {
 		if r := n.livenessResolver.Load(); r != nil {
 			r.Invalidate()
 		}
+		// R131-BLOCK-SIG: rolled-back blocks may carry ValidatorKey ops;
+		// replay the registry from the canonical chain once caught up.
+		n.validatorKeysResyncPending.Store(true)
 		// R121-STAKING-CKPT-FORK (2026-12-21): a fork rollback can replace a
 		// block the staking scan checkpoint is anchored to; repair (truncate +
 		// re-anchor) in the background so a later boot does not fall back to a
@@ -4679,6 +4706,12 @@ func (n *Node) initSyncer() error {
 						"truncated, so local account state belongs to the abandoned branch",
 					forkHeight, err))
 			} else {
+				reconcileQPOSStakePenaltiesFromState(func() *consensus.QPOS {
+					if n.blockProducer != nil {
+						return n.blockProducer.QPOS()
+					}
+					return nil
+				}(), n.stateDB)
 				nodeLog.Info("OnForkRollback: stateDB rolled back to height %d successfully", forkHeight)
 			}
 		}
@@ -7151,6 +7184,7 @@ func (n *Node) runPendingStakingResync() {
 			nodeLog.Warn("R79: staking rescan failed, keeping it queued: %v", err)
 			return
 		}
+		n.reconcileQPOSStakePenalties()
 		n.syncQPOSValidatorsFromStaking()
 		n.stakingResyncPending.Store(false)
 		nodeLog.Info("R79: staking state replayed, total staked=%s", n.stakingManager.GetTotalStaked().String())
@@ -8411,6 +8445,10 @@ func (n *Node) startServices() error {
 
 	// Sync staking validators to QPOS validator set (must happen after block producer init)
 	if n.blockProducer != nil && n.stakingManager != nil {
+		// EPOCH-PENALTY-ATOMICITY: hydrate persisted stake penalties before the
+		// base staking stakes are installed; AddStakingValidator subtracts the
+		// recorded penalty from each base stake update.
+		n.reconcileQPOSStakePenalties()
 		n.syncQPOSValidatorsFromStaking()
 	}
 
@@ -10027,10 +10065,19 @@ func (n *Node) blockInsertLoop() {
 					// effects, because the roster is only deterministic when the
 					// validator set is a function of the applied blocks.
 					n.captureTDilithium3DKGEpochRosterFromBlock(blk)
+				} else if shouldSwitch && blockHasValidatorKeyTx(blk) {
+					// R131-BLOCK-SIG: the live validator-key hook was skipped
+					// in the far-behind sync window. Queue a full registry
+					// replay so session-key/revocation verification cannot run
+					// on a stale registry once the node catches up.
+					n.validatorKeysResyncPending.Store(true)
+					nodeLog.Warn("blockInsertLoop: validator-key tx in block %d skipped while syncing - registry replay queued",
+						blk.Header.Height)
 				}
 				// Always give a queued rescan a chance: it self-guards on
 				// "still far behind" and on "already running".
 				n.runPendingStakingResync()
+				n.runPendingValidatorKeysResync()
 
 				// Publish new block event for real-time subscribers (GraphQL, WS, etc.)
 				if shouldSwitch && n.eventBus != nil {
