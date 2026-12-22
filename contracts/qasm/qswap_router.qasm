@@ -16,18 +16,18 @@
 // CODECOPY'd to mem[0x100] for reading.
 //
 // ============ ABI ============
-//   addLiquidity(uint256 tokenAmt) payable 0x51c6590a
+//   addLiquidity(uint256 tokenAmt, uint256 deadline) payable 0x9cd441da
 //     native QAU value = CALLVALUE; the user's token must approve(Router) first
 //     flow: wqau.deposit{value}(pair) -> token.transferFrom(user,pair)
 //           -> pair.mint(user) -> LP goes straight to the user
 //     (simplified: pair.mint mints LP pro rata to pair balances; LP to = CALLER)
-//   removeLiquidity(uint256 lp) 0x9c8f9f23
+//   removeLiquidity(uint256 lp, uint256 deadline) 0x9d7de6b3
 //     the user first does pair.approve(Router, lp)
 //     flow: pairLP.transferFrom(user,router,lp) -> pair.burn(user)
-//   swapExactQauForToken(uint256 minOut) payable 0x57924ccd
+//   swapExactQauForToken(uint256 minOut, uint256 deadline) payable 0x37c689b3
 //     flow: wqau.deposit{value}(router) -> wqau.transfer(pair)
 //           -> compute out -> pair.swap(direction, out, user) -> assert received >= minOut
-//   swapTokenForQau(uint256 tokenIn, uint256 minQauOut) 0x6de9ca14
+//   swapTokenForQau(uint256 tokenIn, uint256 minQauOut, uint256 deadline) 0x60654f00
 //     the user first does token.approve(Router, tokenIn)
 //     flow: token.transferFrom(user,pair,tokenIn) -> compute out
 //           -> pair.swap(out, 0, router) -> wqau.withdraw(out) sends native to user
@@ -134,22 +134,22 @@ dispatch:
     AND
 
     DUP1
-    PUSH4 0x51c6590a
+    PUSH4 0x9cd441da
     EQ
     JUMPI @fn_add_liquidity
 
     DUP1
-    PUSH4 0x9c8f9f23
+    PUSH4 0x9d7de6b3
     EQ
     JUMPI @fn_remove_liquidity
 
     DUP1
-    PUSH4 0x57924ccd
+    PUSH4 0x37c689b3
     EQ
     JUMPI @fn_swap_qau_for_token
 
     DUP1
-    PUSH4 0x6de9ca14
+    PUSH4 0x60654f00
     EQ
     JUMPI @fn_swap_token_for_qau
 

@@ -746,6 +746,17 @@ func (q *QPOS) MarkValidatorSlashedByAddress(addr types.Address, permanent bool,
 
 	index := q.validators.GetValidatorIndex(addr)
 	if index < 0 {
+		// Audit run-2: a permanently slashed validator may already have left
+		// the active set (e.g. after a full unstake). Permanence must still be
+		// recorded in the address set so the withdraw gate remains closed;
+		// only temporary slashes require a live validator entry to unjail.
+		if permanent {
+			if q.permanentlySlashedAddrs == nil {
+				q.permanentlySlashedAddrs = make(map[types.Address]bool)
+			}
+			q.permanentlySlashedAddrs[addr] = true
+			return nil
+		}
 		return fmt.Errorf("validator %x not found in validator set", addr[:8])
 	}
 

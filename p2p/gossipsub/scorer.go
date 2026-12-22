@@ -267,6 +267,34 @@ type peerScore struct {
 	lastDecay time.Time
 }
 
+// maxScoredTopicsPerPeer bounds the arbitrary wire-supplied topic strings a
+// single peer can pin in its score record (audit run-2: unknown-topic IHAVE
+// entries previously grew this map without limit).
+const maxScoredTopicsPerPeer = 64
+
+// addTopic records a topic on the peer's score record while enforcing the
+// per-peer cap. Caller must hold ps.mu.
+func (s *peerScore) addTopic(topic string) {
+	if s.topics == nil {
+		s.topics = make(map[string]bool)
+	}
+	if s.topics[topic] {
+		return
+	}
+	if len(s.topics) >= maxScoredTopicsPerPeer {
+		return
+	}
+	s.topics[topic] = true
+}
+
+// RemovePeer drops a disconnected peer's score record so the scores map does
+// not grow monotonically across peer churn.
+func (ps *PeerScorer) RemovePeer(peerID PeerID) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	delete(ps.scores, peerID)
+}
+
 // NewPeerScorer creates a new peer scorer
 func NewPeerScorer() *PeerScorer {
 	return &PeerScorer{
@@ -283,10 +311,7 @@ func (ps *PeerScorer) RecordMessageDelivery(peerID PeerID, topic string) {
 	s := ps.getOrCreate(peerID)
 	s.msgsDelivered++
 	s.lastDelivery = time.Now()
-	if s.topics == nil {
-		s.topics = make(map[string]bool)
-	}
-	s.topics[topic] = true
+	s.addTopic(topic)
 }
 
 // RecordMessageSent records that we sent a message to a peer
@@ -308,10 +333,7 @@ func (ps *PeerScorer) RecordMeshJoin(peerID PeerID, topic string) {
 		s.inMesh = true
 		s.meshSince = time.Now()
 	}
-	if s.topics == nil {
-		s.topics = make(map[string]bool)
-	}
-	s.topics[topic] = true
+	s.addTopic(topic)
 }
 
 // RecordMeshLeave records that a peer left our mesh
@@ -360,10 +382,7 @@ func (ps *PeerScorer) RecordInvalidMessage(peerID PeerID, topic string) {
 	if s.penalty < minPenalty {
 		s.penalty = minPenalty
 	}
-	if s.topics == nil {
-		s.topics = make(map[string]bool)
-	}
-	s.topics[topic] = true
+	s.addTopic(topic)
 }
 
 // RecordDuplicate records that a peer sent a message we have already seen

@@ -52,6 +52,14 @@ func HeaderFinalityCheckpointsValidForHeader(justifiedEpoch, finalizedEpoch, hea
 	if parentEpoch > headerEpoch {
 		return false
 	}
+	// Audit run-2: checkpoints are a monotonic ratchet. A proposer must not be
+	// able to lower them below the parent: a lowered value would pass the
+	// upward-only bound below while making the next honest header (which
+	// carries the real, higher QPOS checkpoints) look like an oversized jump
+	// and be rejected by every peer.
+	if justifiedEpoch < parentJustifiedEpoch || finalizedEpoch < parentFinalizedEpoch {
+		return false
+	}
 	// Parent bound: finality may advance at most one epoch per elapsed epoch
 	// plus one within-epoch quorum step.
 	allowance := headerEpoch - parentEpoch + 1

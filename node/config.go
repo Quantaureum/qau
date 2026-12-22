@@ -1248,6 +1248,12 @@ func (c *Config) Validate() error {
 	if c.DevMode && c.NetworkID == MainnetNetworkID {
 		return fmt.Errorf("devMode must not be enabled on mainnet (networkId=%d)", c.NetworkID)
 	}
+	// Audit run-2: the legacy bare-concatenation DeFi signature format is
+	// ambiguous (field-boundary collisions) and must never be enabled on a
+	// production network, including via QAU_PRODUCTION=1.
+	if c.AllowLegacyDefiSignatures && (c.NetworkID == MainnetNetworkID || params.IsProduction(c.NetworkID)) {
+		return fmt.Errorf("allowLegacyDefiSignatures=true is forbidden on production networks (networkId=%d): legacy bare-concatenation signatures allow parameter-boundary collisions", c.NetworkID)
+	}
 
 	// AUDIT (2026) DA-FIX (CRITICAL): Mainnet hard guard for DA.
 	// The current DAS implementation uses hash placeholders for KZG

@@ -257,7 +257,7 @@ func main() {
 
 	// 3. router.addLiquidity(amt, deadline){value: amt QAU}
 	// Audit 2026-12-15: router ABI requires trailing deadline word.
-	selAddLiq := []byte{0x51, 0xc6, 0x59, 0x0a}
+	selAddLiq := []byte{0x9c, 0xd4, 0x41, 0xda}
 	deadline := big.NewInt(2_000_000_000)
 	calldata := append(append([]byte{}, selAddLiq...), pad32(amt)...)
 	calldata = append(calldata, pad32(deadline)...)

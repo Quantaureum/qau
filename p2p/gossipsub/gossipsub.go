@@ -863,6 +863,16 @@ func (gs *GossipSub) deliverMessage(msg *Message) {
 	if !isAllowedTopic(msg.Topic) {
 		return
 	}
+	// Audit run-2: drop messages for topics we are not subscribed to BEFORE
+	// running the validator or the costly Dilithium payload verifier. A peer
+	// previously could force up to 100 signature verifications per RPC on
+	// topics we never joined with no rate budget or penalty applied.
+	gs.topicsMu.RLock()
+	_, subscribed := gs.topics[msg.Topic]
+	gs.topicsMu.RUnlock()
+	if !subscribed {
+		return
+	}
 
 	// P2P-H01 (R24, 2026-07-25): Fulfill any pending IWANT promise for
 	// this message. The peer (regardless of who delivered it) provided
@@ -1229,7 +1239,10 @@ func (gs *GossipSub) handleControl(from PeerID, ctrl *ControlMessage) {
 	for _, ihave := range ihaves {
 		totalIHaveIDs += len(ihave.MessageIDs)
 	}
-	if !gs.allowIHave(from, totalIHaveIDs) {
+	// Audit run-2: count IHAVE entries as well as message IDs so empty-ID
+	// entries cannot bypass the per-peer budget and pin unbounded topics.
+	totalIHaveCost := totalIHaveIDs + len(ihaves)
+	if !gs.allowIHave(from, totalIHaveCost) {
 		// P2P-R21-H01: Penalize peers that exceed the IHAVE rate limit.
 		// Without this, a malicious peer can flood IHAVE at exactly the
 		// rate-limit ceiling forever, wasting our CPU on every RPC without
@@ -1323,6 +1336,9 @@ func (gs *GossipSub) heartbeatLoop() {
 func (gs *GossipSub) performHeartbeat() {
 	// Update peer list from transport
 	gs.syncPeers()
+	if gs.scorer != nil {
+		gs.scorer.CleanupStalePeers(time.Hour)
+	}
 
 	// R14-MED (2026-07-21): Periodic sweep of stale rate-limit tracker
 	// entries for graftRateLimit and iwantRateLimit. syncPeers() already
@@ -1490,6 +1506,9 @@ func (gs *GossipSub) syncPeers() {
 	for pid := range gs.peers {
 		if !connectedSet[pid] {
 			delete(gs.peers, pid)
+			if gs.scorer != nil {
+				gs.scorer.RemovePeer(pid)
+			}
 			// audit-fix: clean up iwantRateLimit to prevent map memory leak.
 			// Previously, disconnected peers were removed from gs.peers but
 			// their iwantRateTracker entries remained in iwantRateLimit forever.

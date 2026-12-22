@@ -254,10 +254,18 @@ type Syncer struct {
 	snapTargetHeader *encoding.BlockHeader
 	snapAccounts     map[types.Address][]byte
 	snapAccountCh    chan struct{}
+	// Audit run-2: cumulative bytes buffered in snapAccounts for the current
+	// account phase, bounded independently of the entry-count cap.
+	snapAccountBytes uint64
 	// AUDIT H-11: accounts for which the storage phase actually issued a
 	// request (derived from the imported account snapshot). Snap storage
 	// responses for any other account are unsolicited and rejected.
 	snapStorageWanted map[types.Address]bool
+	// Audit run-2: storage entries staged per account until the final page
+	// (MoreComing=false) is imported and VerifyImportedStorage succeeds. A
+	// peer that stops mid-stream can no longer leave unverified storage rows
+	// persisted in the state DB.
+	snapStoragePending map[types.Address][]p2p.SnapStorageEntry
 	// AUDIT-FULL IN-05 (2026-08-14): the peer serving this snap session.
 	// Requests are broadcast, so any peer may answer the FIRST state
 	// response; that peer is then pinned as the session's single server
@@ -2787,7 +2795,9 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	executor.SetUnstakeLedgerActivationHeight(s.unstakeWithdrawActivationHeight)
 	// R123-GHSA-m3h2: same permanently-slashed withdraw gate as block production.
 	if s.qpos != nil {
-		executor.SetUnstakeLedgerPermanentSlashLookup(s.qpos.IsPermanentlySlashedAddress)
+		executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
+			return s.qpos.IsPermanentlySlashedAddress(addr)
+		})
 	}
 	stateAdapter := &stateDBAdapter{stateDB: s.stateDB}
 
@@ -4825,11 +4835,13 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	// R12-NODE-002: Store header for state root verification after import.
 	s.snapTargetHeader = blk.Header
 	s.snapAccounts = make(map[types.Address][]byte)
+	s.snapAccountBytes = 0
 	s.snapAccountCh = make(chan struct{}, 1)
 	// AUDIT-FULL IN-05: new snap session — forget the previous server pin.
 	s.snapServerChosen = false
 	s.snapServerPeer = ""
 	s.snapStorageWanted = make(map[types.Address]bool)
+	s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	s.snapCodeWanted = make(map[types.Hash]bool)
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
@@ -4922,9 +4934,19 @@ func (s *Syncer) requestSnapState() {
 // cap aborts the snap attempt so sync restarts from another peer.
 const maxSnapAccounts = 1_000_000
 
+// maxSnapAccountBytes bounds the cumulative bytes of buffered snap accounts.
+// The 1,000,000-entry cap alone allowed gigabytes of attacker-controlled
+// account payloads (each account can be up to ~1 MiB) before triggering.
+const maxSnapAccountBytes uint64 = 256 << 20
+
 func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateResponse) {
 	s.mu.Lock()
 	if !s.snapSyncing {
+		s.mu.Unlock()
+		return
+	}
+	if resp.BlockHeight != s.snapTargetBlock {
+		syncLog.Warn("Snap sync: REJECTING state response for height %d (session target %d)", resp.BlockHeight, s.snapTargetBlock)
 		s.mu.Unlock()
 		return
 	}
@@ -4942,9 +4964,11 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 	imported := 0
 	for _, acc := range resp.Accounts {
 		if _, exists := s.snapAccounts[acc.Address]; !exists {
-			// AUDIT H-12: enforce the hard cap; abort on breach.
-			if len(s.snapAccounts) >= maxSnapAccounts {
-				syncLog.Error("Snap sync: ABORTING — account count exceeded hard cap %d (malicious or corrupt peer)", maxSnapAccounts)
+			accountCost := uint64(len(acc.Account)) + uint64(len(acc.Address))
+			// AUDIT H-12 + audit run-2: enforce both entry-count and cumulative
+			// byte caps; abort on breach.
+			if len(s.snapAccounts) >= maxSnapAccounts || s.snapAccountBytes+accountCost > maxSnapAccountBytes {
+				syncLog.Error("Snap sync: ABORTING — account count/byte hard cap exceeded (entries=%d bytes=%d; malicious or corrupt peer)", len(s.snapAccounts), s.snapAccountBytes+accountCost)
 				// SNAP-ORPHAN-FIX (F1): an aborted session must end exactly
 				// like the R111B/R58 fail-closed paths below — discard every
 				// key this import track still owns and force full sync.
@@ -4964,6 +4988,7 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 				s.snapSyncing = false
 				s.snapSyncCompleted = false
 				s.snapAccounts = nil
+				s.snapAccountBytes = 0
 				s.snapCodeWanted = nil
 				s.snapStorageWanted = nil
 				s.snapDataPhase = false
@@ -4975,6 +5000,7 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 				return
 			}
 			s.snapAccounts[acc.Address] = acc.Account
+			s.snapAccountBytes += accountCost
 			imported++
 		}
 	}
@@ -5388,6 +5414,7 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 	for _, addr := range storageAddrs {
 		s.snapStorageWanted[addr] = true
 	}
+	s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	s.snapDataPhase = len(codeHashes) > 0 || len(storageAddrs) > 0
 	s.snapDataBytes = 0
 	s.snapStorageReqStart = make(map[types.Address]types.Hash)
@@ -5447,8 +5474,10 @@ func (s *Syncer) abortSnapSession(reason string) {
 	}
 	s.snapSyncing = false
 	s.snapAccounts = nil
+	s.snapAccountBytes = 0
 	s.snapCodeWanted = nil
 	s.snapStorageWanted = nil
+	s.snapStoragePending = nil
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
 	s.snapStorageReqStart = nil
@@ -5604,37 +5633,24 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.abortSnapSession("snap data byte budget exceeded")
 		return
 	}
-	imported := 0
-	for _, entry := range resp.Entries {
-		if err := s.stateDB.ImportStorage(addr, entry.Key, entry.Value); err != nil {
-			syncLog.Error("Snap sync: failed to import storage slot for %x: %v", addr[:8], err)
-			continue
-		}
-		imported++
+	// Audit run-2: stage pages until the final page is received. Importing
+	// every page immediately let a pinned peer send one MoreComing page of
+	// arbitrary values and stop, leaving unverified storage rows persisted
+	// without ever reaching VerifyImportedStorage.
+	s.mu.Lock()
+	if s.snapStoragePending == nil {
+		s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	}
-	if imported > 0 {
-		syncLog.Info("Snap sync: imported %d storage slots for %x", imported, addr[:8])
-	}
+	s.snapStoragePending[addr] = append(s.snapStoragePending[addr], resp.Entries...)
+	s.mu.Unlock()
 
 	// FIX (2026-08-15): a Truncated storage response
 	// indicates the server hit maxSnapServeStorage before the account's
-	// storage set was complete. This is the more dangerous truncation
-	// case — the receiver does NOT run a state-root check after storage
-	// import (completeSnapSync verifies the account phase only), so a
-	// truncated storage set would silently leave the trie inconsistent.
-	// Abort the entire snap sync and free the session so the caller can
-	// fall back to a different peer (which is expected to serve either
-	// the full set or a non-truncated partial via MoreComing continuation).
+	// storage set was complete. Abort before importing any staged page.
 	if resp.Truncated {
 		syncLog.Error("Snap sync: ABORTING — pinned server %s truncated storage export at hard cap for account %x (storage set incomplete, no downstream state-root verification)",
 			from.String()[:8], addr[:8])
 		s.mu.Lock()
-		// SNAP-ORPHAN-FIX (F1): same fail-closed tail as the account-phase
-		// aborts. The account-phase imports were already promoted (their
-		// ledger entry was forgotten once the pivot marker was written), so
-		// this discard removes exactly the unverified storage/bytecode keys
-		// tracked since then; anything still on disk untracked cannot be
-		// surgically removed and would poison a later replay.
 		if s.stateDB != nil {
 			if err := s.stateDB.ClearSnapImport(); err != nil {
 				syncLog.Error("Snap sync: failed to clear imported state: %v", err)
@@ -5646,6 +5662,7 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.snapAccounts = nil
 		s.snapCodeWanted = nil
 		s.snapStorageWanted = nil
+		s.snapStoragePending = nil
 		s.snapDataPhase = false
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
@@ -5663,6 +5680,24 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.requestSnapStorage(addr, startKey)
 		return
 	}
+
+	// Final page: now import the complete staged storage set and verify it
+	// against the account record's StorageRoot.
+	s.mu.Lock()
+	pending := append([]p2p.SnapStorageEntry(nil), s.snapStoragePending[addr]...)
+	delete(s.snapStoragePending, addr)
+	s.mu.Unlock()
+	imported := 0
+	for _, entry := range pending {
+		if err := s.stateDB.ImportStorage(addr, entry.Key, entry.Value); err != nil {
+			syncLog.Error("Snap sync: failed to import storage slot for %x: %v", addr[:8], err)
+			continue
+		}
+		imported++
+	}
+	if imported > 0 {
+		syncLog.Info("Snap sync: imported %d storage slots for %x", imported, addr[:8])
+	}
 	// Audit 2026-12-15: verify the complete imported storage set against the
 	// account record's StorageRoot (the account record itself is bound by the
 	// rebuilt state root). Fail closed on mismatch exactly like truncation.
@@ -5679,6 +5714,7 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 			s.snapAccounts = nil
 			s.snapCodeWanted = nil
 			s.snapStorageWanted = nil
+			s.snapStoragePending = nil
 			s.snapDataPhase = false
 			s.snapServerChosen = false
 			s.snapServerPeer = ""

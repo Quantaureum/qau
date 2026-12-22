@@ -176,11 +176,17 @@ func (e *RollupEngine) SetFraudProofVerifier(sv SignatureVerifier) {
 // accepting L2 transactions to prevent unauthorized transfers.
 func (e *RollupEngine) SetTxSignatureVerifier(sv TxSignatureVerifier) {
 	e.sequencer.SetTxSignatureVerifier(sv)
+	if e.stateManager != nil {
+		e.stateManager.SetTxSignatureVerifier(sv)
+	}
 }
 
 // SetRequireTxSig enables/disables strict L2 transaction signature mode.
 func (e *RollupEngine) SetRequireTxSig(require bool) {
 	e.sequencer.SetRequireTxSig(require)
+	if e.stateManager != nil {
+		e.stateManager.SetRequireTxSig(require)
+	}
 }
 
 // SetExecutor injects the QVM executor for L2 contract call execution.

@@ -184,6 +184,18 @@ type QVM interface {
 // audit-fix R2-L1: maximum entries in jump destination cache to prevent unbounded growth.
 const maxJumpDestCacheSize = 4096
 
+// Audit run-2: also bound the estimated retained bytes of the jump destination
+// cache. The entry cap alone allowed 4096 distinct 48 KB JUMPDEST-heavy codes
+// to pin multi-GB of map memory on every node.
+const maxJumpDestCacheBytes = 32 << 20
+
+// jumpDestEntryCost estimates the retained memory for one cached code's
+// destination map. It is deliberately conservative (the measured cost of a
+// 24 KB all-JUMPDEST map was ~590 KB; destCount*64 is ~1.5 MB for the same).
+func jumpDestEntryCost(codeLen, destCount int) int64 {
+	return int64(codeLen) + int64(destCount)*64 + 64
+}
+
 // Interpreter executes QVM bytecode.
 type Interpreter struct {
 	gasTable *GasTable
@@ -194,10 +206,13 @@ type Interpreter struct {
 	// audit-fix R3-M1: mutex protects jumpDestCache and jumpDestOrder from
 	// concurrent access when multiple goroutines call Execute().
 	cacheMu sync.Mutex
-	// Jump destination analysis cache (bounded)
+	// Jump destination analysis cache (bounded by entry count and bytes)
 	jumpDestCache map[Hash]map[uint64]bool
 	// audit-fix R2-L1: track insertion order for simple eviction
 	jumpDestOrder []Hash
+	// Audit run-2: estimated bytes retained by jumpDestCache and per-entry cost.
+	jumpDestBytes int64
+	jumpDestSizes map[Hash]int64
 
 	// R37-INFO FIX (2026-07-31): ecdsaAuthEnabled gates the AUTH/AUTHCALL
 	// EIP-7702 authorization path, which verifies a secp256k1 ECDSA
@@ -233,6 +248,7 @@ func NewInterpreter() *Interpreter {
 		precompiled:   precompiled.NewRegistry(),
 		jumpDestCache: make(map[Hash]map[uint64]bool),
 		jumpDestOrder: make([]Hash, 0, maxJumpDestCacheSize),
+		jumpDestSizes: make(map[Hash]int64),
 	}
 }
 
@@ -549,26 +565,41 @@ func (i *Interpreter) analyzeJumpDests(code []byte) map[uint64]bool {
 		}
 	}
 
-	// Evict oldest entries if cache is full
-	if len(i.jumpDestCache) >= maxJumpDestCacheSize {
-		// Remove oldest quarter of entries
-		evictCount := maxJumpDestCacheSize / 4
-		if evictCount > len(i.jumpDestOrder) {
-			evictCount = len(i.jumpDestOrder)
+	if i.jumpDestCache == nil {
+		i.jumpDestCache = make(map[Hash]map[uint64]bool)
+	}
+	if i.jumpDestSizes == nil {
+		i.jumpDestSizes = make(map[Hash]int64)
+	}
+	entryBytes := jumpDestEntryCost(len(code), len(dests))
+	// A single oversized entry is returned to the caller but never cached.
+	if entryBytes > maxJumpDestCacheBytes {
+		return dests
+	}
+	// Evict oldest entries until both the entry-count and byte budgets fit.
+	for len(i.jumpDestCache) > 0 && (len(i.jumpDestCache) >= maxJumpDestCacheSize || i.jumpDestBytes+entryBytes > maxJumpDestCacheBytes) {
+		if len(i.jumpDestOrder) == 0 {
+			break
 		}
-		// MED-1 FIX: Copy slice before iteration to prevent race condition
-		// If another goroutine accesses jumpDestOrder during the delete loop,
-		// it might see partial/modified state. Copy first, then modify atomically.
-		toEvict := make([]Hash, evictCount)
-		copy(toEvict, i.jumpDestOrder[:evictCount])
-		for _, h := range toEvict {
-			delete(i.jumpDestCache, h)
+		h := i.jumpDestOrder[0]
+		i.jumpDestOrder = i.jumpDestOrder[1:]
+		if _, ok := i.jumpDestCache[h]; !ok {
+			continue
 		}
-		i.jumpDestOrder = i.jumpDestOrder[evictCount:]
+		delete(i.jumpDestCache, h)
+		if size, ok := i.jumpDestSizes[h]; ok {
+			i.jumpDestBytes -= size
+			if i.jumpDestBytes < 0 {
+				i.jumpDestBytes = 0
+			}
+			delete(i.jumpDestSizes, h)
+		}
 	}
 
-	// Insert into cache and track insertion order
+	// Insert into cache and track insertion order / size
 	i.jumpDestCache[codeHash] = dests
+	i.jumpDestSizes[codeHash] = entryBytes
+	i.jumpDestBytes += entryBytes
 	i.jumpDestOrder = append(i.jumpDestOrder, codeHash)
 
 	return dests

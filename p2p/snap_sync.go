@@ -286,6 +286,12 @@ func DecodeSnapStorageResponse(data []byte) (*SnapStorageResponse, error) {
 	if count > MaxSnapStoragePerResponse {
 		return nil, fmt.Errorf("snap storage response entry count %d exceeds max %d", count, MaxSnapStoragePerResponse)
 	}
+	// Audit run-2: reject impossible counts before preallocating. Each entry
+	// occupies 64 bytes, so a 45-byte frame with count=5000 previously caused a
+	// ~320 KB allocation before the truncation check below could reject it.
+	if uint64(count)*64 > uint64(len(data)-45) {
+		return nil, fmt.Errorf("snap storage response count %d exceeds payload capacity (%d bytes)", count, len(data)-45)
+	}
 
 	resp.Entries = make([]SnapStorageEntry, 0, count)
 	offset := 45

@@ -2,6 +2,8 @@
 package node
 
 import (
+	"encoding/binary"
+
 	"github.com/quantaureum/qau/consensus"
 	"github.com/quantaureum/qau/qaudb/db"
 	"github.com/quantaureum/qau/types"
@@ -21,7 +23,20 @@ import (
 // included; downtime / invalid-VRF jails are temporary and do not block a
 // withdraw.
 func loadPersistedPermanentSlashedAddresses(database db.Database) map[types.Address]bool {
-	result := make(map[types.Address]bool)
+	heights := loadPersistedPermanentSlashHeights(database)
+	result := make(map[types.Address]bool, len(heights))
+	for addr := range heights {
+		result[addr] = true
+	}
+	return result
+}
+
+// loadPersistedPermanentSlashHeights returns the earliest persisted permanent
+// slashing height for each address. Replay must compare the block height so a
+// withdrawal that happened before the slash is not rejected by a later
+// record (audit run-2).
+func loadPersistedPermanentSlashHeights(database db.Database) map[types.Address]uint64 {
+	result := make(map[types.Address]uint64)
 	if database == nil {
 		return result
 	}
@@ -34,12 +49,16 @@ func loadPersistedPermanentSlashedAddresses(database db.Database) map[types.Addr
 		if len(key) < len(prefix)+types.AddressLength+fixedTail {
 			continue
 		}
+		addrStart := len(prefix)
 		var addr types.Address
-		copy(addr[:], key[len(prefix):len(prefix)+types.AddressLength])
-		reason := consensus.SlashingReason(key[len(prefix)+types.AddressLength+16])
+		copy(addr[:], key[addrStart:addrStart+types.AddressLength])
+		height := binary.BigEndian.Uint64(key[addrStart+types.AddressLength+8 : addrStart+types.AddressLength+16])
+		reason := consensus.SlashingReason(key[addrStart+types.AddressLength+16])
 		switch reason {
 		case consensus.SlashingReasonDoubleSigning, consensus.SlashingReasonSurroundVote, consensus.SlashingReasonDoubleVote:
-			result[addr] = true
+			if prev, ok := result[addr]; !ok || height < prev {
+				result[addr] = height
+			}
 		}
 	}
 	return result

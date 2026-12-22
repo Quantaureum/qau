@@ -3365,7 +3365,9 @@ func (bp *BlockProducer) buildBlock(
 		// R123-GHSA-m3h2: block withdraw-unstake claims from permanently
 		// slashed accounts (slashing only reduces in-memory validator stake).
 		if bp.qpos != nil {
-			executor.SetUnstakeLedgerPermanentSlashLookup(bp.qpos.IsPermanentlySlashedAddress)
+			executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
+				return bp.qpos.IsPermanentlySlashedAddress(addr)
+			})
 		}
 
 		blockHashes := make(map[uint64]types.Hash)

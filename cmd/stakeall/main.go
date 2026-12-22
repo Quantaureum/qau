@@ -2,10 +2,12 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"math/big"
 	"os"
@@ -15,13 +17,19 @@ import (
 
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/types"
+	"golang.org/x/term"
 )
 
 // StakeAll reads a validator key file, decrypts it, and signs staking messages
 // using the canonical ComputeStakeAuthorizationHash domain (R38-P0-02).
 //
-// Usage: stakeall <keyfile> <password> <amount_qau> <chainID> <accountNonce> [commission]
+// Usage: stakeall <keyfile> <amount_qau> <chainID> <accountNonce> [commission]
 // Output: JSON with address, amount(wei), commission, nonce, signature, publicKey
+//
+// The keystore password is never taken from argv (audit run-2: command-line
+// arguments are exposed via process listings, shell history and crash dumps).
+// It is read from QAU_STAKEALL_PASSWORD, from an interactive terminal prompt
+// with echo disabled, or from stdin when piped.
 //
 // The amount_qau parameter accepts both integer ("6000") and decimal ("0.5")
 // QAU representations. It is converted to wei internally.
@@ -33,31 +41,66 @@ import (
 // gas envelope and the exact canonical Data payload).
 //
 // Key file can be either:
-//  1. JSON keystore (encrypted, requires password)
-//  2. Raw dilithium3:hex format (plaintext, password ignored)
+//  1. JSON keystore (encrypted, password read from env/stdin/TTY)
+//  2. Raw Dilithium3 hex format (plaintext, no password required)
+
+// readKeystorePassword reads the keystore password without ever touching argv.
+// The returned byte slice is owned by the caller and should be zeroized after
+// decryption.
+func readKeystorePassword() []byte {
+	if raw := []byte(os.Getenv("QAU_STAKEALL_PASSWORD")); len(raw) > 0 {
+		return raw
+	}
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(os.Stderr, "Keystore password: ")
+		pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read password: %v\n", err)
+			os.Exit(1)
+		}
+		if len(pw) == 0 {
+			fmt.Fprintln(os.Stderr, "password is empty")
+			os.Exit(1)
+		}
+		return pw
+	}
+	data, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read password from stdin: %v\n", err)
+		os.Exit(1)
+	}
+	raw := bytes.TrimRight(data, "\r\n")
+	_ = crypto.ZeroBytesSecure(data)
+	if len(raw) == 0 {
+		fmt.Fprintln(os.Stderr, "password is empty (set QAU_STAKEALL_PASSWORD, use a TTY, or pipe it on stdin)")
+		os.Exit(1)
+	}
+	return raw
+}
 
 func main() {
-	if len(os.Args) < 6 {
-		fmt.Fprintln(os.Stderr, "Usage: stakeall <keyfile> <password> <amount_qau> <chainID> <accountNonce> [commission]")
+	if len(os.Args) < 5 {
+		fmt.Fprintln(os.Stderr, "Usage: stakeall <keyfile> <amount_qau> <chainID> <accountNonce> [commission]")
+		fmt.Fprintln(os.Stderr, "Keystore password is read from QAU_STAKEALL_PASSWORD, a TTY prompt, or stdin.")
 		os.Exit(1)
 	}
 
 	keyFile := os.Args[1]
-	password := os.Args[2]
-	amountStr := os.Args[3]
-	chainID, err := strconv.ParseUint(os.Args[4], 10, 64)
+	amountStr := os.Args[2]
+	chainID, err := strconv.ParseUint(os.Args[3], 10, 64)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid chainID: %v\n", err)
 		os.Exit(1)
 	}
-	accountNonce, err := strconv.ParseUint(os.Args[5], 10, 64)
+	accountNonce, err := strconv.ParseUint(os.Args[4], 10, 64)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid accountNonce: %v\n", err)
 		os.Exit(1)
 	}
 	commission := uint32(100)
-	if len(os.Args) > 6 {
-		c, err := strconv.ParseUint(os.Args[6], 10, 32)
+	if len(os.Args) > 5 {
+		c, err := strconv.ParseUint(os.Args[5], 10, 32)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "invalid commission: %v\n", err)
 			os.Exit(1)
@@ -87,7 +130,9 @@ func main() {
 			fmt.Fprintf(os.Stderr, "parse key file JSON: %v\n", err)
 			os.Exit(1)
 		}
-		privKey, err = crypto.DecryptKey(&keyFile2, password)
+		password := readKeystorePassword()
+		privKey, err = crypto.DecryptKeyBytes(&keyFile2, password)
+		_ = crypto.ZeroBytesSecure(password)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "decrypt key: %v\n", err)
 			os.Exit(1)

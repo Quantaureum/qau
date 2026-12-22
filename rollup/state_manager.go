@@ -45,6 +45,54 @@ type StateManager struct {
 	// generate Merkle inclusion proofs for L2→L1 withdrawals.
 	// Caller MUST hold sm.mu when accessing smt (no internal locking).
 	smt *SparseMerkleTree
+	// Audit run-2: transaction authorization predicate applied during batch
+	// execution/simulation, matching Sequencer.validateTransaction so fraud
+	// proofs cannot bless unauthorized transactions.
+	txSigVerifier TxSignatureVerifier
+	requireTxSig  bool
+}
+
+// SetTxSignatureVerifier wires the L2 transaction signature verifier into
+// batch execution and fraud-proof simulation.
+func (sm *StateManager) SetTxSignatureVerifier(sv TxSignatureVerifier) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.txSigVerifier = sv
+}
+
+// SetRequireTxSig controls fail-closed behavior when no verifier is wired.
+func (sm *StateManager) SetRequireTxSig(require bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.requireTxSig = require
+}
+
+// validateBatchTxAuthorization enforces the same authorization predicate as
+// Sequencer.validateTransaction. Caller holds sm.mu.
+func (sm *StateManager) validateBatchTxAuthorization(tx *RollupTransaction) error {
+	if tx == nil {
+		return ErrInvalidStateTransition
+	}
+	// Legacy in-memory tests and standalone StateManager use no verifier;
+	// production RollupEngine wiring installs one (or sets requireTxSig),
+	// at which point ChainID and signature are enforced fail-closed.
+	if sm.txSigVerifier == nil && !sm.requireTxSig {
+		return nil
+	}
+	if sm.config != nil && tx.ChainID != sm.config.ChainID {
+		return ErrInvalidStateTransition
+	}
+	if sm.txSigVerifier == nil {
+		return ErrInvalidStateTransition
+	}
+	if len(tx.Signature) == 0 || len(tx.PublicKey) == 0 {
+		return ErrInvalidStateTransition
+	}
+	signingHash := tx.SigningHash()
+	if !sm.txSigVerifier.VerifyTxSignature(tx.From, tx.PublicKey, signingHash[:], tx.Signature) {
+		return ErrInvalidStateTransition
+	}
+	return nil
 }
 
 // maxStateHistoryEntries bounds the number of historical state snapshots
@@ -332,6 +380,9 @@ func (sm *StateManager) processBatchLocked(prevStateRoot types.Hash, txs []*Roll
 	var totalGasUsed uint64
 
 	for _, tx := range txs {
+		if err := sm.validateBatchTxAuthorization(tx); err != nil {
+			return types.Hash{}, 0, err
+		}
 		fromAcc := sm.getOrCreateAccount(tx.From)
 		if fromAcc.Nonce != tx.Nonce {
 			return types.Hash{}, 0, ErrInvalidStateTransition

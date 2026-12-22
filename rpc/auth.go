@@ -45,8 +45,13 @@ const (
 	// SECURITY FIX: Prevents memory exhaustion from nonce flood attacks
 	MaxNonceCacheSize = 100000
 
-	// NonceMaxAge is how long to keep a nonce before evicting it
-	NonceMaxAge = 6 * time.Minute
+	// NonceMaxAge is the upper bound on how long a consumed nonce may be
+	// retained. Entries are stored with their signed-timestamp expiry (see
+	// nonceExpiry): a request timestamp may be up to 5 minutes in the future,
+	// so the replay window can extend to ~10 minutes after first use. The old
+	// fixed 6-minute retention allowed a replay while the timestamp was still
+	// inside the ±5 minute freshness window.
+	NonceMaxAge = 11 * time.Minute
 
 	// RateLimiterMaxAge is how long to keep a rate limiter entry before evicting it.
 	// FIX: prevents unbounded memory growth from inactive API keys whose
@@ -472,7 +477,7 @@ type AuthManager struct {
 	// than RateLimiterMaxAge (30 min) are evicted to prevent unbounded growth.
 	// audit-fix H-3: nonce cache to prevent HMAC replay within 5-min window
 	nonceMu    sync.Mutex
-	seenNonces map[string]time.Time // nonce -> first-seen timestamp
+	seenNonces map[string]time.Time // nonce -> signed-timestamp expiry (see nonceExpiry)
 	// P2P-R11-M05 (2026-07-20) FIX: per-IP brute-force protection.
 	// authFailures tracks consecutive failed authentications per IP. After
 	// MaxAuthFailures within AuthFailureWindow, the IP is locked out for
@@ -635,13 +640,20 @@ func (am *AuthManager) cleanupAuthFailures() {
 	}
 }
 
-// evictExpiredNoncesLocked removes only nonces older than NonceMaxAge.
-// Callers must hold am.nonceMu. Nonces still inside the replay window are
-// never evicted, so a flood of fresh nonces cannot push a live nonce out of
-// the cache and make a captured request replayable.
+// nonceExpiry returns the wall-clock instant after which a request bearing ts
+// is rejected by the ±5 minute freshness check, plus a one-minute safety
+// margin so cleanup ticker granularity can never evict a live nonce.
+func nonceExpiry(ts time.Time) time.Time {
+	return ts.Add(5*time.Minute + time.Minute)
+}
+
+// evictExpiredNoncesLocked removes only nonces whose signed-timestamp expiry
+// has passed. Callers must hold am.nonceMu. Nonces still inside the replay
+// window are never evicted, so a flood of fresh nonces cannot push a live
+// nonce out of the cache and make a captured request replayable.
 func (am *AuthManager) evictExpiredNoncesLocked(now time.Time) {
-	for n, seen := range am.seenNonces {
-		if now.Sub(seen) > NonceMaxAge {
+	for n, expiry := range am.seenNonces {
+		if now.After(expiry) {
 			delete(am.seenNonces, n)
 		}
 	}
@@ -660,8 +672,8 @@ func (am *AuthManager) cleanupNonces() {
 		case <-ticker.C:
 			am.nonceMu.Lock()
 			now := time.Now()
-			for nonce, seen := range am.seenNonces {
-				if now.Sub(seen) > NonceMaxAge { // keep 1 min beyond window
+			for nonce, expiry := range am.seenNonces {
+				if now.After(expiry) {
 					delete(am.seenNonces, nonce)
 				}
 			}
@@ -1403,7 +1415,7 @@ func (am *AuthManager) verifyHMACWithNonce(method, apiKeyHash, timestamp, signat
 		am.nonceMu.Unlock()
 		return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
 	}
-	am.seenNonces[nonceKey] = time.Now()
+	am.seenNonces[nonceKey] = nonceExpiry(ts)
 	am.nonceMu.Unlock()
 
 	return nil
@@ -1733,7 +1745,7 @@ func (am *AuthManager) verifyBatchHMACWithNonce(methods []string, apiKeyHash, ti
 		am.nonceMu.Unlock()
 		return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
 	}
-	am.seenNonces[nonceKey] = time.Now()
+	am.seenNonces[nonceKey] = nonceExpiry(ts)
 	am.nonceMu.Unlock()
 
 	return nil

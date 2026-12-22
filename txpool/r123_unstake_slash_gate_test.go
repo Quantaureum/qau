@@ -19,7 +19,7 @@ func TestR123_PermanentSlashBlocksWithdrawUnstake(t *testing.T) {
 	run := func(permanentlySlashed bool) (*Receipt, *ledgerTestState) {
 		state := newLedgerTestState()
 		executor := newLedgerTestExecutor(100)
-		executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address) bool {
+		executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
 			return permanentlySlashed && addr == owner
 		})
 		state.SetBalance(owner, big.NewInt(1_000_000))

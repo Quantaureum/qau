@@ -206,7 +206,7 @@ type TxExecutor struct {
 	// reduces the in-memory validator stake and never debits the unstake
 	// ledger. nil preserves the legacy behavior for isolated tests; the
 	// production node wires the lookup on every executor construction site.
-	unstakeLedgerPermanentSlashLookup func(types.Address) bool
+	unstakeLedgerPermanentSlashLookup func(types.Address, uint64) bool
 }
 
 // GasTable contains gas costs for operations.
@@ -305,7 +305,7 @@ func (e *TxExecutor) SetUnstakeLedgerActivationHeight(height uint64) {
 
 // SetUnstakeLedgerPermanentSlashLookup installs the permanently-slashed
 // predicate consulted before a withdraw-unstake claim (R123-GHSA-m3h2).
-func (e *TxExecutor) SetUnstakeLedgerPermanentSlashLookup(fn func(types.Address) bool) {
+func (e *TxExecutor) SetUnstakeLedgerPermanentSlashLookup(fn func(types.Address, uint64) bool) {
 	e.unstakeLedgerPermanentSlashLookup = fn
 }
 
@@ -851,7 +851,7 @@ func (e *TxExecutor) executeWithdrawUnstake(tx *encoding.Transaction, state Stat
 	// principal is not withdrawable. The slashing path reduces only the
 	// in-memory validator stake; without this gate the unstake ledger would
 	// still pay out the full principal after the unbonding period.
-	if e.unstakeLedgerPermanentSlashLookup != nil && e.unstakeLedgerPermanentSlashLookup(tx.From) {
+	if e.unstakeLedgerPermanentSlashLookup != nil && e.unstakeLedgerPermanentSlashLookup(tx.From, blockCtx.BlockNumber) {
 		return 0, errors.New("withdraw rejected: account is permanently slashed; slashed principal is not withdrawable")
 	}
 	if _, err := claimUnstakeLedgerRequest(state, tx.From, blockCtx.BlockNumber); err != nil {

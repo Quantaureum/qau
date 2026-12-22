@@ -6138,12 +6138,13 @@ func (n *Node) replayBlocksToRestoreState() error {
 	executor.SetUnstakeLedgerActivationHeight(n.unstakeWithdrawActivationHeight())
 	// R123-GHSA-m3h2: replay applies the same permanently-slashed withdraw gate
 	// as live execution, rebuilt from the persisted slashing records.
-	var replayPermanentSlashed map[types.Address]bool
+	var replayPermanentSlashed map[types.Address]uint64
 	if n.blockStore != nil {
-		replayPermanentSlashed = loadPersistedPermanentSlashedAddresses(n.blockStore.GetDB())
+		replayPermanentSlashed = loadPersistedPermanentSlashHeights(n.blockStore.GetDB())
 	}
-	executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address) bool {
-		return replayPermanentSlashed[addr]
+	executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, height uint64) bool {
+		slashHeight, ok := replayPermanentSlashed[addr]
+		return ok && height >= slashHeight
 	})
 	stateAdapter := &stateDBAdapter{stateDB: n.stateDB}
 

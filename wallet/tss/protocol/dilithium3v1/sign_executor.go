@@ -763,7 +763,7 @@ func (signer *signingExecutorSigner) missingLocked() (uint16, uint32, bool) {
 	if signer.acceptancesSeen != signer.fullMask {
 		return SigningExecutorKindAcceptance, signer.identities[firstMissing(signer.acceptancesSeen, len(signer.identities))], true
 	}
-	if signer.partsSeen != 0xF {
+	if signer.partsSeen != signer.fullMask {
 		return SigningExecutorKindResponse, signer.identities[firstMissing(signer.partsSeen, len(signer.identities))], true
 	}
 	return 0, 0, false

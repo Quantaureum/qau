@@ -821,35 +821,37 @@ ex_owner_ok:
     JUMP @stqau_effective_backing
 ex_backing_done:
     JUMPDEST
-    // R9-GHSA-vjfw: gate extraction against liquid backing only
-    // (SELFBALANCE - totalQueued = effective_backing - extractedOutstanding);
-    // receivable outstanding must not be re-extracted.
-    PUSH1 0x0b
-    SLOAD
-    SWAP1                     // top=backing, second=outstanding
-    SUB                       // backing - outstanding
-    PUSH1 0xa0
+    // Audit run-2: gate extraction against liquid backing only. Compute
+    // liquid = SELFBALANCE - totalQueued directly and fail closed when
+    // totalQueued > SELFBALANCE; the previous (backing - outstanding) subtraction
+    // wrapped modulo 2^256 when queued debt exceeded the native balance after
+    // principal extraction, letting the owner extract funds reserved for the
+    // withdrawal queue.
+    POP                       // drop effective backing
+    SELFBALANCE               // [selfBal]
+    PUSH1 0x05
+    SLOAD                     // [selfBal, queued]
+    DUP2                      // [selfBal, queued, selfBal]
+    SWAP1                     // [selfBal, selfBal, queued]
+    GT                        // queued > selfBal
+    JUMPI @stqau_revert
+    PUSH1 0x05
+    SLOAD                     // [selfBal, queued]
+    SWAP1                     // [queued, selfBal]
+    SUB                       // selfBal - queued (top=selfBal, second=queued)
+    PUSH2 0xa0
     MSTORE
-    // amt > backing -> revert: push [backing, amt] with amt on top -> GT
+    // amt > liquid -> revert: push [liquid, amt] with amt on top -> GT
     PUSH1 0xa0
     MLOAD
     PUSH1 0x80
     MLOAD
     GT
     JUMPI @stqau_revert
-    // CALL gas 500000, addr=owner, value=amt
-    PUSH4 0x0007a120
-    PUSH1 0x00
-    SLOAD
-    PUSH1 0x80
-    MLOAD
-    PUSH1 0x00
-    PUSH1 0x00
-    PUSH1 0x00
-    PUSH1 0x00
-    CALL
-    ISZERO
-    JUMPI @stqau_revert
+    // Audit run-2: CEI — update totalExtracted and extractedOutstanding
+    // BEFORE the external CALL to the owner, so a reentrant repayment during
+    // the owner callback cannot observe a stale outstanding balance and be
+    // overwritten by the outer update. A failed CALL reverts all of this.
     // totalExtracted += amt
     PUSH1 0x09
     SLOAD
@@ -866,6 +868,19 @@ ex_backing_done:
     ADD
     PUSH1 0x0b
     SSTORE
+    // CALL gas 500000, addr=owner, value=amt
+    PUSH4 0x0007a120
+    PUSH1 0x00
+    SLOAD
+    PUSH1 0x80
+    MLOAD
+    PUSH1 0x00
+    PUSH1 0x00
+    PUSH1 0x00
+    PUSH1 0x00
+    CALL
+    ISZERO
+    JUMPI @stqau_revert
     // return true
     PUSH1 0x01
     PUSH1 0x00

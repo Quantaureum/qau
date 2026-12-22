@@ -162,9 +162,14 @@ func TestRealDistributedDKG_HappyPath(t *testing.T) {
 			t.Fatalf("pid %d and pid %d hold identical s1 share bytes — shares must differ per participant", prev, i+1)
 		}
 		seen[key] = i + 1
-		// the verification vector should be generated per threshold=2
-		if len(sh.VVector) != 2 || len(sh.VVectorS2) != 2 || len(sh.VVectorT0) != 2 {
-			t.Fatalf("pid %d: verification vectors must have %d entries each", i+1, 2)
+		// Audit run-2: each verification vector must cover the whole share
+		// (one commitment per 31-byte chunk), not just `threshold` words.
+		wantS1 := pedersenVectorLen(len(sh.S1ShareBytes))
+		wantS2 := pedersenVectorLen(len(sh.S2ShareBytes))
+		wantT0 := pedersenVectorLen(len(sh.T0ShareBytes))
+		if len(sh.VVector) != wantS1 || len(sh.VVectorS2) != wantS2 || len(sh.VVectorT0) != wantT0 {
+			t.Fatalf("pid %d: verification vector lengths = (%d,%d,%d), want (%d,%d,%d)",
+				i+1, len(sh.VVector), len(sh.VVectorS2), len(sh.VVectorT0), wantS1, wantS2, wantT0)
 		}
 	}
 }

@@ -11,7 +11,11 @@ import (
 )
 
 const (
-	EntryPointAddressHex = "0x000000000000000000000000000000000000756e69717565"
+	// Audit run-2: this constant was 48 hex digits (24 bytes) while
+	// types.ParseHexAddress requires exactly 40 (20 bytes); the discarded
+	// parse error silently left EntryPointAddress as the zero address. Keep
+	// the low 20 bytes of the intended "unique" tail so the address parses.
+	EntryPointAddressHex = "0x0000000000000000000000000000756e69717565"
 
 	MinStakeValue   = 1000000000000000000
 	MinUnstakeDelay = 86400
@@ -21,8 +25,21 @@ const (
 	UnstakeGasCost  = 21000
 )
 
+// mustParseEntryPointAddress fails fast instead of silently discarding a
+// parse error and operating with the zero address.
+func mustParseEntryPointAddress() types.Address {
+	addr, err := types.ParseHexAddress(EntryPointAddressHex)
+	if err != nil {
+		panic(fmt.Sprintf("qvm: invalid EntryPointAddressHex %q: %v", EntryPointAddressHex, err))
+	}
+	if addr == (types.Address{}) {
+		panic("qvm: EntryPointAddressHex resolves to the zero address")
+	}
+	return addr
+}
+
 var (
-	EntryPointAddress, _ = types.ParseHexAddress(EntryPointAddressHex)
+	EntryPointAddress = mustParseEntryPointAddress()
 
 	ErrValidationFailed    = fmt.Errorf("user op validation failed")
 	ErrExecutionFailed     = fmt.Errorf("user op execution failed")
@@ -352,6 +369,10 @@ func (ep *EntryPoint) HandleOps(bundle *encoding.UserOpBundle, stateDB StateDB, 
 	if err := bundle.Validate(); err != nil {
 		return nil, err
 	}
+	if bundle.EntryPoint != EntryPointAddress {
+		return nil, fmt.Errorf("%w: bundle entry point %s does not match this EntryPoint %s",
+			encoding.ErrInvalidData, bundle.EntryPoint.ToHexAddress(), EntryPointAddress.ToHexAddress())
+	}
 
 	// QVM-M01 / R8-NEW-01 (R8 2026-07-19) FIX: Inject the deterministic block
 	// timestamp from the block context so that UnlockStake / WithdrawStake (and
@@ -406,10 +427,23 @@ func (ep *EntryPoint) handleSingleOp(uo *encoding.UserOperation, stateDB StateDB
 		}
 	}
 
+	initGasUsed := uint64(0)
 	if len(uo.InitCode) > 0 {
 		initResult := ep.executeInitCode(uo, stateDB, blockCtx)
+		initGasUsed = initResult.GasUsed
 		if initResult.Err != nil {
 			return initResult
+		}
+		// Audit run-2: Executor.Create deploys at CreateAddress(sender, nonce-1),
+		// not at uo.Sender. A codeless sender therefore stayed codeless after
+		// init and validateUserOp silently took the no-code success path,
+		// bypassing account validation. Fail closed unless init actually
+		// installed code at the claimed sender.
+		if len(stateDB.GetCode(senderAddr)) == 0 {
+			return &ExecutionResult{
+				Err:     fmt.Errorf("%w: init code did not deploy code at sender", ErrSenderNotContract),
+				GasUsed: initGasUsed,
+			}
 		}
 	}
 
@@ -483,7 +517,7 @@ func (ep *EntryPoint) handleSingleOp(uo *encoding.UserOperation, stateDB StateDB
 		}
 	}
 
-	totalGas := uo.PreVerificationGas + validationResult.GasUsed + execResult.GasUsed
+	totalGas := uo.PreVerificationGas + initGasUsed + validationResult.GasUsed + execResult.GasUsed
 	return &ExecutionResult{
 		ReturnData: execResult.ReturnData,
 		GasUsed:    totalGas,
@@ -688,12 +722,7 @@ func (ep *EntryPoint) SimulateValidation(uo *encoding.UserOperation, stateDB Sta
 	}
 
 	// R4-RES: admission-time validation (SimulateValidation) and execution
-	// (handleSingleOp) share the same trust boundary for sender contracts, so
-	// this guard is byte-identical to handleSingleOp's codeless check — a
-	// sender with no code and no InitCode can never validate, regardless of
-	// which path the bundler takes. Keep the two checks in sync; they must
-	// agree on which senders are admissible or an attacker can probe the
-	// divergence between simulation and execution.
+	// (handleSingleOp) share the same trust boundary for sender contracts.
 	if len(stateDB.GetCode(Address(uo.Sender))) == 0 && len(uo.InitCode) == 0 {
 		return &UserOpValidationResult{
 			Valid:           false,
@@ -701,8 +730,29 @@ func (ep *EntryPoint) SimulateValidation(uo *encoding.UserOperation, stateDB Sta
 		}, nil
 	}
 
+	// Audit run-2: run InitCode inside the snapshot and require code at the
+	// claimed sender, matching handleSingleOp's fail-closed path.
 	snapshot := stateDB.Snapshot()
 	defer stateDB.RevertToSnapshot(snapshot)
+	initGasUsed := uint64(0)
+	if len(stateDB.GetCode(Address(uo.Sender))) == 0 {
+		initResult := ep.executeInitCode(uo, stateDB, blockCtx)
+		initGasUsed = initResult.GasUsed
+		if initResult.Err != nil {
+			return &UserOpValidationResult{
+				Valid:           false,
+				ValidationGas:   initGasUsed,
+				ValidationError: initResult.Err,
+			}, nil
+		}
+		if len(stateDB.GetCode(Address(uo.Sender))) == 0 {
+			return &UserOpValidationResult{
+				Valid:           false,
+				ValidationGas:   initGasUsed,
+				ValidationError: fmt.Errorf("%w: init code did not deploy code at sender", ErrSenderNotContract),
+			}, nil
+		}
+	}
 
 	validationResult := ep.validateUserOp(uo, stateDB, blockCtx, bundle)
 
@@ -711,7 +761,7 @@ func (ep *EntryPoint) SimulateValidation(uo *encoding.UserOperation, stateDB Sta
 
 	return &UserOpValidationResult{
 		Valid:           validationResult.Err == nil,
-		ValidationGas:   validationResult.GasUsed,
+		ValidationGas:   initGasUsed + validationResult.GasUsed,
 		RequiredPrefund: prefund,
 		SenderDeposit:   senderDeposit.Deposit,
 		ValidationError: validationResult.Err,

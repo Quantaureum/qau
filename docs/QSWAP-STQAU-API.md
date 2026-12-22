@@ -88,10 +88,10 @@ symbol()                      0x95d89b41 → "stQAU"
 ### QSwap Router
 
 ```
-addLiquidity(uint256 tokenAmt)          0x51c6590a   (payable: QAU sent together with tokenAmt)
-removeLiquidity(uint256 lp)             0x9c8f9f23   (needs prior approve(pair, lp))
-swapExactQauForToken(uint256 minOut)    0x57924ccd   (payable: QAU in)
-swapTokenForQau(uint256 tokenIn, uint256 minQauOut) 0x6de9ca14  (needs approve(router, tokenIn))
+addLiquidity(uint256 tokenAmt, uint256 deadline)        0x9cd441da   (payable: QAU sent together with tokenAmt)
+removeLiquidity(uint256 lp, uint256 deadline)           0x9d7de6b3   (needs prior approve(pair, lp))
+swapExactQauForToken(uint256 minOut, uint256 deadline)  0x37c689b3   (payable: QAU in)
+swapTokenForQau(uint256 tokenIn, uint256 minQauOut, uint256 deadline) 0x60654f00  (needs approve(router, tokenIn))
 getAmountOut(uint256,uint256,uint256)   0x054d50d4   (view-pure: quotes together with reserves)
 ```
 
@@ -154,8 +154,9 @@ ChainID:  1668
 
 ```
 Data:
-  57924ccd                                    ← selector
+  37c689b3                                    ← selector
   0000000000000000000000000000000000000000000000000a968163f0a57b400  ← minOut = 0.5 * 0.95 * 1e18
+  <pad32(deadline)>                           ← unix timestamp after which the swap reverts
 
 TX:
   Type = 0x01
@@ -172,8 +173,8 @@ TX:
 Data(selector=095ea7b3) + pad32(router) + pad32(tokenAmt)
 to = stqau contract, value = 0
 
-// Step 2: router.addLiquidity(tokenAmt) carrying QAU
-Data(selector=51c6590a) + pad32(tokenAmt)
+// Step 2: router.addLiquidity(tokenAmt, deadline) carrying QAU
+Data(selector=9cd441da) + pad32(tokenAmt) + pad32(deadline)
 to = router, value = <the staked QAU amount>
 ```
 

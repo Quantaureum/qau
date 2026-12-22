@@ -6,13 +6,21 @@ package keyexportgate
 
 import (
 	"os"
+	"strconv"
 	"strings"
 )
 
-// mainnetChainID is the production chain ID (params.MainnetChainID). It is
-// duplicated as a string here so this tool-only package does not depend on the
+// mainnetChainID is the production chain ID (params.MainnetChainID), kept as
+// the numeric literal 1668 so this tool-only package does not depend on the
 // network stack.
-const mainnetChainID = "1668"
+
+// knownNonMainnetChainIDs are the only chain IDs allowed to satisfy the
+// non-mainnet branch of the gate (params.DevnetChainID / params.TestnetChainID).
+// Anything else — including malformed or future values — stays fail-closed on
+// mainnet.
+func isKnownNonMainnetChainID(id uint64) bool {
+	return id == 1333 || id == 1669
+}
 
 // Mainnet reports whether the process must treat itself as operating against
 // mainnet.
@@ -30,11 +38,23 @@ func Mainnet() bool {
 	if strings.TrimSpace(os.Getenv("QAU_PRODUCTION")) == "1" {
 		return true
 	}
-	// An explicitly declared chain ID decides.
+	// An explicitly declared chain ID decides. Only a closed allowlist of
+	// known non-mainnet IDs may open the gate; malformed, unknown, or
+	// conflicting declarations fail closed as mainnet.
+	declared := false
 	for _, env := range []string{"QAU_CHAIN_ID", "QAU_NETWORK_ID"} {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-			return v == mainnetChainID
+		v := strings.TrimSpace(os.Getenv(env))
+		if v == "" {
+			continue
 		}
+		declared = true
+		id, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || id == 1668 || !isKnownNonMainnetChainID(id) {
+			return true
+		}
+	}
+	if declared {
+		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("QAU_NETWORK"))) {
 	case "mainnet", "1668":
