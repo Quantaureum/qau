@@ -120,6 +120,14 @@ func (f *stqauFixture) totalSupplyOfT(t *testing.T) *big.Int {
 	return new(big.Int).SetBytes(out)
 }
 
+func (env *stqauFuzzEnv) outstandingT(t *testing.T) *big.Int {
+	t.Helper()
+	key := Hash{}
+	key[31] = 11 // slot11 extractedOutstanding
+	raw := env.f.db.GetState(env.f.st, key)
+	return new(big.Int).SetBytes(raw[:])
+}
+
 func TestR123StqauFuzzInvariants500(t *testing.T) {
 	env := newStqauFuzzEnv(t)
 	users := []*stqauFuzzUser{
@@ -143,8 +151,9 @@ func TestR123StqauFuzzInvariants500(t *testing.T) {
 			if env.supply.Sign() == 0 || rateBefore.Cmp(stqauE18(1)) == 0 {
 				gotShares = new(big.Int).Set(amt)
 			} else {
-				// backing_pre = bal_pre − queued (GetBalance reads pre-tx, excluding this CALLVALUE)
+				// backing_pre = bal_pre − queued + extractedOutstanding (R9)
 				bp := new(big.Int).Sub(env.f.db.GetBalance(env.f.st), env.totalQ)
+				bp.Add(bp, env.outstandingT(t))
 				if bp.Sign() <= 0 {
 					gotShares = big.NewInt(0) // QVM: x/0 == 0
 				} else {
@@ -208,6 +217,7 @@ func TestR123StqauFuzzInvariants500(t *testing.T) {
 				// owed = shares*backing/supply (both pre-action)
 				bal := env.f.db.GetBalance(env.f.st)
 				backing := new(big.Int).Sub(bal, env.totalQ)
+				backing.Add(backing, env.outstandingT(t)) // R9: extracted principal is backing receivable
 				owed := new(big.Int).Div(new(big.Int).Mul(num, backing), env.supply)
 				u.queued.Add(u.queued, num)
 				u.shares.Sub(u.shares, num)

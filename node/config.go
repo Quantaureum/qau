@@ -379,6 +379,11 @@ type Config struct {
 	// 0/unset = legacy behavior for all epochs. MUST be identical on every
 	// node.
 	EpochRewardsCensusPresenceActivationEpoch uint64 `json:"epochRewardsCensusPresenceActivationEpoch,omitempty"`
+	// R9-GHSA-cgm6-j7c3-fvjc: first epoch at which header finality checkpoint
+	// claims are strictly bounded (past epochs only) and nodes stop adopting
+	// header-supplied finality epochs. 0/unset = legacy behavior. MUST be
+	// identical on every node.
+	FinalityHeaderEvidenceActivationEpoch uint64 `json:"finalityHeaderEvidenceActivationEpoch,omitempty"`
 	// VDFSeedTimeSteps is the VDF sequential length T. 0 = the calibrated
 	// default (16,384). Governance pins this before activation; changing it
 	// after activation is a protocol change (same upgrade path).

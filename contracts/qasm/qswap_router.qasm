@@ -1112,10 +1112,20 @@ rem_gate2:
     JUMP @helper_call1
 rem_lp_checked:
     JUMPDEST
+    // R9-GHSA-9p2x: instead of reverting forever when the router holds stray
+    // LP tokens, sweep the stray balance to the owner before pulling the
+    // caller's LP. pair.burn then burns exactly the caller's lp, and a 1 wei
+    // stray transfer can no longer freeze removeLiquidity for all holders.
+    PUSH2 0x1e0
+    MSTORE                 // mem[0x1e0] = stray LP balance from balanceOf
+    PUSH2 0x1e0
+    MLOAD
     PUSH1 0x00
     EQ
     ISZERO
-    JUMPI @rem_stray
+    JUMPI @rem_sweep_stray
+rem_do_transfer:
+    JUMPDEST
     // ---- pair LP transferFrom(user, router, lp) ----
     // target = pair; from=user@0x1c0; to=router(=ADDRESS)@0x260; wad=lp@0x1e0
     PUSH1 0x00
@@ -1738,11 +1748,23 @@ stf_sent_native:
     PUSH1 0x00
     RETURN
 
-rem_stray:
+rem_sweep_stray:
     JUMPDEST
+    // pair.transfer(owner, strayLp): token@0x180, to@0x1c0, wad@0x1e0
     PUSH1 0x00
-    PUSH1 0x00
-    REVERT
+    SLOAD
+    PUSH2 0x180
+    MSTORE
+    PUSH1 0x02
+    SLOAD
+    PUSH2 0x1c0
+    MSTORE
+    // mem[0x1e0] still holds the stray balance read above
+    PUSH2 @rem_swept
+    JUMP @helper_transfer
+rem_swept:
+    JUMPDEST
+    JUMP @rem_do_transfer
 
 code_end:
 

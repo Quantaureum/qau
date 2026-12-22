@@ -43,6 +43,8 @@
 //   slot 8:  queuedUnlock mapping root  key = keccak256(pad(addr) ++ pad(8))
 //   slot 9:  totalExtracted (operator cumulative extraction, for audit)
 //   slot 10: lastSlashSnapshot (recordSlash audit)
+//   slot 11: extractedOutstanding (principal currently held by the operator for
+//            consensus staking; counted as backing receivable, reduced when funds return)
 //
 // QVM arithmetic semantics (R122 doc §1.3, all verified):
 //   SUB/LT/GT/DIV/MUL/MOD: a=top op b=second
@@ -78,6 +80,12 @@ code_start:
     ISZERO
     JUMPI @dispatch
     // empty calldata: silently accept funds (equivalent to injectRewards; the rate rise benefits holders)
+    // R9-GHSA-vjfw: incoming principal first reduces extractedOutstanding (receivable);
+    // only the excess above outstanding raises the exchange rate.
+    PUSH2 @empty_absorb_done
+    JUMP @stqau_absorb_incoming
+empty_absorb_done:
+    JUMPDEST
     PUSH1 0x01
     PUSH1 0x00
     MSTORE
@@ -235,14 +243,43 @@ stqau_caller_balkey:
 // ============================================================
 stqau_effective_backing:
     JUMPDEST
-    // stack entering the helper: [retaddr]; push only on top throughout, and restore to [backing, retaddr] before leaving
+    // backing = SELFBALANCE - totalQueued + extractedOutstanding
+    // (extracted principal is a receivable and remains backing until returned).
     SELFBALANCE               // [retaddr, selfBal]
     PUSH1 0x05
     SLOAD                     // [retaddr, selfBal, queued] top=queued
     SWAP1                     // [retaddr, queued, selfBal] top=selfBal
-    SUB                      // [retaddr, selfBal-queued] top=backing (a=top=selfBal, b=second=queued) OK
+    SUB                       // [retaddr, selfBal-queued]
+    PUSH1 0x0b
+    SLOAD                     // [retaddr, net, outstanding]
+    ADD                       // [retaddr, net+outstanding]
     SWAP1                     // [backing, retaddr] top=retaddr
-    JUMP                      // jump back, backing stays on top (same tail pattern as router helper_call1)
+    JUMP                      // jump back, backing stays on top
+
+// helper stqau_absorb_incoming: reduce extractedOutstanding by min(CALLVALUE, outstanding)
+// stack entering [retaddr]; leaves [retaddr] (lower stack preserved).
+stqau_absorb_incoming:
+    JUMPDEST
+    PUSH1 0x0b
+    SLOAD                     // [..., retaddr, out]
+    CALLVALUE                 // [..., retaddr, out, cv]
+    DUP2                      // [..., retaddr, out, cv, out]
+    SWAP1                     // [..., retaddr, out, out, cv]
+    GT                        // top=cv > second=out
+    JUMPI @absorb_zero
+    CALLVALUE                 // [..., retaddr, out, cv]
+    SWAP1                     // [..., retaddr, cv, out]
+    SUB                       // top=out - second=cv
+    PUSH1 0x0b
+    SSTORE                    // slot11 = out - cv
+    JUMP
+absorb_zero:
+    JUMPDEST
+    POP                       // drop out
+    PUSH1 0x00
+    PUSH1 0x0b
+    SSTORE                    // slot11 = 0
+    JUMP
 
 // ============================================================
 // deposit() payable -> mint shares
@@ -739,6 +776,11 @@ fn_inject_rewards:
     CALLVALUE
     ISZERO
     JUMPI @stqau_revert
+    // R9-GHSA-vjfw: incoming funds first repay extractedOutstanding.
+    PUSH2 @inject_absorb_done
+    JUMP @stqau_absorb_incoming
+inject_absorb_done:
+    JUMPDEST
     PUSH1 0x01
     PUSH1 0x00
     MSTORE
@@ -779,6 +821,13 @@ ex_owner_ok:
     JUMP @stqau_effective_backing
 ex_backing_done:
     JUMPDEST
+    // R9-GHSA-vjfw: gate extraction against liquid backing only
+    // (SELFBALANCE - totalQueued = effective_backing - extractedOutstanding);
+    // receivable outstanding must not be re-extracted.
+    PUSH1 0x0b
+    SLOAD
+    SWAP1                     // top=backing, second=outstanding
+    SUB                       // backing - outstanding
     PUSH1 0xa0
     MSTORE
     // amt > backing -> revert: push [backing, amt] with amt on top -> GT
@@ -808,6 +857,14 @@ ex_backing_done:
     MLOAD
     ADD
     PUSH1 0x09
+    SSTORE
+    // extractedOutstanding += amt
+    PUSH1 0x0b
+    SLOAD
+    PUSH1 0x80
+    MLOAD
+    ADD
+    PUSH1 0x0b
     SSTORE
     // return true
     PUSH1 0x01

@@ -31,6 +31,13 @@ func (n *Node) adoptHeaderFinality(qpos *consensus.QPOS, h *encoding.BlockHeader
 		return false
 	}
 	headerEpoch := consensus.SlotToEpoch(h.Slot)
+	// R9-GHSA-cgm6-j7c3-fvjc: from the activation epoch onward, never adopt
+	// header-supplied finality epochs. They are unverified claims that a single
+	// proposer can fabricate; local finality advances only via quorum-verified
+	// attestations (QPOS.tryUpdateFinality).
+	if consensus.FinalityHeaderEvidenceActive(headerEpoch) {
+		return false
+	}
 	if !consensus.HeaderFinalityCheckpointsValid(h.JustifiedEpoch, h.FinalizedEpoch, headerEpoch) {
 		nodeLog.Error("R30-F8: refusing unbacked finality checkpoints on block %d (slot %d, epoch %d): justified=%d finalized=%d",
 			h.Height, h.Slot, headerEpoch, h.JustifiedEpoch, h.FinalizedEpoch)

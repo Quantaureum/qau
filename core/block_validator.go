@@ -1021,7 +1021,8 @@ func (v *BlockValidator) ValidateHeader(header, parent *encoding.BlockHeader) er
 	// An honest proposer stamps both fields from its own ratchet, which can
 	// only reference epochs the chain has already crossed, so honest blocks
 	// always satisfy the bound and the rule is a no-op for them.
-	if !consensus.HeaderFinalityCheckpointsValid(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch) {
+	if !consensus.HeaderFinalityCheckpointsValidForHeader(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch,
+		parent.Epoch, parent.JustifiedEpoch, parent.FinalizedEpoch) {
 		return fmt.Errorf("%w: justified=%d finalized=%d but the block is in epoch %d (slot %d)",
 			ErrInvalidFinalityCheckpoint, header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch, header.Slot)
 	}
@@ -1372,7 +1373,8 @@ func (v *BlockValidator) ValidateSkeletonHeader(header, parent *encoding.BlockHe
 		return fmt.Errorf("%w: epoch %d, slot %d maps to epoch %d",
 			ErrEpochSlotMismatch, header.Epoch, header.Slot, consensus.SlotToEpoch(header.Slot))
 	}
-	if !consensus.HeaderFinalityCheckpointsValid(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch) {
+	if !consensus.HeaderFinalityCheckpointsValidForHeader(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch,
+		parent.Epoch, parent.JustifiedEpoch, parent.FinalizedEpoch) {
 		return fmt.Errorf("%w: justified=%d finalized=%d but the block is in epoch %d (slot %d)",
 			ErrInvalidFinalityCheckpoint, header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch, header.Slot)
 	}

@@ -802,6 +802,10 @@ func NewNode(cfg *Config) (*Node, error) {
 	// and stake-backed inactivity penalties; process-wide for determinism.
 	consensus.SetEpochRewardsCensusPresenceActivation(cfg.EpochRewardsCensusPresenceActivationEpoch)
 
+	// R9-GHSA-cgm6-j7c3-fvjc: strict header finality checkpoint bounds and
+	// no unverified header-finality adoption from the configured epoch.
+	consensus.SetFinalityHeaderEvidenceActivation(cfg.FinalityHeaderEvidenceActivationEpoch)
+
 	// CENSUS-VERIFY (GHSA-vgrq-2x72-7m5h): gate fail-closed census signature
 	// verification behind a network-coordinated activation epoch, same
 	// rationale as CENSUS-PROP-STRICT above: replay, sync verification, and
