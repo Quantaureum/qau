@@ -655,7 +655,7 @@ func (s *Server) rootHandler() http.Handler {
 }
 
 func (s *Server) Start(addr string) error {
-	var handler http.Handler = s.rootHandler()
+	handler := s.rootHandler()
 	if s.tracingEnabled {
 		handler = tracing.RPCInstrumentation(true)(handler)
 	}
@@ -716,7 +716,7 @@ func (s *Server) Stop(ctx context.Context) error {
 // StartTLS starts the HTTPS server with TLS encryption.
 // audit-fix M-2: production deployments should use TLS to protect RPC traffic.
 func (s *Server) StartTLS(addr, certFile, keyFile string) error {
-	var handler http.Handler = s.rootHandler()
+	handler := s.rootHandler()
 	if s.tracingEnabled {
 		handler = tracing.RPCInstrumentation(true)(handler)
 	}

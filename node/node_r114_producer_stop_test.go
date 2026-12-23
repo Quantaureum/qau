@@ -73,7 +73,7 @@ func TestR114_StopReturnsWhileAWorkerHoldsTheProducerLock(t *testing.T) {
 
 	// Simulate produceLoop: registered on the wait group and holding bp.mu
 	// while it runs (as tryAttest/buildBlock do), until the context is
-	// cancelled.
+	// canceled.
 	bp.wg.Add(1)
 	release := make(chan struct{})
 	workerDone := make(chan struct{})
@@ -96,7 +96,7 @@ func TestR114_StopReturnsWhileAWorkerHoldsTheProducerLock(t *testing.T) {
 
 	select {
 	case <-stopped:
-		// Stop() cancelled the context and returned without deadlocking on
+		// Stop() canceled the context and returned without deadlocking on
 		// bp.mu or on the worker that holds it.
 	case <-time.After(10 * time.Second):
 		buf := make([]byte, 1<<16)

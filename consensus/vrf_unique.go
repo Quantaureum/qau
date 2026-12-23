@@ -18,7 +18,7 @@ import (
 // signing nonce (rho' = CRH(K || mu)) without changing the public key. A
 // proposer can therefore generate many valid signatures (and many distinct
 // outputs) for the same (pubkey, seed) by varying K and pick the most
-// favourable one for the epoch accumulator.
+// favorable one for the epoch accumulator.
 //
 // FIX: from vrfUniqueOutputActivationEpoch onward the output is the unique
 // function SHA3-256("QUANTAUREUM_VRF_V2" || pubKey || seed), independent of

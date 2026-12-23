@@ -637,8 +637,8 @@ func evaluateSubShareAt(points []int, values []PolyVec, target int) PolyVec {
 				continue
 			}
 			xj := ((int64(points[j]) % Q) + Q) % Q
-			num = (num * (((xt - xj) % Q + Q) % Q)) % Q
-			den = (den * (((xi - xj) % Q + Q) % Q)) % Q
+			num = (num * (((xt-xj)%Q + Q) % Q)) % Q
+			den = (den * (((xi-xj)%Q + Q) % Q)) % Q
 		}
 		coeff := (num * modInverse(den, Q)) % Q
 		result = VecAdd(result, VecScalarMul(values[i], coeff))

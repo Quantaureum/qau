@@ -93,8 +93,8 @@ type ipRateEntry struct {
 type pendingRequest struct {
 	callback     func(any, error)
 	deadline     time.Time
-	expectedAddr *net.UDPAddr   // CRITICAL: Verify response sender matches expected
-	expectedNode *enode.Node    // Target node for a PING; promoted on PONG
+	expectedAddr *net.UDPAddr // CRITICAL: Verify response sender matches expected
+	expectedNode *enode.Node  // Target node for a PING; promoted on PONG
 }
 
 // safeCallback invokes a discovery callback with panic recovery.

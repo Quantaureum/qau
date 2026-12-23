@@ -1137,7 +1137,7 @@ func (bp *BlockProducer) Start() error {
 // R114 (2026-12-20, mainnet postmortem): cancel() and wg.Wait() must NEVER
 // wait for bp.mu. The produceLoop goroutines (tryAttest, buildBlock, epoch
 // boundaries, ...) take bp.mu while running and can block until the context
-// is cancelled, so any code path that needs bp.mu before cancelling is an
+// is canceled, so any code path that needs bp.mu before canceling is an
 // AB-BA deadlock (worker holds bp.mu waiting for ctx, Stop waits for bp.mu).
 // context.CancelFunc is idempotent and safe without the lock; wg.Wait runs
 // outside the lock for the same reason. Stop on a never-started producer is
@@ -1162,7 +1162,7 @@ func (bp *BlockProducer) Stop() {
 // freelist panic propagated out of Start(): Stop waited on produceLoop,
 // produceLoop waited on n.mu, Start() never returned and n.mu was never
 // released. The failure path is tearing the process down anyway, so cancel
-// and move on; the goroutine exits on its own once the context is cancelled.
+// and move on; the goroutine exits on its own once the context is canceled.
 func (bp *BlockProducer) StopAsync() {
 	if bp.cancel != nil {
 		bp.cancel()

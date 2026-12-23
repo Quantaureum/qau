@@ -17,26 +17,26 @@ import (
 func TestAudit_ValidateSkeletonHeaderBindsEpochToSlot(t *testing.T) {
 	v := NewBlockValidator(1668, MaxBlockGasLimitProtocol)
 	parent := &encoding.BlockHeader{
-		Version:    1,
-		Height:     100,
-		Timestamp:  1_700_000_000,
-		ChainID:    1668,
-		Slot:       0,
-		Epoch:      0,
-		GasLimit:   30_000_000,
+		Version:   1,
+		Height:    100,
+		Timestamp: 1_700_000_000,
+		ChainID:   1668,
+		Slot:      0,
+		Epoch:     0,
+		GasLimit:  30_000_000,
 		ProposerAddr: types.Address{
 			0x11,
 		},
 	}
 	slot := uint64(consensus.SlotsPerEpoch)
 	header := &encoding.BlockHeader{
-		Version:     1,
-		Height:      parent.Height + 5, // skipped heights (step > 1)
-		Timestamp:   parent.Timestamp + int64(slot)*int64(consensus.SlotDuration.Seconds()),
-		ChainID:     1668,
-		Slot:        slot,
-		Epoch:       0, // wrong: this slot belongs to epoch 1
-		GasLimit:    30_000_000,
+		Version:   1,
+		Height:    parent.Height + 5, // skipped heights (step > 1)
+		Timestamp: parent.Timestamp + int64(slot)*int64(consensus.SlotDuration.Seconds()),
+		ChainID:   1668,
+		Slot:      slot,
+		Epoch:     0, // wrong: this slot belongs to epoch 1
+		GasLimit:  30_000_000,
 		ProposerAddr: types.Address{
 			0x22,
 		},

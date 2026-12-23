@@ -27,6 +27,10 @@ paths = [
   # credentials (true-key reverse lookup zero-hit). generic-api-key
   # false-positives on the variable names (run-21 scan hit).
   '''node/tdilithium3_handoff_proof_test\.go''',
+  # Re-key epoch history test: generic-api-key false-positives on synthetic
+  # variable names epoch1Key/epoch2Key assigned from rekeyHistoryTestKey,
+  # which returns freshly generated test keys - no live credentials.
+  '''node/tdilithium3_rekey_epoch_history_test\.go''',
 ]
 regexes = [
   # The devnet-only deterministic share password, public by design
