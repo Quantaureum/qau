@@ -63,6 +63,10 @@ QAU is the native token. It is not pegged to any fiat currency or commodity. The
 
 Report vulnerabilities via GitHub private vulnerability reporting (Security tab → "Report a vulnerability") or by email to security@quantaureum.com. See SECURITY.md for scope, response targets and the bounty policy.
 
+## Contributors
+
+See [CONTRIBUTORS.md](CONTRIBUTORS.md) for the contributor list, including security researchers who reported vulnerabilities through responsible disclosure.
+
 ## License
 
 Apache License 2.0. See LICENSE.
