@@ -2,7 +2,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -145,133 +144,12 @@ func (n *Node) runDistributedReshare(epoch uint64, requestedOldIDs, requestedNew
 	if participantID < 1 {
 		return nil, fmt.Errorf("local validator participant ID is not available")
 	}
-	sessionID := n.reshareSessionID(epoch, oldIDs, newIDs, threshold)
-	transport := NewP2PReshareTransport(n.p2pHost, participantID, sessionID)
-	// Snapshot-based resolver: never resolves through consensus locks while
-	// the rotation runs (see snapshotDKGPeerResolver).
-	transport.SetPeerResolver(n.snapshotDKGPeerResolver())
-
-	n.reshareRunMu.Lock()
-	defer n.reshareRunMu.Unlock()
-	ctx, cancel := context.WithTimeout(n.ctx, reshareRunTimeout)
-	defer cancel()
-	n.attachReshareTransport(transport)
-	defer n.detachReshareTransport(transport)
-	journalOutbound, journalInbound, journalErr := n.loadReshareJournal(sessionID)
-	if journalErr != nil {
-		return nil, fmt.Errorf("load reshare journal: %w", journalErr)
-	}
-	if len(journalOutbound) != 0 || len(journalInbound) != 0 {
-		nodeLog.Info("Reshare journal restored (outbound=%d inbound=%d)", len(journalOutbound), len(journalInbound))
-	}
-	for _, message := range journalInbound {
-		if !transport.Ingest(message) {
-			return nil, fmt.Errorf("invalid durable inbound reshare contribution from participant %d", message.FromParticipant)
-		}
-	}
-
-	groupKeyData, keyErr := n.tssManager.GroupPublicKeyData()
-	if keyErr != nil && n.tssManager.HasGroupPublicKey() {
-		return nil, fmt.Errorf("export current group public key: %w", keyErr)
-	}
-
-	localContributions := make(map[int]*qtd.SubShare)
-	outbound := make([]*reshareWireMessage, 0, len(newIDs))
-	if containsInt(oldIDs, participantID) {
-		prepared := journalOutbound
-		if len(prepared) == 0 {
-			contributions, prepareErr := n.tssManager.PrepareReshare(participantID, newIDs, threshold)
-			if prepareErr != nil {
-				return nil, prepareErr
-			}
-			prepared = make([]*reshareWireMessage, 0, len(contributions))
-			for _, contribution := range contributions {
-				if contribution == nil {
-					continue
-				}
-				prepared = append(prepared, &reshareWireMessage{
-					SessionID: sessionID, Epoch: epoch,
-					FromParticipant: participantID, ToParticipant: contribution.ToParticipant,
-					Threshold: threshold, OldParticipants: append([]int(nil), oldIDs...),
-					NewParticipants:    append([]int(nil), newIDs...),
-					GroupPublicKeyData: append([]byte(nil), groupKeyData...), Contribution: contribution,
-				})
-			}
-			if err := n.persistOutboundReshareMessages(sessionID, prepared); err != nil {
-				return nil, fmt.Errorf("persist prepared reshare contributions: %w", err)
-			}
-		}
-		for _, message := range prepared {
-			if message == nil || message.Contribution == nil || !bytes.Equal(message.SessionID, sessionID) ||
-				message.Epoch != epoch || message.FromParticipant != participantID ||
-				message.Contribution.FromParticipant != participantID || message.Contribution.ToParticipant != message.ToParticipant ||
-				message.Threshold != threshold || !sameParticipants(message.OldParticipants, oldIDs) ||
-				!sameParticipants(message.NewParticipants, newIDs) || !bytes.Equal(message.GroupPublicKeyData, groupKeyData) {
-				return nil, fmt.Errorf("durable outbound reshare metadata mismatch")
-			}
-			contribution := message.Contribution
-			localContributions[contribution.ToParticipant] = contribution
-			if contribution.ToParticipant == participantID {
-				continue
-			}
-			outbound = append(outbound, message)
-		}
-	} else if len(journalOutbound) != 0 {
-		return nil, fmt.Errorf("non-holder has durable outbound reshare contributions")
-	}
-	if err := transport.Deliver(ctx, outbound); err != nil {
-		return nil, err
-	}
-	if !containsInt(newIDs, participantID) {
-		if err := n.tssManager.RetireResharedShare(newIDs, threshold); err != nil {
-			return nil, err
-		}
-		if err := n.persistTSSKeyState(); err != nil {
-			return nil, fmt.Errorf("persist retired reshare state: %w", err)
-		}
-		if err := n.cleanupReshareJournal(sessionID); err != nil {
-			nodeLog.Warn("Failed to clean completed reshare journal: %v", err)
-		}
-		return n.tssManager.GroupPublicKey(), nil
-	}
-
-	received, waitErr := transport.Wait(ctx, oldIDs)
-	if waitErr != nil && containsInt(newIDs, participantID) {
-		return nil, waitErr
-	}
-
-	if containsInt(newIDs, participantID) {
-		allContributions := make([]*qtd.SubShare, 0, len(oldIDs))
-		if local := localContributions[participantID]; local != nil {
-			allContributions = append(allContributions, local)
-		}
-		for senderID, message := range received {
-			if message.Epoch != epoch || message.Threshold != threshold ||
-				!sameParticipants(message.OldParticipants, oldIDs) ||
-				!sameParticipants(message.NewParticipants, newIDs) {
-				return nil, fmt.Errorf("reshare metadata mismatch from participant %d", senderID)
-			}
-			if len(message.GroupPublicKeyData) > 0 {
-				if len(groupKeyData) == 0 {
-					groupKeyData = append([]byte(nil), message.GroupPublicKeyData...)
-				} else if !bytes.Equal(groupKeyData, message.GroupPublicKeyData) {
-					return nil, fmt.Errorf("reshare group public key mismatch from participant %d", senderID)
-				}
-			}
-			allContributions = append(allContributions, message.Contribution)
-		}
-		if err := n.tssManager.InstallResharedShare(participantID, newIDs, threshold, oldIDs, allContributions, groupKeyData); err != nil {
-			return nil, err
-		}
-		if err := n.persistTSSKeyState(); err != nil {
-			return nil, fmt.Errorf("persist installed reshare state: %w", err)
-		}
-		n.refreshTSSFinalitySigner()
-	}
-	if err := n.cleanupReshareJournal(sessionID); err != nil {
-		nodeLog.Warn("Failed to clean completed reshare journal: %v", err)
-	}
-	return n.tssManager.GroupPublicKey(), nil
+	// Legacy distributed reshare contributions carry no commitments anchored
+	// to the old shares or to the group public key, so a recipient cannot
+	// verify that the combined share is a valid share of the preserved group
+	// secret. Fail closed instead of installing an unverifiable share;
+	// verifiable resharing must use the TML-DSA v1 ceremony above.
+	return nil, fmt.Errorf("legacy distributed reshare is disabled: %w", qtd.ErrUnverifiableReshare)
 }
 
 func (n *Node) reshareSessionID(epoch uint64, oldIDs, newIDs []int, threshold int) []byte {

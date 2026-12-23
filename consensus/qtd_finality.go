@@ -238,12 +238,23 @@ func QTDSignedMessage(chainID, epoch, slot uint64, blockHash types.Hash) []byte 
 // qfs.mu (the signer is shared state guarded by qfs.mu even though it is
 // logically read-only here).
 func (qfs *QTDFinalityState) qtdVerifyMessageLocked(groupKey []byte, chainID, epoch, slot uint64, blockHash types.Hash, signature []byte) bool {
+	return qfs.qtdVerifyMessageWithSealersLocked(groupKey, chainID, epoch, slot, blockHash, signature, nil)
+}
+
+// qtdVerifyMessageWithSealersLocked is qtdVerifyMessageLocked with the sealer
+// list the signature must commit to. R123-GHSA-x52v: at or after the QTD
+// sealer-binding activation epoch the signature MUST verify over the
+// sealer-bound message (qtdSignedMessageFor); there is no fallback to the
+// unbound message, which would let a valid signature be paired with a forged
+// sealer list. Before activation the legacy domain-separated message is
+// verified unchanged.
+func (qfs *QTDFinalityState) qtdVerifyMessageWithSealersLocked(groupKey []byte, chainID, epoch, slot uint64, blockHash types.Hash, signature []byte, sealers []int) bool {
 	if qfs.qtdSigner == nil || len(groupKey) == 0 || len(signature) == 0 {
 		return false
 	}
-	// Path 1: chainID > 0 — canonical domain-separated verification. No fallback.
+	// Path 1: chainID > 0 — canonical verification (sealer-bound when active). No fallback.
 	if chainID > 0 {
-		msg := qtdSignedMessage(chainID, epoch, slot, blockHash)
+		msg := qtdSignedMessageFor(chainID, epoch, slot, blockHash, sealers)
 		return qfs.qtdSigner.VerifyBlock(groupKey, msg, signature)
 	}
 	// Path 2: chainID == 0 — legacy verification over raw blockHash (pre-R39 records only).
@@ -1126,7 +1137,7 @@ func (qfs *QTDFinalityState) SubmitCompletedSeal(slot uint64, signature []byte, 
 	// backward compatibility; all post-R39 records (ChainID > 0) MUST verify
 	// against the canonical message — the tautological legacy escape hatch
 	// removed in R40-P0-01 no longer exists.
-	if !qfs.qtdVerifyMessageLocked(groupKey, pending.ChainID, pending.Epoch, slot, pending.BlockHash, signature) {
+	if !qfs.qtdVerifyMessageWithSealersLocked(groupKey, pending.ChainID, pending.Epoch, slot, pending.BlockHash, signature, sealers) {
 		return fmt.Errorf("QTD-H03: signature verification failed for slot %d (epoch %d key did not match signature)", slot, epoch)
 	}
 
@@ -1254,7 +1265,7 @@ func (qfs *QTDFinalityState) AggregateAndCompleteSeal(slot uint64, sealers []int
 	// when chainID > 0, or the legacy raw blockHash when chainID == 0
 	// (so pre-R39 nodes and tests decoupled from chain config keep
 	// producing seals that verify with the legacy message).
-	signMessage := qtdSignedMessageOrLegacy(pendingChainID, pendingEpoch, slot, pendingBlockHash)
+	signMessage := qtdSignedMessageFor(pendingChainID, pendingEpoch, slot, pendingBlockHash, sealers)
 
 	// Compute the threshold signature. Pass nil partialSigs — the adapter
 	// routes to distributeTSSSignNoFallback (distributed) or SignWithRetry
@@ -1354,7 +1365,7 @@ func (qfs *QTDFinalityState) completeSealLocked(slot uint64, pending *PendingSea
 	// line 290 (len(sealers) < pending.RequiredCount) already handles this
 	// case since RequiredCount > 0 for QTD threshold signing.
 
-	qtdSignature, err := qfs.qtdSigner.AggregatePartialSignatures(sealers, pending.PartialSigs, qtdSignedMessageOrLegacy(pending.ChainID, pending.Epoch, slot, pending.BlockHash))
+	qtdSignature, err := qfs.qtdSigner.AggregatePartialSignatures(sealers, pending.PartialSigs, qtdSignedMessageFor(pending.ChainID, pending.Epoch, slot, pending.BlockHash, sealers))
 	if err != nil || qtdSignature == nil {
 		// QUANTUM-FIX (2026-07-17): Aggregation failed — at least one
 		// partial signature is invalid/forged. Previously this cleared ALL
@@ -2306,6 +2317,14 @@ func (qfs *QTDFinalityState) SealAlreadyCovers(slot uint64, blockHash types.Hash
 }
 
 func (qfs *QTDFinalityState) VerifyInstantFinality(slot uint64, blockHash types.Hash, qtdSignature []byte) bool {
+	return qfs.VerifyInstantFinalityWithSealers(slot, blockHash, qtdSignature, nil)
+}
+
+// VerifyInstantFinalityWithSealers is VerifyInstantFinality with the sealer
+// list the signature must commit to once sealer-list binding is active
+// (R123-GHSA-x52v). When sealers is empty and a local finalized record exists,
+// the record's sealer list is used.
+func (qfs *QTDFinalityState) VerifyInstantFinalityWithSealers(slot uint64, blockHash types.Hash, qtdSignature []byte, sealers []int) bool {
 	// CONS-P0-01 + CONS-P0-03 FIX (R31, 2026-07-27): Precompute epoch
 	// and currentEpoch BEFORE acquiring qfs.mu.RLock(). This achieves
 	// two things:
@@ -2415,7 +2434,12 @@ func (qfs *QTDFinalityState) VerifyInstantFinality(slot uint64, blockHash types.
 	// qtdVerifyMessageLocked is normally RLock-compatible; here we hold
 	// qfs.mu.RLock — safe, since qtdVerifyMessageLocked only reads
 	// qfs.qtdSigner (no further locking needed).
-	return qfs.qtdVerifyMessageLocked(groupKey, verifyChainID, verifyEpoch, slot, blockHash, qtdSignature)
+	if len(sealers) == 0 {
+		if record, exists := qfs.instantFinalizedSlots[slot]; exists && record != nil {
+			sealers = record.Sealers
+		}
+	}
+	return qfs.qtdVerifyMessageWithSealersLocked(groupKey, verifyChainID, verifyEpoch, slot, blockHash, qtdSignature, sealers)
 }
 
 func (qfs *QTDFinalityState) GetPendingSealCount() int {
@@ -3375,7 +3399,7 @@ func (qfs *QTDFinalityState) ReceiveSealAnnouncement(slot uint64, blockHash type
 	groupKey := qfs.getGroupPublicKeyForEpochLocked(epoch, currentEpoch)
 	verified := false
 	if len(groupKey) > 0 {
-		verified = qfs.qtdVerifyMessageLocked(groupKey, qfs.chainID, epoch, slot, blockHash, qtdSignature)
+		verified = qfs.qtdVerifyMessageWithSealersLocked(groupKey, qfs.chainID, epoch, slot, blockHash, qtdSignature, sealers)
 	}
 	qfs.mu.RUnlock()
 

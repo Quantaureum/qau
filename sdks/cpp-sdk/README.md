@@ -6,8 +6,8 @@ A modern C++17 SDK for interacting with the Quantaureum network.
 
 ## Features
 
-- Account management with private keys (mnemonic-based derivation is fail-closed; see `Account::fromMnemonic`)
-- Transaction signing and submission
+- Account creation and signing are fail-closed (this SDK is secp256k1-only and
+  Quantaureum requires Dilithium3 keys; see `Account`)
 - Smart-contract interaction
 - ABI encoding and decoding
 - Asynchronous API support
@@ -56,6 +56,33 @@ int main() {
 ```
 
 ## API Overview
+
+### Account (fail-closed)
+
+Quantaureum addresses are derived from Dilithium3 public keys
+(address = last 20 bytes of SHA3-256 over the 1952-byte public key).
+This SDK only implements secp256k1, so every account creation, signing,
+and address-recovery entry point throws `std::runtime_error` instead of
+producing an unspendable address or an invalid signature:
+
+```cpp
+Account::create();                              // throws
+Account::fromPrivateKey(key);                   // throws
+Account::fromPrivateKeyHex(hex);                // throws
+Account::fromMnemonic(mnemonic, path);          // throws
+account.signTransaction(tx, chainId);           // throws
+account.signMessage("hello");                   // throws
+account.signHash(hash);                         // throws
+```
+
+Use the canonical Go SDK (`sdks/go-sdk`) or another Dilithium3-capable
+signer to create keys and sign. Mnemonic derivation uses HKDF-SHA256 over
+the raw mnemonic at `m/44'/1668'/0'/0/0`.
+
+The legacy secp256k1 BIP-39/BIP-32 helpers also fail closed:
+`BIP39::mnemonicToSeed(...)` and the `BIP32` derivation/key-extraction
+methods throw `std::runtime_error`. Only BIP-39 phrase generation,
+validation, and entropy conversion remain available.
 
 ### Address
 

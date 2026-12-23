@@ -116,7 +116,8 @@ func TestR123Sec2DepositZeroSharesReverts(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // SEC-3: dust withdraw (owed=0) must revert, preventing permanently locked shares
-// construct backing < supply (owner extract pulls backing down) → withdraw(1) → owed=0
+// construct backing < supply (simulate a 50% slash loss on the contract balance)
+// → withdraw(1 wei share) → owed=0
 // ---------------------------------------------------------------------------
 func TestR123Sec3WithdrawDustOwedReverts(t *testing.T) {
 	f := newStqauFixture(t)
@@ -124,11 +125,10 @@ func TestR123Sec3WithdrawDustOwedReverts(t *testing.T) {
 
 	// alice deposits 100 QAU → 100 shares
 	f.mustDeposit(t, alice, stqauE18(100))
-	// owner extracts 50 QAU → backing < supply (rate becomes 0.5)
-	extIn := append(append([]byte{}, stSelExtract...), u256(stqauE18(50))...)
-	if _, err := f.call(f.owner, extIn, 8_000_000); err != nil {
-		t.Fatalf("owner extract: %v", err)
-	}
+	// R9-GHSA-vjfw: extractForStaking no longer lowers backing (principal is a
+	// receivable). Model a real 50% slash loss by reducing the contract balance
+	// while supply stays 100e18 → backing 50e18, rate 0.5e18.
+	f.db.SetBalance(f.st, stqauE18(50))
 	// withdraw(1 wei shares): owed = 1×backing/supply = 0 → revert
 	wd := stqauWithdrawInput(big.NewInt(1))
 	if _, err := f.call(alice, wd, 8_000_000); err == nil {

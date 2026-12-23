@@ -9,6 +9,7 @@ package core
 // significant portions of chain history.
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -99,6 +100,10 @@ var (
 	ErrInvalidProposer       = errors.New("invalid block proposer")
 	ErrInvalidVRFProof       = errors.New("invalid VRF proof")
 	ErrInvalidSignature      = errors.New("invalid block signature")
+	// ErrValidatorRevoked is returned when a block header is proposed by a
+	// validator whose identity was revoked at or before the header epoch.
+	// Enforced only under consensus.BlockSessionKeyEnforcementActive.
+	ErrValidatorRevoked = errors.New("validator identity revoked at epoch")
 	// ErrSlotGapTooLarge is returned when header.Slot jumps more than
 	// MaxSlotGap slots ahead of parent.Slot (R37-P0-01 slot inflation).
 	ErrSlotGapTooLarge = errors.New("slot gap exceeds maximum allowed")
@@ -136,6 +141,17 @@ type ValidatorLookup interface {
 	GetValidatorPublicKey(addr types.Address) ([]byte, error)
 	// IsValidator returns true if the address is a registered validator
 	IsValidator(addr types.Address) bool
+}
+
+// EpochValidatorLookup is an optional extension of ValidatorLookup that
+// resolves the effective block-signing key for a validator at a specific
+// header epoch, applying session-key rotation history and revocation state.
+// Implementations MUST return an error wrapping ErrValidatorRevoked when the
+// identity is revoked at that epoch and MUST fail closed when the session-key
+// registry is unavailable. Enforced in ValidateSignature only at or after
+// consensus.BlockSessionKeyEnforcementActive(header.Epoch).
+type EpochValidatorLookup interface {
+	GetValidatorPublicKeyAtEpoch(addr types.Address, epoch uint64) ([]byte, error)
 }
 
 // MultiSigRosterProvider supplies the on-chain signer roster for verifying
@@ -1021,7 +1037,8 @@ func (v *BlockValidator) ValidateHeader(header, parent *encoding.BlockHeader) er
 	// An honest proposer stamps both fields from its own ratchet, which can
 	// only reference epochs the chain has already crossed, so honest blocks
 	// always satisfy the bound and the rule is a no-op for them.
-	if !consensus.HeaderFinalityCheckpointsValid(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch) {
+	if !consensus.HeaderFinalityCheckpointsValidForHeader(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch,
+		parent.Epoch, parent.JustifiedEpoch, parent.FinalizedEpoch) {
 		return fmt.Errorf("%w: justified=%d finalized=%d but the block is in epoch %d (slot %d)",
 			ErrInvalidFinalityCheckpoint, header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch, header.Slot)
 	}
@@ -1338,6 +1355,75 @@ func (v *BlockValidator) ValidateHeader(header, parent *encoding.BlockHeader) er
 		}
 	}
 
+	return nil
+}
+
+// ValidateSkeletonHeader validates a header received through header-first
+// (skeleton) sync. Contiguous headers (height == parent.Height+1) go through
+// the full ValidateHeader rules; skipped headers (step > 1) cannot check the
+// parent hash or VRF accumulator because the intermediate headers are unknown,
+// but they must still satisfy chain-id, epoch/slot binding, finality
+// checkpoints, height/slot/timestamp monotonicity and future-timestamp bounds.
+// Without these checks a single validator elected for one slot could reuse
+// that slot with Epoch 0/1 to fabricate headers at arbitrary heights.
+func (v *BlockValidator) ValidateSkeletonHeader(header, parent *encoding.BlockHeader) error {
+	if parent == nil {
+		return fmt.Errorf("ValidateSkeletonHeader: parent block header is nil")
+	}
+	if header == nil {
+		return ErrEmptyBlock
+	}
+	if header.Height == parent.Height+1 {
+		return v.ValidateHeader(header, parent)
+	}
+	if header.Height <= parent.Height {
+		return ErrInvalidBlockHeight
+	}
+	if header.Version == 0 {
+		return ErrInvalidBlockVersion
+	}
+	if header.ChainID != v.chainID {
+		return fmt.Errorf("%w: expected %d, got %d", ErrInvalidChainID, v.chainID, header.ChainID)
+	}
+	if header.Epoch != consensus.SlotToEpoch(header.Slot) {
+		return fmt.Errorf("%w: epoch %d, slot %d maps to epoch %d",
+			ErrEpochSlotMismatch, header.Epoch, header.Slot, consensus.SlotToEpoch(header.Slot))
+	}
+	if !consensus.HeaderFinalityCheckpointsValidForHeader(header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch,
+		parent.Epoch, parent.JustifiedEpoch, parent.FinalizedEpoch) {
+		return fmt.Errorf("%w: justified=%d finalized=%d but the block is in epoch %d (slot %d)",
+			ErrInvalidFinalityCheckpoint, header.JustifiedEpoch, header.FinalizedEpoch, header.Epoch, header.Slot)
+	}
+	if header.Slot <= parent.Slot {
+		return fmt.Errorf("invalid slot: header slot %d is not greater than parent slot %d",
+			header.Slot, parent.Slot)
+	}
+	if header.Timestamp <= parent.Timestamp {
+		return ErrInvalidTimestamp
+	}
+	slotSecs := int64(consensus.SlotDuration.Seconds())
+	if slotSecs < 1 {
+		slotSecs = 12
+	}
+	if header.Timestamp > parent.Timestamp+int64(header.Slot-parent.Slot)*slotSecs+15 {
+		return ErrFutureBlock
+	}
+	if header.ProposerAddr.IsEmpty() {
+		return ErrInvalidProposer
+	}
+	if header.GasLimit < MinGasLimit {
+		return fmt.Errorf("%w: gas limit %d below minimum %d",
+			ErrInvalidGasLimit, header.GasLimit, uint64(MinGasLimit))
+	}
+	if header.GasLimit > MaxBlockGasLimitProtocol {
+		return fmt.Errorf("%w: gas limit %d exceeds protocol ceiling %d",
+			ErrInvalidGasLimit, header.GasLimit, uint64(MaxBlockGasLimitProtocol))
+	}
+	maxBlobGas := uint64(encoding.MaxBlobsPerBlock) * uint64(encoding.BlobGasPerBlob)
+	if header.BlobGasUsed > maxBlobGas {
+		return fmt.Errorf("%w: %d exceeds max %d",
+			ErrInvalidBlobGasUsed, header.BlobGasUsed, maxBlobGas)
+	}
 	return nil
 }
 
@@ -1798,13 +1884,43 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 		}
 	}
 	isEpochBoundary := block.Header.Slot%consensus.SlotsPerEpoch == 0
+	// R8-GHSA-xqjr-fgq2-8gwp: validate the census proposer count once, before
+	// it is used for payload bounds or deserialization. A boundary census can
+	// contain at most one proposer per slot in an epoch.
+	boundaryProposerCount := 0
+	if isEpochBoundary && len(block.Header.Attestations) >= 4 {
+		rawProposerCount := binary.BigEndian.Uint32(block.Header.Attestations[:4])
+		if rawProposerCount > uint32(consensus.SlotsPerEpoch) {
+			return nil, nil, fmt.Errorf("invalid attestation census: proposer count %d exceeds slots per epoch %d",
+				rawProposerCount, consensus.SlotsPerEpoch)
+		}
+		boundaryProposerCount = int(rawProposerCount)
+	}
+	// R8-GHSA-mf75-3m76-43c8: from the strict census activation epoch onward
+	// an epoch-boundary block must carry a well-formed, non-empty census.
+	if isEpochBoundary && block.Header.Slot > 0 {
+		boundaryEpoch := consensus.SlotToEpoch(block.Header.Slot)
+		if consensus.EpochRewardsCensusPresenceActive(boundaryEpoch) {
+			if len(block.Header.Attestations) == 0 {
+				return nil, nil, fmt.Errorf("invalid attestation census: missing at epoch boundary slot %d (epoch %d)",
+					block.Header.Slot, boundaryEpoch)
+			}
+			atts, _, derr := consensus.DeserializeAttestationCensus(block.Header.Attestations)
+			if derr != nil {
+				return nil, nil, fmt.Errorf("invalid attestation census: %w", derr)
+			}
+			if len(atts) == 0 {
+				return nil, nil, fmt.Errorf("invalid attestation census: empty at epoch boundary slot %d (epoch %d)",
+					block.Header.Slot, boundaryEpoch)
+			}
+		}
+	}
 	attestationCount := 0
 	if len(block.Header.Attestations) >= 4 {
 		if isEpochBoundary {
 			// New census format: proposerCount(4) + [slot(8)+proposerIdx(4)]*
 			// proposerCount, then attCount(4).
-			proposerCount := int(binary.BigEndian.Uint32(block.Header.Attestations[:4]))
-			propLen := 4 + proposerCount*12
+			propLen := 4 + boundaryProposerCount*12
 			if len(block.Header.Attestations) >= propLen+4 {
 				attestationCount = int(binary.BigEndian.Uint32(block.Header.Attestations[propLen : propLen+4]))
 			}
@@ -1838,7 +1954,7 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 	// per slot in an epoch, and each is 12 bytes.
 	maxProposerCount := 0
 	if isEpochBoundary && len(block.Header.Attestations) >= 4 {
-		maxProposerCount = int(binary.BigEndian.Uint32(block.Header.Attestations[:4]))
+		maxProposerCount = boundaryProposerCount
 	}
 	censusHeaderLen := 4
 	if isEpochBoundary {
@@ -2569,7 +2685,7 @@ func (v *BlockValidator) ValidateVRFProof(header *encoding.BlockHeader, seed typ
 
 	vrfProof := &consensus.VRFProof{Proof: header.VRFProof}
 	vrfOutput := &consensus.VRFOutput{Value: header.VRFValue}
-	if err := consensus.VerifyVRF(pubKey, seed, vrfProof, vrfOutput); err != nil {
+	if err := consensus.VerifyVRFAtEpoch(pubKey, seed, vrfProof, vrfOutput, header.Epoch); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidVRFProof, err)
 	}
 
@@ -2643,6 +2759,45 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 		return ErrInvalidSignature
 	}
 
+	// Audit run-2: epoch-bounded session-key and revocation enforcement for
+	// block proposal signatures. Below the activation epoch this block is
+	// inert (legacy base-key verification stays byte-for-byte identical for
+	// historical replay). At/after it, the effective key for header.Epoch is
+	// resolved first: a revoked identity is rejected before any fallback
+	// verification path (including TSS/group signatures), and when an active
+	// session key differs from the base identity key the TSS/group acceptance
+	// branches are bypassed so only the session key can authorize the header.
+	enforceEpochKey := consensus.BlockSessionKeyEnforcementActive(header.Epoch)
+	var epochKeyBytes []byte
+	sessionKeyActive := false
+	if enforceEpochKey {
+		epochLookup, ok := validatorLookup.(EpochValidatorLookup)
+		if validatorLookup == nil || !ok {
+			return fmt.Errorf("%w: epoch validator key lookup not configured", ErrInvalidSignature)
+		}
+		keyBytes, keyErr := epochLookup.GetValidatorPublicKeyAtEpoch(header.ProposerAddr, header.Epoch)
+		if keyErr != nil {
+			if errors.Is(keyErr, ErrValidatorRevoked) {
+				return fmt.Errorf("%w: %w", ErrInvalidSignature, keyErr)
+			}
+			if errors.Is(keyErr, ErrInvalidProposer) {
+				return ErrInvalidProposer
+			}
+			logging.Global().Debug("epoch validator key lookup failed", map[string]any{
+				"height": header.Height,
+				"epoch":  header.Epoch,
+				"err":    keyErr.Error(),
+			})
+			return fmt.Errorf("%w: %v", ErrInvalidSignature, keyErr)
+		}
+		baseKeyBytes, baseErr := validatorLookup.GetValidatorPublicKey(header.ProposerAddr)
+		if baseErr != nil {
+			return ErrInvalidProposer
+		}
+		epochKeyBytes = keyBytes
+		sessionKeyActive = !bytes.Equal(epochKeyBytes, baseKeyBytes)
+	}
+
 	// C21-006 FIX (R49e, 2026-08-05): TSS threshold signing via SignWithRetry
 	// produces a standard Dilithium3-format signature (3293 bytes) signed with
 	// the GROUP key, not a 4064-byte GM-QTD combined signature. The previous
@@ -2659,7 +2814,7 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 	// is exclusively TSS). If TSS verification fails AND the signature is 3293
 	// bytes, fall through to individual Dilithium3 verification (the signature
 	// might be a genuine individual signature, not a TSS signature).
-	if tssVerifier != nil && tssVerifier.HasGroupPublicKey() {
+	if !sessionKeyActive && tssVerifier != nil && tssVerifier.HasGroupPublicKey() {
 		if err := tssVerifier.VerifyCombinedSignature(header.Signature, signingData); err != nil {
 			bound := consensus.ComputeTSSCanonicalBinding(header.ChainID, header.Epoch, header.Slot, header.ProposerAddr, "block", signingData)
 			if err := tssVerifier.VerifyCombinedSignature(header.Signature, bound[:]); err == nil {
@@ -2687,7 +2842,7 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 	// a proposer is allowed to legitimately fall back to an individual
 	// signature at any time. With the gate unset (the default) the branch is
 	// inert and behavior is byte-for-byte identical to main 792226b.
-	if tssV1ActivationEpoch > 0 && header.Epoch >= tssV1ActivationEpoch &&
+	if !sessionKeyActive && tssV1ActivationEpoch > 0 && header.Epoch >= tssV1ActivationEpoch &&
 		sigLen == crypto.Dilithium3SignatureSize && tssV1GroupKeyLookup != nil {
 		if groupKeyBytes := tssV1GroupKeyLookup(header.Epoch); len(groupKeyBytes) > 0 {
 			if groupKey, err := crypto.PublicKeyFromBytes(groupKeyBytes); err == nil {
@@ -2710,9 +2865,15 @@ func (v *BlockValidator) ValidateSignature(header *encoding.BlockHeader) error {
 		return fmt.Errorf("%w: validator lookup not configured", ErrInvalidSignature)
 	}
 
-	pubKeyBytes, err := validatorLookup.GetValidatorPublicKey(header.ProposerAddr)
-	if err != nil {
-		return ErrInvalidProposer
+	var pubKeyBytes []byte
+	if enforceEpochKey {
+		pubKeyBytes = epochKeyBytes
+	} else {
+		var err error
+		pubKeyBytes, err = validatorLookup.GetValidatorPublicKey(header.ProposerAddr)
+		if err != nil {
+			return ErrInvalidProposer
+		}
 	}
 
 	pubKey, err := crypto.PublicKeyFromBytes(pubKeyBytes)

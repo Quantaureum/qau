@@ -70,8 +70,17 @@ pub enum Error {
     /// The canonical Quantaureum mnemonic derivation is Dilithium3-based, which
     /// this secp256k1 SDK cannot reproduce. Failing closed prevents silently
     /// returning addresses the node cannot spend from (GHSA-v5c2-h66v-2mw4).
-    #[error("Mnemonic derivation is not supported: the canonical Quantaureum derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive the key with the canonical Go SDK or the node's mnemonic2key tool, then import it with Account::from_private_key")]
+    #[error("Mnemonic derivation is not supported: the canonical Quantaureum derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive the key with the canonical Go SDK (sdks/go-sdk) or the node's mnemonic2key tool")]
     MnemonicNotSupported,
+
+    /// secp256k1 account creation and signing are not supported.
+    ///
+    /// Quantaureum requires Dilithium3 keys: addresses are derived from the
+    /// Dilithium3 public key and the node rejects secp256k1 signatures. Any
+    /// secp256k1 address or signature produced by this SDK is unspendable, so
+    /// all account creation and signing entrypoints fail closed.
+    #[error("secp256k1 accounts and signing are not supported: Quantaureum requires Dilithium3 keys (address = last 20 bytes of SHA3-256 over the 1952-byte public key), so secp256k1 addresses and signatures are unspendable. Use the canonical Go SDK (sdks/go-sdk) or a Dilithium3-capable signer")]
+    Secp256k1NotSupported,
 
     /// Invalid hexadecimal string.
     #[error("Invalid hex: {0}")]

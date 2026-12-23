@@ -414,6 +414,15 @@ func (n *Node) warnRestartRequired(old, newCfg *Config) {
 		{"devMode", old.DevMode != newCfg.DevMode, old.DevMode, newCfg.DevMode},
 		{"tssThreshold", old.TSSThreshold != newCfg.TSSThreshold, old.TSSThreshold, newCfg.TSSThreshold},
 		{"tssTotalShares", old.TSSTotalShares != newCfg.TSSTotalShares, old.TSSTotalShares, newCfg.TSSTotalShares},
+		{"epochRewardsCensusProposerVerifyActivationEpoch",
+			old.EpochRewardsCensusProposerVerifyActivationEpoch != newCfg.EpochRewardsCensusProposerVerifyActivationEpoch,
+			old.EpochRewardsCensusProposerVerifyActivationEpoch, newCfg.EpochRewardsCensusProposerVerifyActivationEpoch},
+		{"blockSessionKeyEnforcementActivationEpoch",
+			old.BlockSessionKeyEnforcementActivationEpoch != newCfg.BlockSessionKeyEnforcementActivationEpoch,
+			old.BlockSessionKeyEnforcementActivationEpoch, newCfg.BlockSessionKeyEnforcementActivationEpoch},
+		{"epochPenaltyStateAtomicityActivationEpoch",
+			old.EpochPenaltyStateAtomicityActivationEpoch != newCfg.EpochPenaltyStateAtomicityActivationEpoch,
+			old.EpochPenaltyStateAtomicityActivationEpoch, newCfg.EpochPenaltyStateAtomicityActivationEpoch},
 		{"logFormat", old.LogFormat != newCfg.LogFormat, old.LogFormat, newCfg.LogFormat},
 		// R14-MED (2026-07-21): P2P parameters are bound to the P2P host
 		// constructed once in startP2P. Runtime changes need a restart.

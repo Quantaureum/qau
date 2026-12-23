@@ -15,7 +15,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,8 +45,13 @@ const (
 	// SECURITY FIX: Prevents memory exhaustion from nonce flood attacks
 	MaxNonceCacheSize = 100000
 
-	// NonceMaxAge is how long to keep a nonce before evicting it
-	NonceMaxAge = 6 * time.Minute
+	// NonceMaxAge is the upper bound on how long a consumed nonce may be
+	// retained. Entries are stored with their signed-timestamp expiry (see
+	// nonceExpiry): a request timestamp may be up to 5 minutes in the future,
+	// so the replay window can extend to ~10 minutes after first use. The old
+	// fixed 6-minute retention allowed a replay while the timestamp was still
+	// inside the ±5 minute freshness window.
+	NonceMaxAge = 11 * time.Minute
 
 	// RateLimiterMaxAge is how long to keep a rate limiter entry before evicting it.
 	// FIX: prevents unbounded memory growth from inactive API keys whose
@@ -473,7 +477,7 @@ type AuthManager struct {
 	// than RateLimiterMaxAge (30 min) are evicted to prevent unbounded growth.
 	// audit-fix H-3: nonce cache to prevent HMAC replay within 5-min window
 	nonceMu    sync.Mutex
-	seenNonces map[string]time.Time // nonce -> first-seen timestamp
+	seenNonces map[string]time.Time // nonce -> signed-timestamp expiry (see nonceExpiry)
 	// P2P-R11-M05 (2026-07-20) FIX: per-IP brute-force protection.
 	// authFailures tracks consecutive failed authentications per IP. After
 	// MaxAuthFailures within AuthFailureWindow, the IP is locked out for
@@ -636,6 +640,25 @@ func (am *AuthManager) cleanupAuthFailures() {
 	}
 }
 
+// nonceExpiry returns the wall-clock instant after which a request bearing ts
+// is rejected by the ±5 minute freshness check, plus a one-minute safety
+// margin so cleanup ticker granularity can never evict a live nonce.
+func nonceExpiry(ts time.Time) time.Time {
+	return ts.Add(5*time.Minute + time.Minute)
+}
+
+// evictExpiredNoncesLocked removes only nonces whose signed-timestamp expiry
+// has passed. Callers must hold am.nonceMu. Nonces still inside the replay
+// window are never evicted, so a flood of fresh nonces cannot push a live
+// nonce out of the cache and make a captured request replayable.
+func (am *AuthManager) evictExpiredNoncesLocked(now time.Time) {
+	for n, expiry := range am.seenNonces {
+		if now.After(expiry) {
+			delete(am.seenNonces, n)
+		}
+	}
+}
+
 // cleanupNonces periodically removes expired nonces from the seen set.
 // audit-fix H-3: prevents unbounded memory growth of nonce cache.
 // audit-fix N-3: respects stopCh for graceful shutdown.
@@ -649,8 +672,8 @@ func (am *AuthManager) cleanupNonces() {
 		case <-ticker.C:
 			am.nonceMu.Lock()
 			now := time.Now()
-			for nonce, seen := range am.seenNonces {
-				if now.Sub(seen) > NonceMaxAge { // keep 1 min beyond window
+			for nonce, expiry := range am.seenNonces {
+				if now.After(expiry) {
 					delete(am.seenNonces, nonce)
 				}
 			}
@@ -731,6 +754,13 @@ func sanitizedForStorage(info *APIKeyInfo) *APIKeyInfo {
 // so the caller can hand it to the user; the entry stored in the manager
 // retains only the SHA-256 hash.
 func (am *AuthManager) GenerateAPIKey(name string, permissions []string, expiresIn time.Duration) (*APIKeyInfo, error) {
+	return am.GenerateAPIKeyWithIPWhitelist(name, permissions, expiresIn, nil)
+}
+
+// GenerateAPIKeyWithIPWhitelist generates a new API key bound to the given IP
+// whitelist. Admin keys minted through the RPC must carry a per-key whitelist
+// so ValidateAdminRequest cannot fail open when no global allowlist is set.
+func (am *AuthManager) GenerateAPIKeyWithIPWhitelist(name string, permissions []string, expiresIn time.Duration, ipWhitelist []string) (*APIKeyInfo, error) {
 	// Generate 32 random bytes
 	keyBytes := make([]byte, 32)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -745,6 +775,7 @@ func (am *AuthManager) GenerateAPIKey(name string, permissions []string, expires
 		KeyHash:     keyH,
 		Name:        name,
 		Permissions: permissions,
+		IPWhitelist: append([]string(nil), ipWhitelist...),
 		CreatedAt:   time.Now(),
 	}
 
@@ -1256,6 +1287,9 @@ func (am *AuthManager) verifyHMACWithNonce(method, apiKeyHash, timestamp, signat
 	if apiKeyHash == "" {
 		return NewError(ErrCodeUnauthorized, "missing API key for signature binding")
 	}
+	// Scope the replay cache per API key so one key cannot evict another
+	// key's live nonces.
+	nonceKey := apiKeyHash + "\x00" + nonce
 
 	// Check timestamp freshness (within 5 minutes)
 	ts, err := time.Parse(time.RFC3339, timestamp)
@@ -1312,37 +1346,16 @@ func (am *AuthManager) verifyHMACWithNonce(method, apiKeyHash, timestamp, signat
 	// audit-fix H-3: check nonce uniqueness to prevent replay
 	// SECURITY FIX: Also enforce max nonce cache size to prevent memory exhaustion
 	am.nonceMu.Lock()
-	if _, seen := am.seenNonces[nonce]; seen {
+	if _, seen := am.seenNonces[nonceKey]; seen {
 		am.nonceMu.Unlock()
 		return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
 	}
-	// R20-M10 FIX: When cache is 80%+ full, proactively evict oldest entries
-	// instead of rejecting legitimate requests. This ensures headroom is maintained.
-	// RPC-001 FIX: Eliminate TOCTOU race by performing sort UNDER the lock.
-	// Previously, the lock was released for sorting and re-acquired, creating
-	// a window where a concurrent goroutine could insert/evict the current
-	// nonce. The sort is O(n log n) which is fast enough for a few thousand
-	// entries (MaxNonceCacheSize is typically 10000). This eliminates the
-	// race entirely at the cost of a slightly longer critical section.
+	// R20-M10 FIX: When cache is 80%+ full, proactively evict expired entries
+	// instead of rejecting legitimate requests. Only entries older than the
+	// replay window are eligible: size-driven eviction of fresh entries lets
+	// an authenticated caller push a victim's live nonce out and replay it.
 	if len(am.seenNonces) >= MaxNonceCacheSize*80/100 {
-		targetSize := MaxNonceCacheSize * 50 / 100
-		type nonceEntry struct {
-			nonce string
-			ts    time.Time
-		}
-		entries := make([]nonceEntry, 0, len(am.seenNonces))
-		for n, seen := range am.seenNonces {
-			entries = append(entries, nonceEntry{n, seen})
-		}
-		// RPC-001 FIX: Sort UNDER the lock — no TOCTOU window
-		sort.Slice(entries, func(i, j int) bool { return entries[i].ts.Before(entries[j].ts) })
-		evictCount := len(entries) - targetSize
-		for i := 0; i < evictCount; i++ {
-			if entries[i].nonce == nonce {
-				continue
-			}
-			delete(am.seenNonces, entries[i].nonce)
-		}
+		am.evictExpiredNoncesLocked(time.Now())
 	}
 	// R20-M10 FIX: Only reject if cache is genuinely full after proactive eviction
 	if len(am.seenNonces) >= MaxNonceCacheSize {
@@ -1398,11 +1411,11 @@ func (am *AuthManager) verifyHMACWithNonce(method, apiKeyHash, timestamp, signat
 	am.nonceMu.Lock()
 	// Re-check: another goroutine may have added this nonce while we were
 	// verifying the signature. If so, this is a replay.
-	if _, seen := am.seenNonces[nonce]; seen {
+	if _, seen := am.seenNonces[nonceKey]; seen {
 		am.nonceMu.Unlock()
 		return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
 	}
-	am.seenNonces[nonce] = time.Now()
+	am.seenNonces[nonceKey] = nonceExpiry(ts)
 	am.nonceMu.Unlock()
 
 	return nil
@@ -1542,24 +1555,10 @@ func (am *AuthManager) validateBatchRequest(r *http.Request, methods []string) e
 		}
 	}
 
-	// Per-key rate limiting (once per batch).
-	// audit-fix M-4: enforce per-key rate limit using token bucket.
-	// P1-13: applies once per batch (not per element) so a 100-element batch
-	// consumes exactly 1 token, not 100.
-	if keyInfo.RateLimit > 0 {
-		am.rateMu.Lock()
-		rlErr := am.checkRateLimitLocked(keyInfo.KeyHash, keyInfo.RateLimit)
-		am.rateMu.Unlock()
-		if rlErr != nil {
-			return rlErr
-		}
-	}
-
-	// P1-13: Update usage stats once per batch (same as isFullValidation path
-	// in validateRequest). Atomic ops are safe under RLock.
-	keyInfo.SetLastUsed(time.Now())
-	keyInfo.IncrementUsage()
-
+	// Per-key rate limiting and usage accounting run only AFTER the batch
+	// HMAC is verified. Charging them earlier let a caller who only knows the
+	// API key value (not the HMAC secret) drain the real key's token bucket
+	// and inflate its usage counters with requests that end in 401.
 	// HMAC verification covering ALL method names.
 	if am.config.EnableHMAC {
 		signature := r.Header.Get("X-Signature")
@@ -1587,6 +1586,24 @@ func (am *AuthManager) validateBatchRequest(r *http.Request, methods []string) e
 			return err
 		}
 	}
+
+	// Per-key rate limiting (once per batch).
+	// audit-fix M-4: enforce per-key rate limit using token bucket.
+	// P1-13: applies once per batch (not per element) so a 100-element batch
+	// consumes exactly 1 token, not 100.
+	if keyInfo.RateLimit > 0 {
+		am.rateMu.Lock()
+		rlErr := am.checkRateLimitLocked(keyInfo.KeyHash, keyInfo.RateLimit)
+		am.rateMu.Unlock()
+		if rlErr != nil {
+			return rlErr
+		}
+	}
+
+	// P1-13: Update usage stats once per batch (same as isFullValidation path
+	// in validateRequest). Atomic ops are safe under RLock.
+	keyInfo.SetLastUsed(time.Now())
+	keyInfo.IncrementUsage()
 
 	// R35-P1-07 FIX: clear the failure counter on successful auth so a
 	// transient failure burst doesn't persist (mirrors single-request path).
@@ -1628,6 +1645,9 @@ func (am *AuthManager) verifyBatchHMACWithNonce(methods []string, apiKeyHash, ti
 	if apiKeyHash == "" {
 		return NewError(ErrCodeUnauthorized, "missing API key for signature binding")
 	}
+	// Scope the replay cache per API key so one key cannot evict another
+	// key's live nonces.
+	nonceKey := apiKeyHash + "\x00" + nonce
 
 	// Check timestamp freshness (within 5 minutes) — same logic as
 	// verifyHMACWithNonce. Duplicated here to keep the batch path
@@ -1664,28 +1684,14 @@ func (am *AuthManager) verifyBatchHMACWithNonce(methods []string, apiKeyHash, ti
 
 	// Nonce uniqueness check (consume only after signature verification).
 	am.nonceMu.Lock()
-	if _, seen := am.seenNonces[nonce]; seen {
+	if _, seen := am.seenNonces[nonceKey]; seen {
 		am.nonceMu.Unlock()
 		return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
 	}
 	if len(am.seenNonces) >= MaxNonceCacheSize*80/100 {
-		targetSize := MaxNonceCacheSize * 50 / 100
-		type nonceEntry struct {
-			nonce string
-			ts    time.Time
-		}
-		entries := make([]nonceEntry, 0, len(am.seenNonces))
-		for n, seen := range am.seenNonces {
-			entries = append(entries, nonceEntry{n, seen})
-		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].ts.Before(entries[j].ts) })
-		evictCount := len(entries) - targetSize
-		for i := 0; i < evictCount; i++ {
-			if entries[i].nonce == nonce {
-				continue
-			}
-			delete(am.seenNonces, entries[i].nonce)
-		}
+		// Evict only entries older than the replay window (see
+		// evictExpiredNoncesLocked); fresh nonces must never be pushed out.
+		am.evictExpiredNoncesLocked(time.Now())
 	}
 	if len(am.seenNonces) >= MaxNonceCacheSize {
 		am.nonceMu.Unlock()
@@ -1735,11 +1741,11 @@ func (am *AuthManager) verifyBatchHMACWithNonce(methods []string, apiKeyHash, ti
 
 	// Consume nonce after successful signature verification.
 	am.nonceMu.Lock()
-	if _, seen := am.seenNonces[nonce]; seen {
+	if _, seen := am.seenNonces[nonceKey]; seen {
 		am.nonceMu.Unlock()
 		return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
 	}
-	am.seenNonces[nonce] = time.Now()
+	am.seenNonces[nonceKey] = nonceExpiry(ts)
 	am.nonceMu.Unlock()
 
 	return nil

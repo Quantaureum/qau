@@ -566,17 +566,20 @@ func (api *DeFiAPI) RemoveLiquidity(ctx context.Context, params json.RawMessage)
 		return nil, ErrInvalidParams
 	}
 
-	// R45-M-M3 FIX: Parse optional minAmountA and minAmountB slippage parameters (indices 4, 5).
-	// An attacker can manipulate pool reserves between signing and execution,
-	// causing the user to receive fewer tokens when removing liquidity.
+	// R45-M-M3 FIX: Parse optional minAmountA and minAmountB slippage
+	// parameters. Audit run-2: the documented layout is
+	// [poolID, userAddress, lpAmount, minAmountA?, minAmountB?, nonce, sig, pubKey]
+	// (8 args with both bounds); the previous >=9 / args[4..5] indexing
+	// silently dropped the bounds on every documented call and omitted them
+	// from the signed parameters.
 	var minAmountA, minAmountB *big.Int
-	if len(args) >= 9 { // poolID + user + lpAmount + minA + minB + nonce + sig + pubKey
-		if minAStr, ok := args[4].(string); ok {
+	if len(args) >= 8 { // poolID + user + lpAmount + minA + minB + nonce + sig + pubKey
+		if minAStr, ok := args[3].(string); ok {
 			if parsed, ok := new(big.Int).SetString(minAStr, 10); ok && parsed.Sign() > 0 {
 				minAmountA = parsed
 			}
 		}
-		if minBStr, ok := args[5].(string); ok {
+		if minBStr, ok := args[4].(string); ok {
 			if parsed, ok := new(big.Int).SetString(minBStr, 10); ok && parsed.Sign() > 0 {
 				minAmountB = parsed
 			}

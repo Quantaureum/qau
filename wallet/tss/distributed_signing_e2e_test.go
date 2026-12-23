@@ -42,7 +42,7 @@ func testDistributedSigning(t *testing.T, reshare, expansion bool) {
 	if _, err := ceremony.GenerateKeyShares(); err != nil {
 		t.Fatal(err)
 	}
-	contributions := make(map[int][]*qtd.SubShare)
+	allContributions := make([][]*qtd.SubShare, 0, config.TotalShares)
 	oldParticipants := make([]int, config.TotalShares)
 	for index := range oldParticipants {
 		oldParticipants[index] = index + 1
@@ -51,9 +51,7 @@ func testDistributedSigning(t *testing.T, reshare, expansion bool) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, share := range shares {
-				contributions[share.ToParticipant] = append(contributions[share.ToParticipant], share)
-			}
+			allContributions = append(allContributions, shares)
 		}
 	}
 	signers := make([]*DistributedSigner, len(participants))
@@ -70,9 +68,7 @@ func testDistributedSigning(t *testing.T, reshare, expansion bool) {
 			if manager.ShareCount() != 0 || manager.HasGroupPublicKey() {
 				t.Fatal("new holder must begin without key material")
 			}
-			if err := manager.InstallResharedShare(participants[index], participants, newThreshold, oldParticipants, contributions[participants[index]], groupKeyData); err != nil {
-				t.Fatal(err)
-			}
+			installLocallyCombinedReshareShare(t, manager, participants[index], participants, newThreshold, oldParticipants, allContributions, groupKeyData)
 			if expansion {
 				password := []byte("DEVNET ONLY expansion restart test")
 				data, err := manager.ExportKeySharesEncrypted(password)

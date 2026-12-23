@@ -1006,11 +1006,13 @@ func (cm *ConfidentialManager) VerifyNullifierProof(proof *NullifierProof) error
 
 	h := sha256.New()
 	if proof.PreviousNullifier != (types.Hash{}) {
+		// Chained nullifiers link previousNullifier with the derived nullifier.
 		h.Write(proof.PreviousNullifier[:])
+		h.Write(proof.Nullifier[:])
 	} else {
 		h.Write(proof.Nullifier[:])
+		h.Write(proof.TxHash[:])
 	}
-	h.Write(proof.TxHash[:])
 	// R11-PRIV-001 FIX: Compare expectedPath with proof.ChainPath using
 	// constant-time comparison. Previously the computed hash was discarded,
 	// allowing any non-empty ChainPath to pass verification.

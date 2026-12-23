@@ -21,10 +21,10 @@ import (
 //   swapExactQauForToken(minOut) payable
 //   swapTokenForQau(tokenIn, minQauOut)    — token approve router
 
-var rSelAddLiquidity = []byte{0x51, 0xc6, 0x59, 0x0a}
-var rSelRemoveLiquidity = []byte{0x9c, 0x8f, 0x9f, 0x23}
-var rSelSwapQauForToken = []byte{0x57, 0x92, 0x4c, 0xcd}
-var rSelSwapTokenForQau = []byte{0x6d, 0xe9, 0xca, 0x14}
+var rSelAddLiquidity = []byte{0x9c, 0xd4, 0x41, 0xda}    // addLiquidity(uint256,uint256)
+var rSelRemoveLiquidity = []byte{0x9d, 0x7d, 0xe6, 0xb3} // removeLiquidity(uint256,uint256)
+var rSelSwapQauForToken = []byte{0x37, 0xc6, 0x89, 0xb3} // swapExactQauForToken(uint256,uint256)
+var rSelSwapTokenForQau = []byte{0x60, 0x65, 0x4f, 0x00} // swapTokenForQau(uint256,uint256,uint256)
 var rSelRPair = []byte{0xa8, 0xaa, 0x1b, 0x31}
 var rSelRWqau = []byte{0x0c, 0x97, 0x6b, 0xc6}
 var rSelRPaused = []byte{0x5c, 0x97, 0x5a, 0xbb}

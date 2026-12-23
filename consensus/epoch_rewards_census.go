@@ -330,7 +330,7 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 		proposerIdx := -1
 		if propSource != nil {
 			idx, present := propSource(slot)
-			if !present && EpochRewardsCensusPropStrictActive(epoch) {
+			if !present && (EpochRewardsCensusPropStrictActive(epoch) || EpochRewardsCensusProposerVerifyActive(epoch)) {
 				// The authoritative on-chain table has no entry for this
 				// attested slot. Fail closed: the zero value of the map
 				// lookup would credit canonical index 0, a validator that
@@ -648,7 +648,16 @@ func DeserializeAttestationCensus(data []byte) ([]*Attestation, map[uint64]int, 
 	}
 
 	// --- Proposer table ---
-	proposerCount := int(binary.BigEndian.Uint32(data[:4]))
+	// R8-GHSA-xqjr-fgq2-8gwp: bound the count BEFORE allocating. The counted
+	// map reservation previously used the unvalidated header word, so an
+	// 8-byte payload with proposerCount=0xFFFFFFFF attempted a multi-GB
+	// allocation before the truncation check below could reject it.
+	rawProposerCount := binary.BigEndian.Uint32(data[:4])
+	if rawProposerCount > SlotsPerEpoch {
+		return nil, nil, fmt.Errorf("attestation census: proposer count %d exceeds slots per epoch %d",
+			rawProposerCount, SlotsPerEpoch)
+	}
+	proposerCount := int(rawProposerCount)
 	proposers := make(map[uint64]int, proposerCount)
 	offset := 4
 	for i := 0; i < proposerCount; i++ {
@@ -789,6 +798,54 @@ func EpochRewardsCensusVerifyActivation() uint64 {
 // to fail-closed census signature verification.
 func EpochRewardsCensusVerifyActive(epoch uint64) bool {
 	activation := epochRewardsCensusVerifyActivation.Load()
+	return activation != 0 && epoch >= activation
+}
+
+// ============================================================================
+// CENSUS-PROPOSER-VERIFY activation gate
+// ============================================================================
+//
+// R59-CENSUS-PROP embedded a slot->proposer index table in the on-chain
+// census so proposer rewards could be reproduced from the header alone. The
+// settlement verifier authenticated every attestation entry, but only
+// range-checked the proposer table: an epoch-boundary proposer could map every
+// attested slot to its own canonical index and redirect the entire proposer
+// reward pool (audit run-2 finding
+// audit2/census-proposer-table-unauthenticated).
+//
+// From this activation epoch onward, every proposer-table entry must equal the
+// deterministically elected proposer for that slot, translated into the same
+// canonical reward index domain the reward formula credits. Missing entries
+// void the slot's proposer share; extra slots outside the rewarded epoch are
+// rejected. The producer-side filter applies the same predicate, so
+// an honest producer never embeds an entry the network will reject.
+//
+// 0 (the default) keeps the legacy range-only check for EVERY epoch, which is
+// required so from-zero replay of historical boundary blocks reproduces the
+// canonical state roots. The value
+// (node.Config.EpochRewardsCensusProposerVerifyActivationEpoch) must be
+// identical on every node and armed only at a coordinated upgrade pointing at
+// a future epoch.
+var epochRewardsCensusProposerVerifyActivation atomic.Uint64
+
+// SetEpochRewardsCensusProposerVerifyActivation installs the activation epoch
+// for deterministic election binding of the census proposer table. 0 keeps the
+// legacy range-only check. Must be set from node startup config before any
+// block is applied or produced.
+func SetEpochRewardsCensusProposerVerifyActivation(epoch uint64) {
+	epochRewardsCensusProposerVerifyActivation.Store(epoch)
+}
+
+// EpochRewardsCensusProposerVerifyActivation returns the configured activation
+// epoch (0 = legacy range-only proposer table check).
+func EpochRewardsCensusProposerVerifyActivation() uint64 {
+	return epochRewardsCensusProposerVerifyActivation.Load()
+}
+
+// EpochRewardsCensusProposerVerifyActive reports whether proposer-table
+// entries for the rewarded epoch must match the deterministic election.
+func EpochRewardsCensusProposerVerifyActive(epoch uint64) bool {
+	activation := epochRewardsCensusProposerVerifyActivation.Load()
 	return activation != 0 && epoch >= activation
 }
 
@@ -936,8 +993,8 @@ func (q *QPOS) buildCensusVerificationLocked(epoch uint64, canonicalValidators [
 		// and a promoted session key effective at att.Target.Epoch replaces
 		// the individual key.
 		validator := canonicalValidators[att.ValidatorIndex]
-		if q.IsValidatorRevoked(validator.Address) {
-			entryErrs[i] = fmt.Errorf("validator %d identity is revoked", att.ValidatorIndex)
+		if q.IsValidatorRevokedAtEpoch(validator.Address, att.Target.Epoch) {
+			entryErrs[i] = fmt.Errorf("validator %d identity is revoked at epoch %d", att.ValidatorIndex, att.Target.Epoch)
 			continue
 		}
 		pubKeyBytes := validator.PublicKeyBytes
@@ -1001,6 +1058,150 @@ func verifyCensusProposerTableLocked(proposers map[uint64]int, canonicalLen int)
 		}
 	}
 	return nil
+}
+
+// expectedCensusProposerTable computes the deterministically elected proposer
+// index for each requested slot under q's current consensus state. The result
+// is expressed in the SAME canonical reward index domain the census consumer
+// uses (CanonicalRewardValidators). Slots with no eligible proposer are absent
+// from the returned map.
+//
+// Caller MUST NOT hold q.mu; the method takes the full lock because the
+// weighted-proposer cache may be built on a miss, matching
+// GetProposerIndexForSlot's lock discipline.
+func (q *QPOS) expectedCensusProposerTable(epoch uint64, slots []uint64) map[uint64]int {
+	expected := make(map[uint64]int, len(slots))
+	if q == nil || len(slots) == 0 {
+		return expected
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.validators == nil || q.VDFSeedStopped(epoch) {
+		return expected
+	}
+	live := q.validators.Validators()
+	if len(live) == 0 {
+		return expected
+	}
+	var canonicalIndex map[types.Address]int
+	if EpochRewardsUseCanonicalOrder(epoch) {
+		canonical := SortValidatorsByAddress(live)
+		canonicalIndex = make(map[types.Address]int, len(canonical))
+		for i, v := range canonical {
+			if v != nil {
+				canonicalIndex[v.Address] = i
+			}
+		}
+	}
+	for _, slot := range slots {
+		idx := q.getProposerIndexForSlotUnlocked(slot, q.validators)
+		if idx < 0 || idx >= len(live) || live[idx] == nil {
+			continue
+		}
+		if canonicalIndex != nil {
+			ci, ok := canonicalIndex[live[idx].Address]
+			if !ok {
+				continue
+			}
+			idx = ci
+		} else if idx >= len(live) {
+			continue
+		}
+		expected[slot] = idx
+	}
+	return expected
+}
+
+// verifyCensusProposerTableElected binds every entry of the committed proposer
+// table to the deterministic proposer election for that slot. It enforces the
+// CENSUS-PROPOSER-VERIFY activation gate; callers must not hold q.mu.
+func (q *QPOS) verifyCensusProposerTableElected(epoch uint64, proposers map[uint64]int) error {
+	if len(proposers) == 0 {
+		return nil
+	}
+	slots := make([]uint64, 0, len(proposers))
+	for slot := range proposers {
+		slots = append(slots, slot)
+	}
+	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
+
+	startSlot := EpochStartSlot(epoch)
+	endSlot := startSlot + SlotsPerEpoch - 1
+	for _, slot := range slots {
+		if slot < startSlot || slot > endSlot {
+			return fmt.Errorf("proposer table entry for slot %d: slot outside rewarded epoch %d ([%d,%d])",
+				slot, epoch, startSlot, endSlot)
+		}
+	}
+
+	expected := q.expectedCensusProposerTable(epoch, slots)
+	for _, slot := range slots {
+		idx := proposers[slot]
+		elected, ok := expected[slot]
+		if !ok {
+			return fmt.Errorf("proposer table entry for slot %d: no elected proposer available", slot)
+		}
+		if idx != elected {
+			return fmt.Errorf("proposer table entry for slot %d: index %d does not match elected proposer %d",
+				slot, idx, elected)
+		}
+	}
+	return nil
+}
+
+// filterCensusProposerTable keeps only entries that pass the proposer-table
+// gate for the requested epoch. It returns the filtered table and the number of
+// dropped entries. Caller must not hold q.mu.
+func (q *QPOS) filterCensusProposerTable(epoch uint64, proposers map[uint64]int, canonicalLen int, elected bool) (map[uint64]int, int) {
+	if len(proposers) == 0 {
+		return proposers, 0
+	}
+	slots := make([]uint64, 0, len(proposers))
+	for slot := range proposers {
+		slots = append(slots, slot)
+	}
+	sort.Slice(slots, func(i, j int) bool { return slots[i] < slots[j] })
+
+	var expected map[uint64]int
+	if elected {
+		expected = q.expectedCensusProposerTable(epoch, slots)
+	}
+	startSlot := EpochStartSlot(epoch)
+	endSlot := startSlot + SlotsPerEpoch - 1
+
+	kept := make(map[uint64]int, len(proposers))
+	dropped := 0
+	for _, slot := range slots {
+		idx := proposers[slot]
+		if idx < 0 || idx >= canonicalLen {
+			qposAdvLogger.Warnf("epoch %d census build: dropping proposer table entry for slot %d (index %d out of range)",
+				epoch, slot, idx)
+			dropped++
+			continue
+		}
+		if !elected {
+			kept[slot] = idx
+			continue
+		}
+		if slot < startSlot || slot > endSlot {
+			qposAdvLogger.Warnf("epoch %d census build: dropping proposer table entry for slot %d (slot outside rewarded epoch)",
+				epoch, slot)
+			dropped++
+			continue
+		}
+		electedIdx, ok := expected[slot]
+		if !ok || idx != electedIdx {
+			qposAdvLogger.Warnf("epoch %d census build: dropping proposer table entry for slot %d (index %d does not match elected proposer %d)",
+				epoch, slot, idx, electedIdx)
+			dropped++
+			continue
+		}
+		kept[slot] = idx
+	}
+	if dropped == 0 {
+		return proposers, 0
+	}
+	return kept, dropped
 }
 
 // verifyCensusSignatures runs the prepared candidate jobs through a parallel
@@ -1081,22 +1282,35 @@ func verifyCensusSignatures(jobs []censusVerifyJob, entryCount int) []error {
 // verdict on every node, because the gate is a pure function of chain state).
 //
 // epoch is the rewarded (previous) epoch of the boundary block. census and
-// proposers are the outputs of DeserializeAttestationCensus. Verification
-// runs only at or after the CENSUS-VERIFY activation epoch; below it the
-// legacy unverified settlement applies unchanged (see the gate comment).
+// proposers are the outputs of DeserializeAttestationCensus. Attestation
+// entries are verified at or after the CENSUS-VERIFY activation epoch and the
+// proposer table is bound to the deterministic election at or after the
+// CENSUS-PROPOSER-VERIFY activation epoch; each gate is independent and both
+// leave historical settlement unchanged while unarmed.
 func (q *QPOS) VerifyAttestationCensus(epoch uint64, census []*Attestation, proposers map[uint64]int) error {
-	if !EpochRewardsCensusVerifyActive(epoch) {
+	censusVerify := EpochRewardsCensusVerifyActive(epoch)
+	proposerVerify := EpochRewardsCensusProposerVerifyActive(epoch)
+	if !censusVerify && !proposerVerify {
 		return nil
 	}
 	if len(census) == 0 && len(proposers) == 0 {
 		return nil
 	}
 
-	q.mu.RLock()
-	canonicalValidators := CanonicalRewardValidators(epoch, q.validators.Validators())
-	entryErrs, jobs := q.buildCensusVerificationLocked(epoch, canonicalValidators, census)
-	propErr := verifyCensusProposerTableLocked(proposers, len(canonicalValidators))
-	q.mu.RUnlock()
+	var entryErrs []error
+	var jobs []censusVerifyJob
+	var canonicalLen int
+	if censusVerify {
+		q.mu.RLock()
+		canonicalValidators := CanonicalRewardValidators(epoch, q.validators.Validators())
+		canonicalLen = len(canonicalValidators)
+		entryErrs, jobs = q.buildCensusVerificationLocked(epoch, canonicalValidators, census)
+		q.mu.RUnlock()
+	} else {
+		q.mu.RLock()
+		canonicalLen = len(CanonicalRewardValidators(epoch, q.validators.Validators()))
+		q.mu.RUnlock()
+	}
 
 	// Deterministic error order: structural failures first (by entry index),
 	// then the proposer table, then signature failures.
@@ -1105,8 +1319,15 @@ func (q *QPOS) VerifyAttestationCensus(epoch uint64, census []*Attestation, prop
 			return fmt.Errorf("census attestation %d: %w", i, err)
 		}
 	}
+	propErr := verifyCensusProposerTableLocked(proposers, canonicalLen)
+	if propErr == nil && proposerVerify {
+		propErr = q.verifyCensusProposerTableElected(epoch, proposers)
+	}
 	if propErr != nil {
 		return propErr
+	}
+	if !censusVerify {
+		return nil
 	}
 	sigErrs := verifyCensusSignatures(jobs, len(census))
 	for i, err := range sigErrs {
@@ -1122,24 +1343,37 @@ func (q *QPOS) VerifyAttestationCensus(epoch uint64, census []*Attestation, prop
 // constructor on both sides). The epoch-boundary proposer runs it over the
 // assembled census before serialization, so an honest proposer only embeds
 // entries the whole network will verify; fabricated or unverifiable entries
-// are dropped at build time instead of poisoning the boundary block. Below
-// the CENSUS-VERIFY activation epoch the census is returned unchanged.
+// and proposer-table entries that fail the active election-binding gate are
+// dropped at build time instead of poisoning the boundary block. With both
+// gates unarmed the inputs are returned unchanged.
 func (q *QPOS) FilterVerifiableCensus(epoch uint64, census []*Attestation, proposers map[uint64]int) ([]*Attestation, map[uint64]int) {
-	if !EpochRewardsCensusVerifyActive(epoch) {
+	censusVerify := EpochRewardsCensusVerifyActive(epoch)
+	proposerVerify := EpochRewardsCensusProposerVerifyActive(epoch)
+	if !censusVerify && !proposerVerify {
 		return census, proposers
 	}
 	if len(census) == 0 && len(proposers) == 0 {
 		return census, proposers
 	}
 
-	q.mu.RLock()
-	canonicalValidators := CanonicalRewardValidators(epoch, q.validators.Validators())
-	entryErrs, jobs := q.buildCensusVerificationLocked(epoch, canonicalValidators, census)
-	propErr := verifyCensusProposerTableLocked(proposers, len(canonicalValidators))
-	q.mu.RUnlock()
+	var entryErrs []error
+	var jobs []censusVerifyJob
+	var canonicalLen int
+	if censusVerify {
+		q.mu.RLock()
+		canonicalValidators := CanonicalRewardValidators(epoch, q.validators.Validators())
+		canonicalLen = len(canonicalValidators)
+		entryErrs, jobs = q.buildCensusVerificationLocked(epoch, canonicalValidators, census)
+		q.mu.RUnlock()
+	} else {
+		q.mu.RLock()
+		canonicalLen = len(CanonicalRewardValidators(epoch, q.validators.Validators()))
+		q.mu.RUnlock()
+	}
 
-	keptAtts := make([]*Attestation, 0, len(census))
-	if len(census) > 0 {
+	keptAtts := census
+	if censusVerify && len(census) > 0 {
+		keptAtts = make([]*Attestation, 0, len(census))
 		sigErrs := verifyCensusSignatures(jobs, len(census))
 		for i, att := range census {
 			if att == nil {
@@ -1160,19 +1394,6 @@ func (q *QPOS) FilterVerifiableCensus(epoch uint64, census []*Attestation, propo
 		}
 	}
 
-	keptProposers := proposers
-	if propErr != nil {
-		// Drop out-of-range table entries; keep the rest of the table.
-		keptProposers = make(map[uint64]int, len(proposers))
-		for s, idx := range proposers {
-			if idx >= 0 && idx < len(canonicalValidators) {
-				keptProposers[s] = idx
-			} else {
-				qposAdvLogger.Warnf("epoch %d census build: dropping proposer table entry for slot %d (index %d out of range)",
-					epoch, s, idx)
-			}
-		}
-	}
-
+	keptProposers, _ := q.filterCensusProposerTable(epoch, proposers, canonicalLen, proposerVerify)
 	return keptAtts, keptProposers
 }

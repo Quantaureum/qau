@@ -560,7 +560,7 @@ func (n *Node) tdilithium3SealPrebuildInboxes(slot uint64, blockHash types.Hash,
 	}
 	defer binding.close()
 	epoch := consensus.SlotToEpoch(slot)
-	message := consensus.QTDSignedMessage(n.config.NetworkID, epoch, slot, blockHash)
+	message := consensus.QTDSignedMessageFor(n.config.NetworkID, epoch, slot, blockHash, tdilithium3SealerIndexes(signers))
 	request, err := binding.request(epoch, slot, protocol.SigningDomainFinality, message, ordinal)
 	if err != nil {
 		return
@@ -865,6 +865,19 @@ func tdilithium3SealAttemptRetryable(err error) bool {
 		errors.Is(err, errTDilithium3SigningSignerUnreachable)
 }
 
+// tdilithium3SealerIndexes converts 1-based TSS participant IDs to the
+// 0-based validator indices used by the QTD sealer list (R123-GHSA-x52v).
+func tdilithium3SealerIndexes(signers []uint32) []int {
+	out := make([]int, 0, len(signers))
+	for _, s := range signers {
+		if s == 0 {
+			continue
+		}
+		out = append(out, int(s)-1)
+	}
+	return out
+}
+
 // tdilithium3SealSigningAttempt runs one attempt: it resolves the local share's
 // activation epoch, refuses the attempt unless this node is in its signer
 // subset, assembles the binding, and signs the canonical seal message. The
@@ -906,7 +919,7 @@ func (n *Node) tdilithium3SealSigningAttempt(
 		return nil, nil, nil, fmt.Errorf("Dilithium3 v1 seal executor binding: %w", err)
 	}
 	defer binding.close()
-	message := consensus.QTDSignedMessage(chainID, epoch, slot, blockHash)
+	message := consensus.QTDSignedMessageFor(chainID, epoch, slot, blockHash, tdilithium3SealerIndexes(signers))
 	signature, outcomes, err := n.signWithTDilithium3Signing(
 		ctx, binding, epoch, slot, protocol.SigningDomainFinality, message, attempt,
 	)

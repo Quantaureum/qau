@@ -300,20 +300,15 @@ func (b *Bundler) AddUserOperation(uo *encoding.UserOperation) error {
 	if _, exists := b.userOpMempool[uoHash]; exists {
 		duplicate = true
 	} else {
-		budgetErr = b.chargeValidationBudgetLocked(time.Now())
+		// Audit run-2: reserve the per-sender and global validation budgets
+		// atomically so a sender that is already at its sub-cap cannot keep
+		// consuming the global budget without ever running a simulation.
+		budgetErr = b.reserveValidationBudgetsLocked(uo.Sender, time.Now())
 	}
 	b.mu.Unlock()
 	if duplicate {
 		return fmt.Errorf("duplicate user operation")
 	}
-	if budgetErr != nil {
-		return budgetErr
-	}
-	// R4-RES: charge the per-sender validation sub-cap before running the
-	// simulation, so one sender cannot monopolize the global budget.
-	b.mu.Lock()
-	budgetErr = b.chargeSenderValidationBudgetLocked(uo.Sender, time.Now())
-	b.mu.Unlock()
 	if budgetErr != nil {
 		return budgetErr
 	}
@@ -421,6 +416,56 @@ func (b *Bundler) validateUserOpForAdmission(uo *encoding.UserOperation) error {
 		}
 		return fmt.Errorf("user operation validation failed")
 	}
+	return nil
+}
+
+// reserveValidationBudgetsLocked checks both the per-sender and global
+// admission budgets and increments them only when both have room. Either
+// failure leaves both counters unchanged. Callers must hold b.mu.
+func (b *Bundler) reserveValidationBudgetsLocked(sender types.Address, now time.Time) error {
+	if b.validationBudget == nil || now.Sub(b.validationBudget.windowStart) >= DefaultUserOpAdmissionWindow {
+		b.validationBudget = &userOpSenderAdmissions{windowStart: now}
+	}
+	if b.validationBudget.count >= DefaultUserOpValidationsPerWindow {
+		return fmt.Errorf("user operation validation budget exceeded (%d per %s)",
+			DefaultUserOpValidationsPerWindow, DefaultUserOpAdmissionWindow)
+	}
+	if b.senderValidationBudgets == nil {
+		b.senderValidationBudgets = make(map[types.Address]*userOpSenderAdmissions)
+	}
+	if len(b.senderValidationBudgets) >= DefaultMaxTrackedUserOpSenders {
+		for addr, st := range b.senderValidationBudgets {
+			if now.Sub(st.windowStart) >= DefaultUserOpAdmissionWindow {
+				delete(b.senderValidationBudgets, addr)
+			}
+		}
+		if len(b.senderValidationBudgets) >= DefaultMaxTrackedUserOpSenders {
+			var (
+				oldestAddr  types.Address
+				oldestStart time.Time
+				haveOldest  bool
+			)
+			for addr, st := range b.senderValidationBudgets {
+				if !haveOldest || st.windowStart.Before(oldestStart) {
+					oldestAddr, oldestStart, haveOldest = addr, st.windowStart, true
+				}
+			}
+			if haveOldest {
+				delete(b.senderValidationBudgets, oldestAddr)
+			}
+		}
+	}
+	st, ok := b.senderValidationBudgets[sender]
+	if !ok || now.Sub(st.windowStart) >= DefaultUserOpAdmissionWindow {
+		st = &userOpSenderAdmissions{windowStart: now}
+		b.senderValidationBudgets[sender] = st
+	}
+	if st.count >= DefaultUserOpValidationsPerSenderPerWindow {
+		return fmt.Errorf("sender %s exceeded user operation validation budget (%d per %s)",
+			sender.ToHexAddress(), DefaultUserOpValidationsPerSenderPerWindow, DefaultUserOpAdmissionWindow)
+	}
+	b.validationBudget.count++
+	st.count++
 	return nil
 }
 

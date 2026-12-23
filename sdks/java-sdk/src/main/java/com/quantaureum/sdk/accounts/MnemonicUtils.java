@@ -19,8 +19,7 @@ public final class MnemonicUtils {
         "Mnemonic derivation is not supported: the canonical Quantaureum "
             + "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
             + "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
-            + "the key with the canonical Go SDK or the node's mnemonic2key tool, "
-            + "then import it with Account.fromPrivateKeyHex";
+            + "the key with the canonical Go SDK or the node's mnemonic2key tool";
 
     private MnemonicUtils() {
         // Utility class, no instantiation

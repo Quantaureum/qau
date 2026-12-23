@@ -8,8 +8,8 @@ A type-safe, memory-safe Rust SDK for interacting with the Quantaureum quantum-s
 
 - **Type Safety**: Idiomatic Rust types with compile-time guarantees
 - **Async/Await**: Full async support using Tokio runtime
-- **Account Management**: Create, import, and manage blockchain accounts
-- **Transaction Signing**: Sign transactions with EIP-155 replay protection
+- **Account Management**: Fail-closed account API (Dilithium3 keys required)
+- **Transaction Signing**: Fail-closed signing API (Dilithium3 signatures required)
 - **Smart Contracts**: Deploy and interact with smart contracts via ABI
 - **Utility Functions**: Common blockchain operations (hashing, unit conversion, etc.)
 - **Error Handling**: Comprehensive error types with pattern matching support
@@ -26,25 +26,17 @@ tokio = { version = "1", features = ["full"] }
 
 ## Quick Start
 
-```rust
-use quantaureum_sdk::{Client, Account, Provider};
+```rust,ignore
+use quantaureum_sdk::{Client, Provider};
 
 #[tokio::main]
 async fn main() -> quantaureum_sdk::Result<()> {
     // Connect to a Quantaureum node
     let client = Client::new("http://localhost:8545").await?;
 
-    // Create a new account
-    let account = Account::new()?;
-    println!("Address: {}", account.address());
-
     // Get current block number
     let block_number = client.block_number().await?;
     println!("Current block: {}", block_number);
-
-    // Get account balance
-    let balance = client.balance_at(account.address(), None).await?;
-    println!("Balance: {} wei", balance);
 
     Ok(())
 }
@@ -52,38 +44,27 @@ async fn main() -> quantaureum_sdk::Result<()> {
 
 ## Account Management
 
-### Create a Random Account
+Account creation and signing are fail-closed. Quantaureum requires Dilithium3
+keys and signatures (addresses are derived from the Dilithium3 public key), so
+this secp256k1-only SDK cannot produce spendable accounts or valid signatures.
+`Account::new`, `Account::from_private_key`, `Account::from_private_key_hex`,
+and `Account::from_mnemonic` always return an error, and the signing functions
+fail closed as well. Use the canonical Go SDK (`sdks/go-sdk`) or a
+Dilithium3-capable signer.
 
 ```rust
-use quantaureum_sdk::Account;
+use quantaureum_sdk::{Account, Error};
 
-let account = Account::new()?;
-println!("Address: {}", account.address());
-println!("Private Key: {}", account.private_key_hex());
-```
-
-### Import from Private Key
-
-```rust
-use quantaureum_sdk::Account;
-
-// From bytes
-let key = [1u8; 32];
-let account = Account::from_private_key(&key)?;
-
-// From hex string
-let hex_key = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-let account = Account::from_private_key_hex(hex_key)?;
+let err = Account::new().unwrap_err();
+assert!(matches!(err, Error::Secp256k1NotSupported));
 ```
 
 ### Mnemonic Phrases (BIP-39)
 
-Mnemonic-based key derivation is fail-closed: the canonical Quantaureum
+Mnemonic-based key derivation is also fail-closed: the canonical Quantaureum
 derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic at
 `m/44'/1668'/0'/0/0`), which this secp256k1 SDK cannot reproduce.
 `Account::from_mnemonic` always returns `Error::MnemonicNotSupported`.
-Derive the key with the canonical Go SDK or the node's `mnemonic2key` tool,
-then import it with `Account::from_private_key`.
 
 ```rust
 use quantaureum_sdk::Account;
@@ -93,56 +74,11 @@ let new_mnemonic = Account::generate_mnemonic(12)?;
 println!("Mnemonic: {}", new_mnemonic);
 ```
 
-### Sign Messages
-
-```rust
-use quantaureum_sdk::Account;
-
-let account = Account::new()?;
-let message = b"Hello, Quantaureum!";
-
-let signature = account.sign_message(message)?;
-println!("Signature: {}", signature.to_hex());
-
-// Recover signer address
-let message_hash = quantaureum_sdk::accounts::hash_message(message);
-let recovered = signature.recover(&message_hash)?;
-assert_eq!(recovered, account.address());
-```
-
 ## Transactions
 
-### Build and Sign a Transaction
-
-```rust
-use quantaureum_sdk::{Account, Client, Provider, types::{TransactionRequest, U256, Address}};
-
-#[tokio::main]
-async fn main() -> quantaureum_sdk::Result<()> {
-    let client = Client::new("http://localhost:8545").await?;
-    let account = Account::new()?;
-
-    let to = Address::from_hex("0x1234567890123456789012345678901234567890")?;
-
-    // Build transaction
-    let tx = TransactionRequest::new()
-        .to(to)
-        .value(U256::from(1_000_000_000_000_000_000u64)) // 1 ETH
-        .gas(21000)
-        .gas_price(client.suggest_gas_price().await?)
-        .nonce(client.pending_nonce_at(account.address()).await?);
-
-    // Sign with chain ID for EIP-155 replay protection
-    let chain_id = client.chain_id().await?;
-    let signed_tx = account.sign_transaction(&tx, chain_id)?;
-
-    // Send transaction
-    let tx_hash = client.send_raw_transaction(&signed_tx.rlp_encode()).await?;
-    println!("Transaction hash: {}", tx_hash);
-
-    Ok(())
-}
-```
+Transaction and message signing are fail-closed because the node requires
+Dilithium3 signatures. Read-only JSON-RPC calls, ABI encoding, and utility
+functions remain available. See the canonical Go SDK for transaction signing.
 
 ### Get Transaction Receipt
 
@@ -328,6 +264,8 @@ async fn example() -> quantaureum_sdk::Result<()> {
 | `InvalidAddress` | Invalid address format |
 | `InvalidPrivateKey` | Invalid private key |
 | `InvalidMnemonic` | Invalid mnemonic phrase |
+| `MnemonicNotSupported` | Mnemonic derivation is fail-closed (Dilithium3-based) |
+| `Secp256k1NotSupported` | secp256k1 account creation and signing are fail-closed |
 | `InvalidHex` | Invalid hexadecimal string |
 | `Http` | HTTP request error |
 | `Json` | JSON serialization error |

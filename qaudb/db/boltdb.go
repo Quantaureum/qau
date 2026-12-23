@@ -300,8 +300,20 @@ func openBoltWithRetry(dbPath string) (*bolt.DB, error) {
 	var bdb *bolt.DB
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
+		// R113-FREELIST-REBUILD (2026-12-20): NoFreelistSync=true makes bbolt
+		// rebuild the freelist from a full page scan at open time instead of
+		// trusting the persisted freelist page. A store restored from a
+		// snapshot whose freelist page disagrees with its data pages (e.g.
+		// crash-during-tar on the source host) otherwise panics on the first
+		// spill that frees a page ("page %d already freed",
+		// freelist/shared.go:80) and wedges node.Start() inside
+		// cleanupPartialInit. Scanning is safe: the b-tree itself was
+		// verified readable (staking scan), so the rebuilt freelist is
+		// consistent with the data pages by construction. This is the same
+		// mode etcd runs in production; the cost is a one-time open-time
+		// scan plus a freelist rewrite per commit.
 		bdb, err = bolt.Open(dbPath, 0600, &bolt.Options{
-			NoFreelistSync: false,
+			NoFreelistSync: true,
 			Timeout:        30 * time.Second,
 			NoGrowSync:     false,
 		})

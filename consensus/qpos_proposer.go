@@ -414,20 +414,44 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 	// skipped, allowing deactivated/exiting validators to be selected as
 	// proposers → empty block liveness issues. Now we check both IsSlashed
 	// and the validator's Active flag.
-	if q.IsSlashed(proposerIdx) || !isValidatorActive(validators, proposerIdx) {
-		found := false
+	// R118-ETH-LIVENESS (2026-12-21): epoch-gated inactivity exclusion. The
+	// gate reads the canonical epoch-boundary attestation censuses and skips
+	// validators that attested in NONE of the evidence epochs — the
+	// Ethereum inactivity-leak idea adapted to a per-slot elected proposer:
+	// a dead validator seat stops consuming its share of slots. Fail-open:
+	// when the evidence is unavailable or the exclusion would leave no
+	// eligible candidate, selection falls back to the legacy rule.
+	// NO LOCK IS HELD HERE (see the R102 lock discipline above).
+	excluded := q.livenessGateSnapshot().excluded(epoch, validators)
+	// pickAlt scans the shuffled ring from slotInEpoch+1 for an eligible
+	// candidate. When skipExcluded is true, candidates the liveness gate
+	// excluded are passed over; the fallback call (skipExcluded=false)
+	// restores the legacy rule when no non-excluded candidate exists.
+	pickAlt := func(skipExcluded bool) (int, bool) {
 		for offset := 1; offset < len(shuffledCopy); offset++ {
 			altIdx := shuffledCopy[(int(slotInEpoch)+offset)%len(shuffledCopy)] // #nosec G115
 			if altIdx >= n {
 				altIdx = altIdx % n
 			}
-			if !q.IsSlashed(altIdx) && isValidatorActive(validators, altIdx) {
-				proposerIdx = altIdx
-				found = true
-				break
+			if q.IsSlashed(altIdx) || !isValidatorActive(validators, altIdx) {
+				continue
 			}
+			if skipExcluded && proposerLivenessExcludedIdx(excluded, validators, altIdx) {
+				continue
+			}
+			return altIdx, true
 		}
-		if !found {
+		return 0, false
+	}
+	if q.IsSlashed(proposerIdx) || !isValidatorActive(validators, proposerIdx) ||
+		proposerLivenessExcludedIdx(excluded, validators, proposerIdx) {
+		if alt, ok := pickAlt(len(excluded) > 0); ok {
+			proposerIdx = alt
+		} else if alt, ok := pickAlt(false); ok && len(excluded) > 0 {
+			// Fail-open: every eligible candidate was excluded by the
+			// liveness gate — restore the legacy eligibility rule.
+			proposerIdx = alt
+		} else {
 			return nil, fmt.Errorf("no active non-slashed proposer available for slot %d", slot)
 		}
 	}
@@ -606,14 +630,37 @@ func (q *QPOS) getProposerIndexForSlotUnlocked(slot uint64, validators *Validato
 	}
 
 	// Skip slashed / inactive proposers, matching GetProposerForSlot.
-	if _, slashed := q.slashedValidators[proposerIdx]; slashed || !isValidatorActive(validators, proposerIdx) {
+	// R118-ETH-LIVENESS: the census path MUST apply the SAME liveness
+	// exclusion as the block path, or the on-chain census would commit a
+	// different proposer than the elected one after activation. Caller holds
+	// q.mu (RLock or Lock) — livenessGateSnapshotLocked does not re-lock;
+	// the provider must not touch q.mu (documented on the setter).
+	excluded := q.livenessGateSnapshotLocked().excluded(epoch, validators)
+	pickAlt := func(skipExcluded bool) int {
 		for offset := 1; offset < len(shuffled); offset++ {
 			altIdx := shuffled[(int(slotInEpoch)+offset)%len(shuffled)] // #nosec G115
 			if altIdx >= n {
 				altIdx = altIdx % n
 			}
-			if _, slashed := q.slashedValidators[altIdx]; !slashed && isValidatorActive(validators, altIdx) {
-				return altIdx
+			if _, slashed := q.slashedValidators[altIdx]; slashed || !isValidatorActive(validators, altIdx) {
+				continue
+			}
+			if skipExcluded && proposerLivenessExcludedIdx(excluded, validators, altIdx) {
+				continue
+			}
+			return altIdx
+		}
+		return -1
+	}
+	if _, slashed := q.slashedValidators[proposerIdx]; slashed || !isValidatorActive(validators, proposerIdx) ||
+		proposerLivenessExcludedIdx(excluded, validators, proposerIdx) {
+		if alt := pickAlt(len(excluded) > 0); alt >= 0 {
+			return alt
+		}
+		if len(excluded) > 0 {
+			// Fail-open, mirroring GetProposerForSlot.
+			if alt := pickAlt(false); alt >= 0 {
+				return alt
 			}
 		}
 		return -1

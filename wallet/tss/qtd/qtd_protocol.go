@@ -940,6 +940,36 @@ func ZeroRevealSecrets(r *Round2Reveal) {
 	}
 }
 
+// validateRound2RevealsLocked enforces the shared round-2 admission rules:
+// every reveal must be non-nil, belong to a participant that committed in
+// round 1, appear at most once in the batch, and match its stored round-1
+// commitment. Callers must hold s.mu.
+func (s *QTDSession) validateRound2RevealsLocked(reveals []*Round2Reveal) error {
+	seen := make(map[int]struct{}, len(reveals))
+	for _, r := range reveals {
+		if r == nil {
+			return fmt.Errorf("%w: nil reveal", ErrInvalidShare)
+		}
+		c, ok := s.round1Commitments[r.ParticipantID]
+		if !ok {
+			return ErrParticipantNotFound
+		}
+		if _, dup := seen[r.ParticipantID]; dup {
+			return fmt.Errorf("%w: participant %d submitted multiple reveals in same batch",
+				ErrDuplicateReveal, r.ParticipantID)
+		}
+		seen[r.ParticipantID] = struct{}{}
+
+		h := sha256.New()
+		h.Write(r.WShare)
+		h.Write(r.Nonce)
+		if !bytesEqual(c.Commitment, h.Sum(nil)) {
+			return ErrCommitmentMismatch
+		}
+	}
+	return nil
+}
+
 // Round2Aggregate aggregates all reveals using additive secret sharing
 // and produces a standard Dilithium3-compatible signature.
 //
@@ -972,25 +1002,11 @@ func (s *QTDSession) Round2Aggregate(reveals []*Round2Reveal) (*QTDSignature, er
 	if len(reveals) < s.threshold {
 		return nil, ErrInsufficientParticipants
 	}
+	if err := s.validateRound2RevealsLocked(reveals); err != nil {
+		return nil, err
+	}
 
 	for _, r := range reveals {
-		// Q21-004 FIX: Validate participant ID before lookup
-		// R46-QP-01 FIX: Use map lookup instead of range check. The old
-		// check assumed contiguous 1..N IDs, rejecting non-contiguous sets.
-		c, ok := s.round1Commitments[r.ParticipantID]
-		if !ok {
-			return nil, ErrParticipantNotFound
-		}
-
-		h := sha256.New()
-		h.Write(r.WShare)
-		h.Write(r.Nonce)
-		expected := h.Sum(nil)
-
-		if !bytesEqual(c.Commitment, expected) {
-			return nil, ErrCommitmentMismatch
-		}
-
 		s.round2Reveals[r.ParticipantID] = r
 	}
 
@@ -1677,14 +1693,12 @@ func (s *QTDSession) AggregateW(reveals []*Round2Reveal) (*WAggrResult, error) {
 	if len(reveals) < s.threshold {
 		return nil, ErrInsufficientParticipants
 	}
+	if err := s.validateRound2RevealsLocked(reveals); err != nil {
+		return nil, err
+	}
 
 	wAggVec := make(PolyVec, Dilithium3K)
 	for _, r := range reveals {
-		_, ok := s.round1Commitments[r.ParticipantID]
-		if !ok {
-			return nil, ErrParticipantNotFound
-		}
-
 		wVec, err := VecFromBytes(r.WShare, Dilithium3K)
 		if err != nil {
 			return nil, fmt.Errorf("failed to deserialize W share: %w", err)
@@ -1727,6 +1741,9 @@ func (s *QTDSession) AggregateZ(reveals []*Round2Reveal) (*ZAggrResult, error) {
 	if len(reveals) < s.threshold {
 		return nil, ErrInsufficientParticipants
 	}
+	if err := s.validateRound2RevealsLocked(reveals); err != nil {
+		return nil, err
+	}
 
 	zAgg := make(PolyVec, Dilithium3L)
 	for _, r := range reveals {
@@ -1760,6 +1777,9 @@ func (s *QTDSession) AggregateHint(reveals []*Round2Reveal, wAggBytes []byte, w1
 	}
 	if len(reveals) < s.threshold {
 		return nil, ErrInsufficientParticipants
+	}
+	if err := s.validateRound2RevealsLocked(reveals); err != nil {
+		return nil, err
 	}
 
 	wAggVec, err := VecFromBytes(wAggBytes, Dilithium3K)

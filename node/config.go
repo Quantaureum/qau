@@ -189,6 +189,16 @@ type Config struct {
 	// the network — proposer election is cross-verified ("invalid block
 	// proposer"), so a divergent value forks the chain at the cutover epoch.
 	WeightedConsensusCutoverEpoch uint64 `json:"weightedConsensusCutoverEpoch,omitempty"`
+	// R118-ETH-LIVENESS (2026-12-21): first epoch at which validators that
+	// attested in NONE of the evidence epochs (epoch-2, epoch-3, read from
+	// the on-chain epoch-boundary attestation censuses) are excluded from
+	// proposer election — the Ethereum inactivity-leak idea adapted to a
+	// per-slot elected proposer. 0 / unset = disabled (legacy behavior,
+	// byte-identical). MUST be identical on every node of the network —
+	// proposer election is cross-verified ("invalid block proposer"), so a
+	// divergent value forks the chain at the activation epoch. See
+	// docs/qpos-proposer-liveness-ethereum-model.md.
+	ProposerLivenessActivationEpoch uint64 `json:"proposerLivenessActivationEpoch,omitempty"`
 	// ExecutiveRestrictionEndEpoch is the first epoch at which an active
 	// executive chamber's member regains the proposing and attesting rights of
 	// every other validator. 0 / unset = never (the member of an active chamber
@@ -213,6 +223,12 @@ type Config struct {
 	// network — a divergent value changes the accepted block set at the
 	// activation epoch and forks the chain. See consensus_hardening.go.
 	ConsensusHardeningActivationEpoch uint64 `json:"consensusHardeningActivationEpoch,omitempty"`
+	// R123-GHSA-x52v: first epoch at which QTD seal signatures bind the sealer
+	// list into the signed message. 0 / unset = disabled (legacy message).
+	// MUST be identical on every node of the network — seal verification is
+	// cross-checked, so a divergent value forks finality at the activation
+	// epoch. See consensus/qtd_sealer_binding.go.
+	QTDSealerBindingActivationEpoch uint64 `json:"qtdSealerBindingActivationEpoch,omitempty"`
 	// EpochRewardsCanonicalOrderActivationEpoch is the first epoch whose
 	// epoch-reward census indices are translated through the address-sorted
 	// validator set instead of the live insertion-order set (M4-F4). 0 / unset
@@ -260,6 +276,36 @@ type Config struct {
 	// epoch that is armed but strictly earlier than the canonical-order
 	// epoch.
 	EpochRewardsCensusVerifyActivationEpoch uint64 `json:"epochRewardsCensusVerifyActivationEpoch,omitempty"`
+	// EpochRewardsCensusProposerVerifyActivationEpoch is the first epoch whose
+	// epoch-boundary census proposer table is bound to the deterministic
+	// proposer election: every table entry must name the elected proposer for
+	// its slot (in the canonical reward index domain) instead of any in-range
+	// index. Fixes audit run-2 finding
+	// audit2/census-proposer-table-unauthenticated, where an epoch-boundary
+	// proposer could redirect the whole proposer reward pool. 0 / unset =
+	// legacy range-only check for every epoch (required for historical replay).
+	// Arm only at a coordinated network upgrade with the SAME future epoch on
+	// every node; a divergent value changes block validity at the boundary.
+	EpochRewardsCensusProposerVerifyActivationEpoch uint64 `json:"epochRewardsCensusProposerVerifyActivationEpoch,omitempty"`
+	// BlockSessionKeyEnforcementActivationEpoch is the first block epoch whose
+	// proposal signature is verified against the epoch-bounded effective
+	// validator key (active session key when registered) and rejected when
+	// the validator identity is revoked at that epoch. 0 / unset = legacy
+	// base-identity-key verification for every epoch (historical replay).
+	// Fixes audit run-2 finding audit2/session-key-block-signing-gap. MUST be
+	// identical on every node and armed only at a coordinated future epoch.
+	BlockSessionKeyEnforcementActivationEpoch uint64 `json:"blockSessionKeyEnforcementActivationEpoch,omitempty"`
+	// EpochPenaltyStateAtomicityActivationEpoch is the first boundary block
+	// epoch whose strict epoch penalties record stake-backed debits in
+	// deterministic state storage and defer the QPOS stake mutation until the
+	// block is accepted (rolled back with StateDB, hydrated on restart).
+	// 0 / unset = legacy settlement without the state ledger (historical
+	// replay; accepted blocks still apply the debit only after acceptance).
+	// Fixes audit run-2 finding
+	// audit2/epoch-penalty-outside-state-rollback. MUST be identical on every
+	// node and armed only at a coordinated future epoch because the ledger
+	// storage entry participates in the state root when a stake penalty fires.
+	EpochPenaltyStateAtomicityActivationEpoch uint64 `json:"epochPenaltyStateAtomicityActivationEpoch,omitempty"`
 	// ProposerRootSelfCheckActivationEpoch is the first epoch in which the
 	// block producer refuses to sign an empty non-boundary block whose
 	// computed state root differs from the parent header's root: an identity
@@ -305,6 +351,21 @@ type Config struct {
 	// the follower's state stays on the majority lineage. Validators must
 	// leave this false: a producer must never stamp a root it cannot derive.
 	StateRootLenient bool `json:"stateRootLenient,omitempty"`
+	// ReplayTrustMode controls how the boot-time state restoration (R10-01)
+	// treats a final state-root mismatch against the canonical tip header.
+	// "header" (default, any value other than "self") keeps the strict
+	// head-verified semantics: a restored root that differs from the tip
+	// header fails the boot replay and the node boots unverified. "self" is
+	// an operator declaration that historical canonical headers carry
+	// proposer-stamped roots a clean genesis replay cannot reproduce (e.g.
+	// validators restored from state snapshots kept stamping their restored
+	// root into empty-block headers). Under "self" the replay stays a strict
+	// integrity check — full range coverage, tip read, non-zero root — but
+	// the computed execution root is trusted as the chain's state truth and
+	// the node boots verified. This only relaxes the boot replay verdict;
+	// live block validation, consensus and the syncer are unchanged, so the
+	// flag is safe to set on a single node and never forks the chain.
+	ReplayTrustMode string `json:"replayTrustMode,omitempty"`
 	// StateRootMismatchRetryLimit bounds how many consecutive state-root
 	// mismatches a single block height may accumulate before the syncer stops
 	// retrying that height (M4-F6). 0 / unset = the built-in default of 8.
@@ -336,6 +397,30 @@ type Config struct {
 	// schedule the VRF gate without enabling the other bundled hardening
 	// semantics. MUST be identical on every node.
 	VRFProofEnforcementActivationEpoch uint64 `json:"vrfProofEnforcementActivationEpoch,omitempty"`
+	// R8-GHSA-gqc7-vg24-fxj6: first epoch at which block VRF output uses the
+	// unique (signature-independent) V2 derivation to remove Dilithium-K
+	// grinding. 0/unset = legacy proof-derived output for all epochs. MUST be
+	// identical on every node.
+	VRFUniqueOutputActivationEpoch uint64 `json:"vrfUniqueOutputActivationEpoch,omitempty"`
+	// R8-GHSA-mf75-3m76-43c8: first epoch at which epoch-boundary blocks must
+	// carry a well-formed non-empty attestation census, zero-reward epochs
+	// still settle penalties, and inactivity penalties are collected from
+	// liquid balance then contract ledger/stake instead of clamping to zero.
+	// 0/unset = legacy behavior for all epochs. MUST be identical on every
+	// node.
+	EpochRewardsCensusPresenceActivationEpoch uint64 `json:"epochRewardsCensusPresenceActivationEpoch,omitempty"`
+	// R9-GHSA-cgm6-j7c3-fvjc: first epoch at which header finality checkpoint
+	// claims are strictly bounded (past epochs only) and nodes stop adopting
+	// header-supplied finality epochs. 0/unset = legacy behavior. MUST be
+	// identical on every node.
+	FinalityHeaderEvidenceActivationEpoch uint64 `json:"finalityHeaderEvidenceActivationEpoch,omitempty"`
+	// GHSA-qxc5-mcj7-wpwv: first block height at which QVM transaction-level
+	// SSTORE refund accounting is enforced (refunds settled once for surviving
+	// work, rolled back on failure/revert, and never paid as spendable sub-call
+	// gas). 0/unset = legacy accounting for every height so historical replay
+	// is unchanged. MUST be identical on every node — a divergent value changes
+	// gasUsed and state roots at the boundary and forks the chain.
+	QVMRefundFixActivationHeight uint64 `json:"qvmRefundFixActivationHeight,omitempty"`
 	// VDFSeedTimeSteps is the VDF sequential length T. 0 = the calibrated
 	// default (16,384). Governance pins this before activation; changing it
 	// after activation is a protocol change (same upgrade path).
@@ -1199,6 +1284,12 @@ func (c *Config) Validate() error {
 	// Testnet allows devMode for local development/testing convenience.
 	if c.DevMode && c.NetworkID == MainnetNetworkID {
 		return fmt.Errorf("devMode must not be enabled on mainnet (networkId=%d)", c.NetworkID)
+	}
+	// Audit run-2: the legacy bare-concatenation DeFi signature format is
+	// ambiguous (field-boundary collisions) and must never be enabled on a
+	// production network, including via QAU_PRODUCTION=1.
+	if c.AllowLegacyDefiSignatures && (c.NetworkID == MainnetNetworkID || params.IsProduction(c.NetworkID)) {
+		return fmt.Errorf("allowLegacyDefiSignatures=true is forbidden on production networks (networkId=%d): legacy bare-concatenation signatures allow parameter-boundary collisions", c.NetworkID)
 	}
 
 	// AUDIT (2026) DA-FIX (CRITICAL): Mainnet hard guard for DA.

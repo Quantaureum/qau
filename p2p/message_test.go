@@ -46,8 +46,8 @@ func TestDecodeMessageInvalidChecksum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeMessage failed: %v", err)
 	}
-	// Corrupt checksum bytes
-	encoded[5] ^= 0xFF
+	// Corrupt checksum bytes (the last 4 bytes of the 17-byte header)
+	encoded[MsgHeaderSize-1] ^= 0xFF
 	_, err = DecodeMessage(encoded)
 	if err != ErrInvalidChecksum {
 		t.Errorf("expected ErrInvalidChecksum, got %v", err)

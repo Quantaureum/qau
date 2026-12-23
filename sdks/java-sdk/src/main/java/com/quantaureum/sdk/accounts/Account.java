@@ -17,14 +17,6 @@ import org.bouncycastle.crypto.signers.ECDSASigner;
 import org.bouncycastle.math.ec.ECPoint;
 import org.bouncycastle.math.ec.FixedPointCombMultiplier;
 
-// audit-fix JAVA-CRIT-2: Import Dilithium3 post-quantum signature support.
-// The old code used only ECDSA (secp256k1) for all signing operations, which
-// is vulnerable to quantum computer attacks via Shor's algorithm. Quantaureum
-// requires Dilithium3 for quantum-resistant signatures. ECDSA is retained as
-// a fallback for legacy/compatibility mode only.
-import com.quantaureum.sdk.crypto.Dilithium3;
-import com.quantaureum.sdk.crypto.Dilithium3Signature;
-
 import java.math.BigInteger;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -33,20 +25,10 @@ import java.util.Optional;
 /**
  * Represents a blockchain account with signing capabilities.
  *
- * <h2>Usage Examples</h2>
- * <pre>{@code
- * // Create a new random account
- * Account account = Account.create();
- *
- * // Create from private key
- * Account account = Account.fromPrivateKeyHex("0x...");
- *
- * // Sign a message
- * Signature sig = account.signMessage("Hello".getBytes());
- * }</pre>
- *
- * <p>Note: mnemonic-based account creation is fail-closed (see
- * {@link #fromMnemonic(String, String)}).</p>
+ * <p>Account creation is fail-closed: Quantaureum requires Dilithium3 keys
+ * (address = last 20 bytes of SHA3-256 over the 1952-byte public key), so this
+ * secp256k1-only SDK refuses to create secp256k1 accounts. Every static
+ * creation entry point throws {@link UnsupportedOperationException}.</p>
  */
 public class Account {
 
@@ -65,8 +47,14 @@ public class Account {
         "Mnemonic derivation is not supported: the canonical Quantaureum "
             + "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
             + "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
-            + "the key with the canonical Go SDK or the node's mnemonic2key tool, "
-            + "then import it with Account.fromPrivateKeyHex";
+            + "the key with the canonical Go SDK or the node's mnemonic2key tool";
+
+    // Fail-closed message for all secp256k1 account entry points.
+    private static final String SECP256K1_UNSUPPORTED_MESSAGE =
+        "secp256k1 accounts and signing are not supported: Quantaureum requires "
+            + "Dilithium3 keys (address = last 20 bytes of SHA3-256 over the "
+            + "1952-byte public key), so secp256k1 addresses and signatures are "
+            + "unspendable. Use the canonical Go SDK or a Dilithium3-capable signer";
 
     private final byte[] privateKey;
     private final Address address;
@@ -79,72 +67,46 @@ public class Account {
     }
 
     /**
-     * Creates a new random account.
+     * Fail-closed: random secp256k1 account creation is not supported.
      *
-     * @return a new Account with a randomly generated private key
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account create() {
-        return create(new SecureRandom());
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Creates a new random account with the specified SecureRandom.
+     * Fail-closed: random secp256k1 account creation is not supported.
      *
-     * @param random the random number generator
-     * @return a new Account
+     * @param random accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account create(SecureRandom random) {
-        byte[] privateKey = new byte[32];
-        random.nextBytes(privateKey);
-
-        // Ensure the key is valid (non-zero and less than curve order)
-        BigInteger keyInt = new BigInteger(1, privateKey);
-        while (keyInt.equals(BigInteger.ZERO) || keyInt.compareTo(CURVE.getN()) >= 0) {
-            random.nextBytes(privateKey);
-            keyInt = new BigInteger(1, privateKey);
-        }
-
-        return new Account(privateKey, null);
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Creates an account from a private key.
+     * Fail-closed: secp256k1 key import is not supported.
      *
-     * @param privateKey the 32-byte private key
-     * @return an Account instance
-     * @throws IllegalArgumentException if the private key is invalid
+     * @param privateKey accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account fromPrivateKey(byte[] privateKey) {
-        if (privateKey == null) {
-            throw new IllegalArgumentException("Private key cannot be null");
-        }
-        if (privateKey.length != 32) {
-            throw new IllegalArgumentException(
-                "Private key must be 32 bytes, got " + privateKey.length);
-        }
-
-        BigInteger keyInt = new BigInteger(1, privateKey);
-        if (keyInt.equals(BigInteger.ZERO) || keyInt.compareTo(CURVE.getN()) >= 0) {
-            throw new IllegalArgumentException("Invalid private key value");
-        }
-
-        return new Account(privateKey, null);
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
-     * Creates an account from a hex-encoded private key.
+     * Fail-closed: secp256k1 key import is not supported.
      *
-     * @param hex the hex-encoded private key (with or without 0x prefix)
-     * @return an Account instance
-     * @throws IllegalArgumentException if the hex is invalid
+     * @param hex accepted for API compatibility; not used
+     * @return never returns
+     * @throws UnsupportedOperationException always
      */
     public static Account fromPrivateKeyHex(String hex) {
-        if (hex == null || hex.isEmpty()) {
-            throw new IllegalArgumentException("Private key hex cannot be null or empty");
-        }
-
-        byte[] privateKey = Hex.toBytes(hex);
-        return fromPrivateKey(privateKey);
+        throw new UnsupportedOperationException(SECP256K1_UNSUPPORTED_MESSAGE);
     }
 
     /**
@@ -160,8 +122,7 @@ public class Account {
      *
      * <p>To use a mnemonic with Quantaureum, derive the Dilithium3 key with the
      * canonical Go implementation (the go-sdk accounts package or the node's
-     * mnemonic2key tool), then import the resulting key with
-     * {@link #fromPrivateKeyHex(String)}.</p>
+     * mnemonic2key tool) and sign with a Dilithium3-capable signer.</p>
      *
      * @param mnemonic accepted for API compatibility; not used
      * @return never returns
@@ -329,49 +290,6 @@ public class Account {
         }
 
         return SignedTransaction.sign(tx, this, chainId);
-    }
-
-    /**
-     * Signs a hash using Dilithium3 post-quantum signature algorithm.
-     *
-     * <p>audit-fix JAVA-CRIT-2: Added Dilithium3 signing method for quantum-
-     * resistant signatures. ECDSA (secp256k1) is vulnerable to quantum attacks
-     * via Shor's algorithm. All new Quantaureum transactions should use
-     * Dilithium3 signatures for forward-looking quantum security.</p>
-     *
-     * @param hash the 32-byte hash to sign
-     * @return the Dilithium3 signature
-     * @throws SigningException if signing fails
-     */
-    public Dilithium3Signature signHashDilithium3(byte[] hash) {
-        if (hash == null || hash.length != 32) {
-            throw new IllegalArgumentException("Hash must be 32 bytes");
-        }
-        try {
-            return Dilithium3.sign(hash, this.privateKey);
-        } catch (Exception e) {
-            throw new SigningException("Failed to sign with Dilithium3", e);
-        }
-    }
-
-    /**
-     * Signs a message using Dilithium3 post-quantum signature algorithm.
-     *
-     * @param message the message to sign
-     * @return the Dilithium3 signature
-     * @throws SigningException if signing fails
-     */
-    public Dilithium3Signature signMessageDilithium3(byte[] message) {
-        if (message == null) {
-            throw new IllegalArgumentException("Message cannot be null");
-        }
-        byte[] prefix = ("\u0019Quantaureum Signed Message:\n" + message.length).getBytes();
-        byte[] prefixedMessage = new byte[prefix.length + message.length];
-        System.arraycopy(prefix, 0, prefixedMessage, 0, prefix.length);
-        System.arraycopy(message, 0, prefixedMessage, prefix.length, message.length);
-
-        byte[] hash = Keccak256.hash(prefixedMessage);
-        return signHashDilithium3(hash);
     }
 
     private static Address deriveAddress(byte[] privateKey) {

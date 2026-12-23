@@ -18,12 +18,21 @@
 //    use the standalone build until the legacy tests land.
 
 #include "quantaureum/account.hpp"
+#include "quantaureum/crypto/bip32.hpp"
+#include "quantaureum/crypto/bip39.hpp"
+#include "quantaureum/crypto/ecdsa.hpp"
 
+#include <array>
 #include <functional>
 #include <stdexcept>
 #include <string>
 
 using quantaureum::Account;
+using quantaureum::Hash;
+using quantaureum::Signature;
+using quantaureum::crypto::BIP32;
+using quantaureum::crypto::BIP39;
+using quantaureum::crypto::ECDSA;
 
 namespace {
 
@@ -81,6 +90,26 @@ std::string exerciseFromMnemonic(const std::function<void()>& call) {
     return "";
 }
 
+/// Shared assertions for fail-closed secp256k1 entry points: must throw
+/// std::runtime_error naming Dilithium3 and the canonical Go SDK, without
+/// echoing any supplied key material.
+std::string exerciseSecp256k1FailClosed(const std::function<void()>& call) {
+    std::string message;
+    if (!throwsRuntimeError(call, &message)) {
+        return "entry point did not throw std::runtime_error";
+    }
+    if (message.find("secp256k1") == std::string::npos) {
+        return "error message does not mention secp256k1: " + message;
+    }
+    if (message.find("Dilithium3") == std::string::npos) {
+        return "error message does not mention Dilithium3: " + message;
+    }
+    if (message.find("Go SDK") == std::string::npos) {
+        return "error message does not point to the Go SDK: " + message;
+    }
+    return "";
+}
+
 }  // namespace
 
 #ifndef QUANTAUREUM_MNEMONIC_TEST_STANDALONE
@@ -108,6 +137,74 @@ TEST(AccountMnemonicFailClosed, FromMnemonicAnyPathThrows) {
               "");
 }
 
+TEST(AccountSecp256k1FailClosed, CreateAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] { Account::create(); }), "");
+}
+
+TEST(AccountSecp256k1FailClosed, FromPrivateKeyAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  std::array<uint8_t, 32> key{};
+                  key[31] = 1;
+                  Account::fromPrivateKey(key);
+              }),
+              "");
+}
+
+TEST(AccountSecp256k1FailClosed, FromPrivateKeyHexAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  Account::fromPrivateKeyHex(
+                      "0x0000000000000000000000000000000000000000000000000000000000000001");
+              }),
+              "");
+}
+
+TEST(AccountSecp256k1FailClosed, RecoverAddressAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  Signature sig{};
+                  Account::recoverAddress("hello", sig);
+              }),
+              "");
+}
+
+TEST(AccountSecp256k1FailClosed, RecoverAddressFromHashAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  Hash hash;
+                  Signature sig{};
+                  Account::recoverAddressFromHash(hash, sig);
+              }),
+              "");
+}
+
+TEST(AccountSecp256k1FailClosed, EcdsaSignAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  std::array<uint8_t, 32> hash{};
+                  std::array<uint8_t, 32> key{};
+                  key[31] = 1;
+                  ECDSA::sign(hash, key);
+              }),
+              "");
+}
+
+TEST(AccountSecp256k1FailClosed, Bip39MnemonicToSeedAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  BIP39::mnemonicToSeed(kTestMnemonic);
+              }),
+              "");
+}
+
+TEST(AccountSecp256k1FailClosed, Bip32DerivationAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  std::array<uint8_t, 64> seed{};
+                  BIP32::deriveMasterKey(seed);
+              }),
+              "");
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  BIP32::ExtendedKey master;
+                  BIP32::derivePath(master, kCanonicalPath);
+              }),
+              "");
+}
+
 #else  // QUANTAUREUM_MNEMONIC_TEST_STANDALONE
 
 #include <cstdio>
@@ -123,11 +220,28 @@ int main() {
          [] { Account::fromMnemonic(kTestMnemonic, kCanonicalPath); }},
         {"ethereum_style_path",
          [] { Account::fromMnemonic(kTestMnemonic, "m/44'/60'/0'/0/0"); }},
+        {"account_create",
+         [] {
+             const std::string err = exerciseSecp256k1FailClosed(
+                 [] { Account::create(); });
+             if (!err.empty()) {
+                 throw std::runtime_error(err);
+             }
+         }},
     };
 
     int failures = 0;
     for (const Case& c : cases) {
-        const std::string err = exerciseFromMnemonic(c.call);
+        std::string err;
+        if (std::string(c.name).rfind("account_create", 0) == 0) {
+            try {
+                c.call();
+            } catch (const std::runtime_error& e) {
+                err = e.what();
+            }
+        } else {
+            err = exerciseFromMnemonic(c.call);
+        }
         if (err.empty()) {
             std::printf("[  PASSED  ] %s\n", c.name);
         } else {
@@ -135,7 +249,31 @@ int main() {
             ++failures;
         }
     }
-    std::printf("%d test(s), %d failure(s)\n", 3, failures);
+    const std::function<void()> derivationCases[] = {
+        [] { BIP39::mnemonicToSeed(kTestMnemonic); },
+        [] {
+            std::array<uint8_t, 64> seed{};
+            BIP32::deriveMasterKey(seed);
+        },
+        [] {
+            BIP32::ExtendedKey master;
+            BIP32::derivePath(master, kCanonicalPath);
+        },
+    };
+    for (const auto& call : derivationCases) {
+        const std::string err = exerciseSecp256k1FailClosed(call);
+        if (err.empty()) {
+            std::printf("[  PASSED  ] derivation_fail_closed\n");
+        } else {
+            std::printf("[  FAILED  ] derivation_fail_closed: %s\n", err.c_str());
+            ++failures;
+        }
+    }
+    std::printf("%d test(s), %d failure(s)\n",
+                static_cast<int>(sizeof(cases) / sizeof(cases[0])) +
+                    static_cast<int>(sizeof(derivationCases) /
+                                     sizeof(derivationCases[0])),
+                failures);
     return failures == 0 ? 0 : 1;
 }
 

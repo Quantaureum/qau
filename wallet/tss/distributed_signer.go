@@ -258,6 +258,16 @@ func (ds *DistributedSigner) SubmitRound1Commitment(sessionID [32]byte, commitme
 		return fmt.Errorf("duplicate round1 commitment for participant %d", commitment.ParticipantID)
 	}
 
+	// Audit run-2: if the round-1 W broadcast already arrived, require the
+	// commitment to open to that exact W/nonce pair. Without this check a
+	// participant could broadcast W1 in round 1 while committing to a
+	// different W2 for round 2, breaking challenge agreement (DoS).
+	if session.qtdSession != nil {
+		if w := session.qtdSession.GetW(commitment.ParticipantID); len(w) > 0 && !round1CommitmentMatches(commitment, w) {
+			return fmt.Errorf("round1 commitment does not match broadcast W for participant %d", commitment.ParticipantID)
+		}
+	}
+
 	// CR-11 FIX (audit 2026-08-14): Enforce the session deadline on the
 	// round1 submission path. Previously the deadline was only consulted
 	// by the external CleanExpiredSessions sweep — a commitment arriving
@@ -320,12 +330,29 @@ func (ds *DistributedSigner) SubmitRound1W(sessionID [32]byte, participantID int
 		return fmt.Errorf("participant %d is not part of this session", participantID)
 	}
 
+	// Audit run-2: bind the broadcast W_i to the already-stored round-1
+	// commitment (or the commitment will verify against it when it arrives).
+	if c, ok := session.round1Commitments[participantID]; ok && !round1CommitmentMatches(c, wBytes) {
+		return fmt.Errorf("round1 broadcast W does not match stored commitment for participant %d", participantID)
+	}
 	if session.qtdSession != nil {
 		if err := session.qtdSession.SubmitExternalW(participantID, wBytes); err != nil {
 			return fmt.Errorf("submit external W: %w", err)
 		}
 	}
 	return nil
+}
+
+// round1CommitmentMatches verifies Commitment == SHA256(WShare || Nonce),
+// matching QTDSession.Round1Commitment's commitment construction.
+func round1CommitmentMatches(c *qtd.Round1Commitment, wBytes []byte) bool {
+	if c == nil || len(wBytes) == 0 || len(c.Commitment) != sha256.Size {
+		return false
+	}
+	h := sha256.New()
+	h.Write(wBytes)
+	h.Write(c.Nonce)
+	return bytes.Equal(c.Commitment, h.Sum(nil))
 }
 
 // InitiateParticipantSession is called by a non-aggregator participant when it

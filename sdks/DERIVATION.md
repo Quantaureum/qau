@@ -103,13 +103,31 @@ mnemonic-based key derivation at all (fail closed).
 | Python | removed | fail-closed: `Wallet.from_mnemonic` always raises `ValidationError` (`sdks/python-sdk/quantaureum/signers/wallet.py`) |
 | Rust | removed | fail-closed: `accounts::mnemonic::from_mnemonic` always returns `Error::MnemonicNotSupported` (`sdks/rust-sdk/src/accounts/mnemonic.rs`, `src/error.rs`) |
 | Java | removed | fail-closed: `Account.fromMnemonic(...)` and `MnemonicUtils.derivePrivateKey(...)` always throw `UnsupportedOperationException` (`sdks/java-sdk/src/main/java/com/quantaureum/sdk/accounts/`) |
-| C++ | removed | fail-closed: `Account::fromMnemonic(...)` always throws `std::runtime_error` (`sdks/cpp-sdk/src/account.cpp`) |
+| C++ | removed | fail-closed: `Account::fromMnemonic(...)`, `BIP39::mnemonicToSeed(...)`, and all `BIP32` key-derivation/extraction entry points always throw `std::runtime_error` (`sdks/cpp-sdk/src/account.cpp`, `src/crypto/bip39.cpp`, `src/crypto/bip32.cpp`); BIP-39 phrase generation/validation remains available |
 
 The fail-closed methods exist purely for API compatibility: they accept their
 old parameters and always fail with a static message that names the canonical
 derivation and the migration path (derive with the Go SDK or
-`cmd/mnemonic2key`, then import the resulting key). They never echo the
-mnemonic back in error text.
+`cmd/mnemonic2key`, then sign with a Dilithium3-capable signer). They never echo
+the mnemonic back in error text.
+
+### Account creation and signing are also fail-closed
+
+Because secp256k1 addresses are permanently unspendable on Quantaureum (see
+section 5), the non-canonical SDKs fail closed on **every** secp256k1 account
+creation and signing entry point, not just mnemonic derivation:
+
+| SDK | Fail-closed entry points |
+|---|---|
+| Rust | `Account::new`, `from_private_key`, `from_private_key_hex`, `from_mnemonic`, `sign_transaction`, `sign_message`, `sign_hash` return `Error::MnemonicNotSupported` / `Error::Secp256k1NotSupported` (`sdks/rust-sdk/src/accounts/`) |
+| Python | `Wallet(...)`, `Wallet.create_random`, `Wallet.from_private_key`, `Wallet.from_mnemonic`, `sign_message`, `sign_transaction` raise `ValidationError` / `SignerError` (`sdks/python-sdk/quantaureum/signers/wallet.py`) |
+| C++ | `Account::create`, `fromPrivateKey`, `fromPrivateKeyHex`, `fromMnemonic`, `signTransaction`, `signMessage`, `signHash`, `recoverAddress`, `recoverAddressFromHash`, and `ECDSA::sign` throw `std::runtime_error` (`sdks/cpp-sdk/src/account.cpp`, `src/crypto/ecdsa.cpp`) |
+| Java | `Account.create`, `fromPrivateKey`, `fromPrivateKeyHex`, `fromMnemonic` throw `UnsupportedOperationException`; no `Account` instance can be constructed, so instance signing is unreachable; the uncompilable dead `Dilithium3` imports/methods were removed (`sdks/java-sdk/src/main/java/com/quantaureum/sdk/accounts/Account.java`) |
+
+Read-only helpers (hashing, hex, ABI encoding, address formatting, key
+generation of BIP-39 phrases, ECDSA verification/validation) remain available.
+Use the canonical Go SDK (`sdks/go-sdk`) or another Dilithium3-capable signer
+to create keys and sign.
 
 ## 5. Historical deviations (why this document exists)
 
@@ -141,11 +159,14 @@ there is no recovery path, neither client-side nor node-side.
 1. If you implement mnemonic derivation, implement the algorithm in section 1
    exactly and pin the vectors in section 3 in your test suite.
 2. If you cannot implement Dilithium3 (e.g. a secp256k1-only SDK), do NOT
-   derive any key from a mnemonic. Fail closed with a static message pointing
-   at the Go SDK / `cmd/mnemonic2key` and key import, and add a regression
-   test asserting the failure.
-3. Mnemonic phrase generation and validation (BIP-39) MAY remain supported —
-   only mnemonic-to-key DERIVATION is fail-closed in non-canonical SDKs.
+   derive any key from a mnemonic and do NOT create or import secp256k1
+   accounts or sign with secp256k1 ECDSA. Fail closed with a static message
+   pointing at the Go SDK / `cmd/mnemonic2key` / a Dilithium3-capable signer,
+   and add regression tests asserting the failure.
+3. Mnemonic phrase generation and validation (BIP-39) and read-only helpers
+   (hashing, hex, ABI encoding, verification) MAY remain supported — only key
+   creation, derivation, signing, and address recovery are fail-closed in
+   non-canonical SDKs.
 4. Never echo mnemonic material in errors, logs, or exception text.
 5. Deriving with a non-1668 coin type is a security bug, not a feature: it
    can leak key material across chains.

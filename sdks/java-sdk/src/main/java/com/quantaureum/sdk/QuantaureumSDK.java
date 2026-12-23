@@ -15,11 +15,11 @@ import com.quantaureum.sdk.client.ClientConfig;
  * // Create a client
  * QuantaureumClient client = QuantaureumSDK.createClient("http://localhost:8545");
  *
- * // Create a new account
- * Account account = QuantaureumSDK.createAccount();
+ * // Read-only requests are supported
+ * BigInteger blockNumber = client.getBlockNumber();
  *
- * // Get balance
- * BigInteger balance = client.getBalance(account.getAddress());
+ * // Account creation is fail-closed: Quantaureum requires Dilithium3 keys,
+ * // which this secp256k1 SDK cannot produce. Use the canonical Go SDK.
  * }</pre>
  *
  * @author Quantaureum Team

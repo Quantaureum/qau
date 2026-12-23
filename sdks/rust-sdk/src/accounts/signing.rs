@@ -120,22 +120,21 @@ impl Signature {
     }
 }
 
-/// Signs a message using the Ethereum signed message format.
+/// Fail-closed: secp256k1 message signing is not supported.
 ///
-/// The message is prefixed with "\x19Ethereum Signed Message:\n{length}"
-/// before hashing and signing.
+/// Quantaureum requires Dilithium3 signatures; the node rejects secp256k1
+/// signatures, so this function always fails closed.
 ///
 /// # Arguments
 ///
-/// * `signing_key` - The private key to sign with
-/// * `message` - The message to sign
+/// * `signing_key` - Accepted for API compatibility; not used.
+/// * `message` - Accepted for API compatibility; not used.
 ///
-/// # Returns
+/// # Errors
 ///
-/// A Signature containing r, s, and v components.
-pub fn sign_message(signing_key: &SigningKey, message: &[u8]) -> Result<Signature> {
-    let message_hash = hash_message(message);
-    sign_hash(signing_key, &message_hash)
+/// Always returns [`Error::Secp256k1NotSupported`].
+pub fn sign_message(_signing_key: &SigningKey, _message: &[u8]) -> Result<Signature> {
+    Err(Error::Secp256k1NotSupported)
 }
 
 /// Hashes a message using the Ethereum signed message format.
@@ -149,131 +148,42 @@ pub fn hash_message(message: &[u8]) -> [u8; 32] {
     keccak256(&data)
 }
 
-/// Signs a pre-computed hash.
+/// Fail-closed: secp256k1 hash signing is not supported.
 ///
 /// # Arguments
 ///
-/// * `signing_key` - The private key to sign with
-/// * `hash` - The 32-byte hash to sign
+/// * `signing_key` - Accepted for API compatibility; not used.
+/// * `hash` - Accepted for API compatibility; not used.
 ///
-/// # Returns
+/// # Errors
 ///
-/// A Signature containing r, s, and v components.
-pub fn sign_hash(signing_key: &SigningKey, hash: &[u8; 32]) -> Result<Signature> {
-    let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(hash)
-        .map_err(|e| Error::Signing(format!("signing failed: {}", e)))?;
-
-    let sig_bytes = signature.to_bytes();
-    let mut r = [0u8; 32];
-    let mut s = [0u8; 32];
-    r.copy_from_slice(&sig_bytes[..32]);
-    s.copy_from_slice(&sig_bytes[32..]);
-
-    // Use recovery ID directly (0 or 1), add 27 for Ethereum compatibility
-    let v = recovery_id.to_byte() + 27;
-
-    Ok(Signature { r, s, v })
+/// Always returns [`Error::Secp256k1NotSupported`].
+pub fn sign_hash(_signing_key: &SigningKey, _hash: &[u8; 32]) -> Result<Signature> {
+    Err(Error::Secp256k1NotSupported)
 }
 
-/// Signs a transaction with EIP-155 replay protection.
+/// Fail-closed: secp256k1 transaction signing is not supported.
 ///
 /// # Arguments
 ///
-/// * `signing_key` - The private key to sign with
-/// * `tx` - The transaction request to sign
-/// * `chain_id` - The chain ID for EIP-155 replay protection
+/// * `signing_key` - Accepted for API compatibility; not used.
+/// * `tx` - Accepted for API compatibility; not used.
+/// * `chain_id` - Accepted for API compatibility; not used.
 ///
-/// # Returns
+/// # Errors
 ///
-/// A SignedTransaction ready for broadcast.
+/// Always returns [`Error::Secp256k1NotSupported`].
 pub fn sign_transaction(
-    signing_key: &SigningKey,
-    tx: &crate::types::TransactionRequest,
-    chain_id: u64,
+    _signing_key: &SigningKey,
+    _tx: &crate::types::TransactionRequest,
+    _chain_id: u64,
 ) -> Result<crate::types::SignedTransaction> {
-    use crate::types::{SignedTransaction, U256};
-
-    // Get transaction fields with defaults
-    let nonce = tx.nonce.ok_or_else(|| Error::Validation {
-        field: "nonce".to_string(),
-        message: "nonce is required".to_string(),
-    })?;
-    let gas_price = tx.gas_price.unwrap_or(U256::zero());
-    let gas = tx.gas.ok_or_else(|| Error::Validation {
-        field: "gas".to_string(),
-        message: "gas limit is required".to_string(),
-    })?;
-    let value = tx.value.unwrap_or(U256::zero());
-    let data = tx.data.clone().unwrap_or_default();
-
-    // RLP encode the unsigned transaction with chain_id for EIP-155
-    let unsigned_hash = {
-        let mut stream = rlp::RlpStream::new_list(9);
-        stream.append(&nonce);
-        stream.append(&u256_to_bytes(&gas_price));
-        stream.append(&gas);
-
-        if let Some(to) = &tx.to {
-            stream.append(&to.as_bytes().as_slice());
-        } else {
-            stream.append_empty_data();
-        }
-
-        stream.append(&u256_to_bytes(&value));
-        stream.append(&data.as_slice());
-        stream.append(&chain_id);
-        stream.append(&0u8);
-        stream.append(&0u8);
-
-        keccak256(&stream.out())
-    };
-
-    // Sign the hash
-    let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(&unsigned_hash)
-        .map_err(|e| Error::Signing(format!("signing failed: {}", e)))?;
-
-    let sig_bytes = signature.to_bytes();
-    let mut r_bytes = [0u8; 32];
-    let mut s_bytes = [0u8; 32];
-    r_bytes.copy_from_slice(&sig_bytes[..32]);
-    s_bytes.copy_from_slice(&sig_bytes[32..]);
-
-    // Calculate v for EIP-155: v = chain_id * 2 + 35 + recovery_id
-    let v = chain_id * 2 + 35 + recovery_id.to_byte() as u64;
-
-    Ok(SignedTransaction {
-        nonce,
-        gas_price,
-        gas,
-        to: tx.to,
-        value,
-        data,
-        v,
-        r: U256::from_big_endian(&r_bytes),
-        s: U256::from_big_endian(&s_bytes),
-    })
-}
-
-/// Converts U256 to bytes, removing leading zeros.
-fn u256_to_bytes(value: &crate::types::U256) -> Vec<u8> {
-    if value.is_zero() {
-        return vec![];
-    }
-
-    let mut bytes = [0u8; 32];
-    value.to_big_endian(&mut bytes);
-
-    // Find first non-zero byte
-    let start = bytes.iter().position(|&b| b != 0).unwrap_or(32);
-    bytes[start..].to_vec()
+    Err(Error::Secp256k1NotSupported)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounts::Account;
 
     #[test]
     fn test_signature_to_bytes_roundtrip() {
@@ -304,26 +214,35 @@ mod tests {
     }
 
     #[test]
-    fn test_sign_message_and_recover() {
-        let account = Account::new().unwrap();
-        let message = b"Hello, Quantaureum!";
-
-        let signature = sign_message(account.signing_key(), message).unwrap();
-        let message_hash = hash_message(message);
-        let recovered_address = signature.recover(&message_hash).unwrap();
-
-        assert_eq!(recovered_address, account.address());
+    fn test_sign_message_fail_closed() {
+        let key = SigningKey::from_slice(&[1u8; 32]).unwrap();
+        let err = sign_message(&key, b"Hello, Quantaureum!").unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
     }
 
     #[test]
-    fn test_sign_hash_and_recover() {
-        let account = Account::new().unwrap();
+    fn test_sign_hash_fail_closed() {
+        let key = SigningKey::from_slice(&[1u8; 32]).unwrap();
         let hash = keccak256(b"test data");
+        let err = sign_hash(&key, &hash).unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
+    }
 
-        let signature = sign_hash(account.signing_key(), &hash).unwrap();
-        let recovered_address = signature.recover(&hash).unwrap();
+    #[test]
+    fn test_sign_transaction_fail_closed() {
+        use crate::types::{Address, TransactionRequest, U256};
 
-        assert_eq!(recovered_address, account.address());
+        let key = SigningKey::from_slice(&[1u8; 32]).unwrap();
+        let to = Address::from_hex("0x1234567890123456789012345678901234567890").unwrap();
+        let tx = TransactionRequest::new()
+            .to(to)
+            .value(U256::from(1000))
+            .gas(21000)
+            .gas_price(U256::from(20_000_000_000u64))
+            .nonce(0);
+
+        let err = sign_transaction(&key, &tx, 1u64).unwrap_err();
+        assert!(matches!(err, Error::Secp256k1NotSupported));
     }
 
     #[test]
@@ -339,151 +258,15 @@ mod tests {
         let hash2 = hash_message(message);
         assert_eq!(hash, hash2);
     }
-
-    #[test]
-    fn test_different_messages_different_signatures() {
-        let account = Account::new().unwrap();
-
-        let sig1 = sign_message(account.signing_key(), b"message1").unwrap();
-        let sig2 = sign_message(account.signing_key(), b"message2").unwrap();
-
-        // Different messages should produce different signatures
-        assert_ne!(sig1.r, sig2.r);
-    }
-
-    #[test]
-    fn test_signature_v_value() {
-        let account = Account::new().unwrap();
-        let signature = sign_message(account.signing_key(), b"test").unwrap();
-
-        // v should be 27 or 28 for Ethereum compatibility
-        assert!(signature.v == 27 || signature.v == 28);
-    }
-
-    #[test]
-    fn test_sign_transaction_and_recover() {
-        use crate::types::{Address, TransactionRequest, U256};
-
-        let account = Account::new().unwrap();
-        let to = Address::from_hex("0x1234567890123456789012345678901234567890").unwrap();
-
-        let tx = TransactionRequest::new()
-            .to(to)
-            .value(U256::from(1000))
-            .gas(21000)
-            .gas_price(U256::from(20_000_000_000u64))
-            .nonce(0);
-
-        let chain_id = 1u64;
-        let signed_tx = sign_transaction(account.signing_key(), &tx, chain_id).unwrap();
-
-        // Verify the signed transaction fields
-        assert_eq!(signed_tx.nonce, 0);
-        assert_eq!(signed_tx.gas, 21000);
-        assert_eq!(signed_tx.to, Some(to));
-
-        // Verify we can recover the signer
-        let recovered_address = signed_tx.recover_signer().unwrap();
-        assert_eq!(recovered_address, account.address());
-    }
-
-    #[test]
-    fn test_sign_transaction_eip155_v_value() {
-        use crate::types::{Address, TransactionRequest, U256};
-
-        let account = Account::new().unwrap();
-        let to = Address::from_hex("0x1234567890123456789012345678901234567890").unwrap();
-
-        let tx = TransactionRequest::new()
-            .to(to)
-            .value(U256::from(1000))
-            .gas(21000)
-            .gas_price(U256::from(20_000_000_000u64))
-            .nonce(0);
-
-        let chain_id = 1u64;
-        let signed_tx = sign_transaction(account.signing_key(), &tx, chain_id).unwrap();
-
-        // For EIP-155: v = chain_id * 2 + 35 + recovery_id
-        // So v should be 37 or 38 for chain_id = 1
-        assert!(signed_tx.v == 37 || signed_tx.v == 38);
-    }
-
-    #[test]
-    fn test_sign_transaction_contract_creation() {
-        use crate::types::{TransactionRequest, U256};
-
-        let account = Account::new().unwrap();
-
-        // Contract creation has no 'to' address
-        let tx = TransactionRequest::new()
-            .data(vec![0x60, 0x80, 0x60, 0x40]) // Some bytecode
-            .gas(100000)
-            .gas_price(U256::from(20_000_000_000u64))
-            .nonce(0);
-
-        let chain_id = 1u64;
-        let signed_tx = sign_transaction(account.signing_key(), &tx, chain_id).unwrap();
-
-        assert!(signed_tx.to.is_none());
-
-        // Verify we can recover the signer
-        let recovered_address = signed_tx.recover_signer().unwrap();
-        assert_eq!(recovered_address, account.address());
-    }
 }
 
 #[cfg(test)]
 mod property_tests {
     use super::*;
-    use crate::accounts::Account;
     use proptest::prelude::*;
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
-
-        // Feature: quantaureum-rust-sdk, Property 2: Message Signature Round-Trip
-        // For any Account and any message bytes, signing the message with sign_message()
-        // and then recovering the signer address from the signature SHALL return the
-        // account's address.
-        // Validates: Requirements 2.4
-        #[test]
-        fn prop_message_signature_roundtrip(seed: [u8; 32], message: Vec<u8>) {
-            // Skip invalid keys
-            prop_assume!(seed.iter().any(|&b| b != 0));
-
-            if let Ok(account) = Account::from_private_key(&seed) {
-                let signature = sign_message(account.signing_key(), &message).unwrap();
-                let message_hash = hash_message(&message);
-                let recovered_address = signature.recover(&message_hash).unwrap();
-
-                prop_assert_eq!(
-                    recovered_address,
-                    account.address(),
-                    "Recovered address should match signer's address"
-                );
-            }
-        }
-
-        // Feature: quantaureum-rust-sdk, Property 2: Message Signature Round-Trip (hash variant)
-        // For any Account and any hash, signing the hash with sign_hash()
-        // and then recovering the signer address SHALL return the account's address.
-        // Validates: Requirements 2.4
-        #[test]
-        fn prop_hash_signature_roundtrip(seed: [u8; 32], hash_input: [u8; 32]) {
-            prop_assume!(seed.iter().any(|&b| b != 0));
-
-            if let Ok(account) = Account::from_private_key(&seed) {
-                let signature = sign_hash(account.signing_key(), &hash_input).unwrap();
-                let recovered_address = signature.recover(&hash_input).unwrap();
-
-                prop_assert_eq!(
-                    recovered_address,
-                    account.address(),
-                    "Recovered address should match signer's address"
-                );
-            }
-        }
 
         // Feature: quantaureum-rust-sdk, Property 2: Signature bytes round-trip
         // For any valid signature, converting to bytes and back should preserve the signature.
@@ -507,92 +290,6 @@ mod property_tests {
             let recovered = Signature::from_hex(&hex).unwrap();
 
             prop_assert_eq!(sig, recovered, "Signature should survive hex roundtrip");
-        }
-
-        // Feature: quantaureum-rust-sdk, Property 4: Transaction Signing Validity
-        // For any valid TransactionRequest and Account, signing the transaction with
-        // sign_transaction() SHALL produce a SignedTransaction where the recovered
-        // signer address matches the account's address.
-        // Validates: Requirements 2.3
-        #[test]
-        fn prop_transaction_signing_validity(
-            seed: [u8; 32],
-            nonce: u64,
-            gas in 21000u64..1000000u64,
-            gas_price_gwei in 1u64..1000u64,
-            value_wei in 0u64..1000000u64,
-            chain_id in 1u64..100u64,
-            to_bytes: [u8; 20]
-        ) {
-            use crate::types::{Address, TransactionRequest, U256};
-
-            prop_assume!(seed.iter().any(|&b| b != 0));
-
-            if let Ok(account) = Account::from_private_key(&seed) {
-                let to = Address::from_bytes(to_bytes);
-                let gas_price = U256::from(gas_price_gwei) * U256::from(1_000_000_000u64);
-
-                let tx = TransactionRequest::new()
-                    .to(to)
-                    .value(U256::from(value_wei))
-                    .gas(gas)
-                    .gas_price(gas_price)
-                    .nonce(nonce);
-
-                let signed_tx = sign_transaction(account.signing_key(), &tx, chain_id).unwrap();
-
-                // Verify transaction fields are preserved
-                prop_assert_eq!(signed_tx.nonce, nonce);
-                prop_assert_eq!(signed_tx.gas, gas);
-                prop_assert_eq!(signed_tx.to, Some(to));
-                prop_assert_eq!(signed_tx.value, U256::from(value_wei));
-
-                // Verify we can recover the signer
-                let recovered_address = signed_tx.recover_signer().unwrap();
-                prop_assert_eq!(
-                    recovered_address,
-                    account.address(),
-                    "Recovered address should match signer's address"
-                );
-            }
-        }
-
-        // Feature: quantaureum-rust-sdk, Property 4: Transaction Signing EIP-155 v value
-        // For any signed transaction, the v value should follow EIP-155 format.
-        // Validates: Requirements 2.3
-        #[test]
-        fn prop_transaction_signing_eip155_v(
-            seed: [u8; 32],
-            chain_id in 1u64..1000u64,
-            to_bytes: [u8; 20]
-        ) {
-            use crate::types::{Address, TransactionRequest, U256};
-
-            prop_assume!(seed.iter().any(|&b| b != 0));
-
-            if let Ok(account) = Account::from_private_key(&seed) {
-                let to = Address::from_bytes(to_bytes);
-
-                let tx = TransactionRequest::new()
-                    .to(to)
-                    .value(U256::from(1000))
-                    .gas(21000)
-                    .gas_price(U256::from(20_000_000_000u64))
-                    .nonce(0);
-
-                let signed_tx = sign_transaction(account.signing_key(), &tx, chain_id).unwrap();
-
-                // For EIP-155: v = chain_id * 2 + 35 + recovery_id (0 or 1)
-                // So v should be chain_id * 2 + 35 or chain_id * 2 + 36
-                let expected_v_low = chain_id * 2 + 35;
-                let expected_v_high = chain_id * 2 + 36;
-
-                prop_assert!(
-                    signed_tx.v == expected_v_low || signed_tx.v == expected_v_high,
-                    "v value {} should be {} or {} for chain_id {}",
-                    signed_tx.v, expected_v_low, expected_v_high, chain_id
-                );
-            }
         }
     }
 }

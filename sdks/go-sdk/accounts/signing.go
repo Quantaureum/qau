@@ -8,6 +8,7 @@ import (
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	"github.com/quantaureum/qau/sdks/go-sdk/common"
 	"github.com/quantaureum/qau/sdks/go-sdk/errors"
+	"golang.org/x/crypto/sha3"
 )
 
 // SignMessage signs a message using the account's Dilithium3 private key.
@@ -35,11 +36,15 @@ func (a *Account) SignMessageHash(hash []byte) ([]byte, error) {
 	return signHash(a.privateKey, hash)
 }
 
-// hashMessage creates the signed message hash.
+// hashMessage creates the signed message hash using NIST SHA3-256.
 // The message is prefixed with "\x19Quantaureum Signed Message:\n" + len(message).
+// NIST SHA3-256 matches the TypeScript SDK (Wallet.signMessage/verifyMessage)
+// and address derivation; legacy Keccak-256 would produce signatures the TS
+// SDK cannot verify.
 func hashMessage(message []byte) []byte {
 	prefix := fmt.Sprintf("\x19Quantaureum Signed Message:\n%d", len(message))
-	return keccak256(append([]byte(prefix), message...))
+	h := sha3.Sum256(append([]byte(prefix), message...))
+	return h[:]
 }
 
 // signHash signs a 32-byte hash with the Dilithium3 private key.

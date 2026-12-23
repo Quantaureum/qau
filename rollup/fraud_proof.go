@@ -184,38 +184,38 @@ func (fp *FraudProver) SetMetrics(m *RollupMetrics) {
 }
 
 func (fp *FraudProver) SubmitFraudProof(proof *FraudProof) error {
+	// Audit run-2: verify WITHOUT holding fp.mu. verifyFraudProof calls
+	// BatchLookup.GetBatch (bm.mu.RLock), while FinalizeBatch/ChallengeBatch
+	// hold bm.mu and call HasFraudProof (fp.mu.RLock) — holding fp.mu across
+	// verification created an ABBA deadlock with batch finalization.
 	fp.mu.Lock()
-
 	// W-P3-1 (2026-07-14): Count every submission attempt (before verification).
 	fp.metrics.IncFraudProofSubmitted()
-
 	if _, exists := fp.proofs[proof.BatchIndex]; exists {
 		fp.mu.Unlock()
 		return ErrFraudProofInvalid
 	}
+	fp.mu.Unlock()
 
 	if err := fp.verifyFraudProof(proof); err != nil {
-		fp.mu.Unlock()
 		return err
 	}
 
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if _, exists := fp.proofs[proof.BatchIndex]; exists {
+		return ErrFraudProofInvalid
+	}
 	// W-P3-1 (2026-07-14): Count proofs that passed verification.
 	fp.metrics.IncFraudProofVerified()
-
 	fp.proofs[proof.BatchIndex] = proof
 
 	// W-P1-3 (2026-07-13): Persist the fraud proof. Done under lock for
 	// consistency; unlock before returning.
-	var persistErr error
 	if fp.persistence != nil {
 		if err := fp.persistence.SaveFraudProof(proof); err != nil {
-			persistErr = err
+			log.Printf("[rollup] WARN: persist fraud proof (batch %d) failed: %v", proof.BatchIndex, err)
 		}
-	}
-	fp.mu.Unlock()
-
-	if persistErr != nil {
-		log.Printf("[rollup] WARN: persist fraud proof (batch %d) failed: %v", proof.BatchIndex, persistErr)
 	}
 	return nil
 }

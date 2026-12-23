@@ -724,9 +724,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	result := i.Execute(callCtx, env.stateDB)
 
 	// Return unused gas
-	if result.GasUsed < callGas {
-		env.gas.Return(callGas - result.GasUsed)
-	}
+	returnCallGas(env, callGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {
@@ -1537,6 +1535,8 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		// detection of factory pattern CREATE→callback→re-entry attacks
 		// where init code calls back into the deploying contract.
 		parentEnv: env,
+		refundFix: env.refundFix,
+		txRefund:  env.txRefund,
 	}
 
 	if len(env.activeAddresses) > 0 {
@@ -1637,6 +1637,27 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// reverted frame).
 	transientSnapshot := copyTransientStorage(env.transientStorage)
 
+	// GHSA-qxc5 refund-fix mode: constructor SSTORE-clear refunds participate
+	// in the shared transaction tracker, and any later CREATE failure (revert,
+	// code-deposit OOG, invalid code) must roll back the constructor's tracker
+	// changes along with the StateDB snapshot.
+	if env.refundFix && env.txRefund == nil {
+		env.txRefund = newTxRefundTracker()
+		initEnv.txRefund = env.txRefund
+	}
+	var createRefundSnap txRefundSnapshot
+	if env.refundFix && env.txRefund != nil {
+		createRefundSnap = env.txRefund.snapshot()
+	}
+	createSucceeded := false
+	if env.refundFix && env.txRefund != nil {
+		defer func() {
+			if !createSucceeded {
+				env.txRefund.restore(createRefundSnap)
+			}
+		}()
+	}
+
 	createResult := i.run(initEnv)
 	// QVM-P0-01: Synchronize initEnv fields from createResult so the
 	// post-run checks below work correctly even when run() recovered
@@ -1661,6 +1682,10 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 
 	// Calculate gas used by child execution
 	childGasUsed := initEnv.gas.Used()
+	if env.refundFix && createResult != nil && createResult.GasUsed > childGasUsed {
+		// Exceptional halt / panic consumes the full CREATE allocation.
+		childGasUsed = createResult.GasUsed
+	}
 
 	// The remaining gas from the child is initCtx.Gas - childGasUsed
 	// This unused gas should be returned to the parent's available gas pool.
@@ -1769,6 +1794,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// R4-08 (2026-10-21 audit): deployment succeeded, so the CREATE frame's
 	// journal entry has no remaining consumer — release it.
 	releaseFrame(env.stateDB, snapshot)
+	createSucceeded = true
 
 	// Push contract address on success
 	return env.stack.Push(AddressToWord(contractAddr))

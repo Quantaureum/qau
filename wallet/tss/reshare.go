@@ -2,7 +2,6 @@
 package tss
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"sort"
 
@@ -67,9 +66,12 @@ func (m *TSSManager) PrepareReshare(participantID int, newParticipantIDs []int, 
 	return qtd.GenerateSubShares(participantID, share, newParticipantIDs, newThreshold)
 }
 
-// InstallResharedShare combines only the contributions addressed to this
-// validator and atomically replaces its old share set. The group public key is
-// preserved: resharing changes who holds shares, not the signing key.
+// InstallResharedShare rejects legacy distributed reshare contributions: the
+// legacy SubShare format carries no commitment binding a sender's sub-shares
+// to its old share or to the group public key, so a participant cannot verify
+// that the combined share is a valid share of the preserved group secret.
+// Verifiable resharing must use a protocol with commitments anchored to the
+// old shares. The manager state is left untouched on rejection.
 func (m *TSSManager) InstallResharedShare(
 	participantID int,
 	newParticipantIDs []int,
@@ -78,49 +80,7 @@ func (m *TSSManager) InstallResharedShare(
 	contributions []*qtd.SubShare,
 	groupPublicKeyData []byte,
 ) error {
-	if !containsParticipant(newParticipantIDs, participantID) {
-		return fmt.Errorf("participant %d is not in the new share set", participantID)
-	}
-	if newThreshold < 2 || newThreshold > len(newParticipantIDs) {
-		return fmt.Errorf("invalid reshare threshold %d for %d participants", newThreshold, len(newParticipantIDs))
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.qtdPubKey == nil && len(groupPublicKeyData) > 0 {
-		if err := m.importGroupPublicKeyUnlocked(groupPublicKeyData); err != nil {
-			return fmt.Errorf("import reshare group public key: %w", err)
-		}
-	}
-	if m.qtdPubKey == nil {
-		return fmt.Errorf("reshare group public key is not available")
-	}
-
-	newShare, err := qtd.CombineSubShareForParticipant(
-		contributions,
-		participantID,
-		newThreshold,
-		oldParticipantIDs,
-		m.qtdPubKey,
-	)
-	if err != nil {
-		return fmt.Errorf("combine reshare contributions: %w", err)
-	}
-
-	m.retirePreviousGenerationLocked()
-	m.qtdShares = map[int]*qtd.QTDShare{participantID: newShare}
-	m.participantIDs = append([]int(nil), newParticipantIDs...)
-	sort.Ints(m.participantIDs)
-	m.config.Threshold = newThreshold
-	m.config.TotalShares = len(newParticipantIDs)
-	m.shareCommitments = make(map[int][]byte, 1)
-	m.fullShareCommitments = make(map[int][]byte, 1)
-	s1Commitment := sha256.Sum256(newShare.S1ShareBytes)
-	m.shareCommitments[participantID] = s1Commitment[:]
-	m.fullShareCommitments[participantID] = computeFullShareCommitment(newShare)
-	m.groupPubKey = append(m.groupPubKey[:0], m.qtdPubKey.PubKey...)
-	return nil
+	return fmt.Errorf("install reshared share: %w", qtd.ErrUnverifiableReshare)
 }
 
 // RetireResharedShare parks this node's private share after it has delivered

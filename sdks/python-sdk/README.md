@@ -55,127 +55,28 @@ gas_price = provider.get_gas_price()
 print(f"Gas price: {gas_price} wei")
 ```
 
-### Creating and Managing Wallets
+### Accounts and Signing (Fail-Closed)
+
+This SDK is secp256k1-only. Quantaureum requires Dilithium3 keys and
+signatures (addresses are derived from the Dilithium3 public key), so every
+wallet creation and signing entrypoint is fail-closed and raises instead of
+producing unspendable addresses or invalid signatures. Use the canonical Go
+SDK (`sdks/go-sdk`) or a Dilithium3-capable signer. Read-only JSON-RPC calls
+and ABI utilities remain available:
 
 ```python
-from quantaureum import Wallet, format_ether
+from quantaureum import JsonRpcProvider, format_ether
 
-# Create a new random wallet
-wallet = Wallet.create_random()
-print(f"Address: {wallet.address}")
-print(f"Mnemonic: {wallet.mnemonic}")
-
-# Note: Wallet.from_mnemonic is fail-closed. The canonical Quantaureum
-# mnemonic derivation is Dilithium3-based (HKDF-SHA256 at m/44'/1668'/0'/0/0)
-# and cannot be reproduced by this SDK. Derive the key with the canonical Go
-# SDK or the node's mnemonic2key tool, then import it from the private key.
-
-# Import from private key
-wallet = Wallet.from_private_key("0x...")
-
-# Connect wallet to provider for sending transactions
-wallet = wallet.connect(provider)
-
-# Check balance
-balance = provider.get_balance(wallet.address)
+provider = JsonRpcProvider("http://localhost:8545")
+balance = provider.get_balance("0x...")
 print(f"Balance: {format_ether(balance)} QAU")
 ```
 
-### Signing Messages
-
-```python
-from quantaureum import Wallet, recover_message_signer
-
-wallet = Wallet.create_random()
-
-# Sign a message
-message = "Hello, Quantaureum!"
-signature = wallet.sign_message(message)
-print(f"Signature: {signature}")
-
-# Recover signer address
-recovered = recover_message_signer(message, signature)
-assert recovered == wallet.address
-```
-
-### Sending Transactions
-
-```python
-from quantaureum import Wallet, JsonRpcProvider, parse_ether
-
-provider = JsonRpcProvider("http://localhost:8545")
-wallet = Wallet.from_private_key("0x...").connect(provider)
-
-# Send a transaction
-tx_response = wallet.send_transaction({
-    "to": "0x742d35Cc6634C0532925a3b844Bc9e7595f5bB0e",
-    "value": parse_ether("1.0"),  # 1 QAU
-})
-
-print(f"Transaction hash: {tx_response.hash}")
-
-# Wait for confirmation
-receipt = tx_response.wait()
-print(f"Confirmed in block: {receipt.block_number}")
-print(f"Gas used: {receipt.gas_used}")
-```
-
-
-### Interacting with Smart Contracts
-
-```python
-from quantaureum import Contract, JsonRpcProvider, Wallet
-
-provider = JsonRpcProvider("http://localhost:8545")
-wallet = Wallet.from_private_key("0x...").connect(provider)
-
-# ERC-20 ABI (simplified)
-erc20_abi = [
-    {
-        "name": "balanceOf",
-        "type": "function",
-        "stateMutability": "view",
-        "inputs": [{"name": "account", "type": "address"}],
-        "outputs": [{"name": "", "type": "uint256"}]
-    },
-    {
-        "name": "transfer",
-        "type": "function",
-        "stateMutability": "nonpayable",
-        "inputs": [
-            {"name": "to", "type": "address"},
-            {"name": "amount", "type": "uint256"}
-        ],
-        "outputs": [{"name": "", "type": "bool"}]
-    },
-    {
-        "name": "Transfer",
-        "type": "event",
-        "inputs": [
-            {"name": "from", "type": "address", "indexed": True},
-            {"name": "to", "type": "address", "indexed": True},
-            {"name": "value", "type": "uint256", "indexed": False}
-        ]
-    }
-]
-
-# Create contract instance
-contract = Contract("0x...", erc20_abi, wallet)
-
-# Read-only call (no transaction)
-balance = contract.balanceOf(wallet.address).call()
-print(f"Token balance: {balance}")
-
-# State-changing call (sends transaction)
-tx = contract.transfer("0x...", 1000).send()
-receipt = tx.wait()
-print(f"Transfer confirmed: {receipt.transaction_hash}")
-
-# Query historical events
-events = contract.query_filter("Transfer", from_block=0, to_block="latest")
-for event in events:
-    print(f"Transfer: {event.args['from']} -> {event.args['to']}: {event.args['value']}")
-```
+`Wallet.create_random()`, `Wallet.from_private_key()`, `Wallet(…)`,
+`Wallet.from_mnemonic()`, `wallet.sign_message()`, and
+`wallet.sign_transaction()` all raise (`ValidationError` or `SignerError`).
+Generating a new BIP-39 phrase with `Wallet.generate_mnemonic()` remains
+supported; deriving keys from it is fail-closed.
 
 ### Async API
 
@@ -225,13 +126,13 @@ asyncio.run(main())
 
 | Method | Description |
 |--------|-------------|
-| `Wallet.create_random()` | Create new wallet with random key |
-| `Wallet.from_private_key(key)` | Import from private key |
+| `Wallet.create_random()` | Not supported: always raises `ValidationError` (secp256k1 accounts are unspendable) |
+| `Wallet.from_private_key(key)` | Not supported: always raises `ValidationError` (secp256k1 accounts are unspendable) |
 | `Wallet.from_mnemonic(phrase)` | Not supported: always raises `ValidationError` (canonical derivation is Dilithium3-based) |
 | `wallet.connect(provider)` | Connect to a provider |
-| `wallet.sign_message(message)` | Sign a message (EIP-191) |
-| `wallet.sign_transaction(tx)` | Sign a transaction |
-| `wallet.send_transaction(tx)` | Sign and send transaction |
+| `wallet.sign_message(message)` | Not supported: always raises `SignerError` (Dilithium3 signatures required) |
+| `wallet.sign_transaction(tx)` | Not supported: always raises `SignerError` (Dilithium3 signatures required) |
+| `wallet.send_transaction(tx)` | Not supported (signing is fail-closed) |
 | `wallet.address` | Get wallet address |
 | `wallet.mnemonic` | Get mnemonic (if available) |
 | `wallet.export_private_key()` | Export private key |

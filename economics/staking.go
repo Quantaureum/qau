@@ -721,6 +721,17 @@ func (sm *StakingManager) RequestUnstake(addr types.Address, amount *big.Int, bl
 		UnlockHeight:  blockHeight + sm.config.UnbondingPeriod,
 	}
 
+	// Bank any yield accrued on the full principal before reducing it so the
+	// reward period ends cleanly and PendingRewards survives a full unstake.
+	if blockHeight > stake.StakeHeight {
+		if stake.PendingRewards == nil {
+			stake.PendingRewards = big.NewInt(0)
+		}
+		pending := sm.computeStakingRewardsECONR11004(addr, stake.Amount, blockHeight-stake.StakeHeight, true)
+		stake.PendingRewards.Add(stake.PendingRewards, pending)
+		stake.StakeHeight = blockHeight
+	}
+
 	// Update stake
 	stake.Amount = remainingStake
 	sm.totalStaked = new(big.Int).Sub(sm.totalStaked, amount)
@@ -761,8 +772,10 @@ func (sm *StakingManager) CompleteUnstake(addr types.Address, currentHeight uint
 	amount := new(big.Int).Set(request.Amount)
 	delete(sm.unstakeRequests, addr)
 
-	// Remove stake entry if no stake remaining
-	if stake, exists := sm.stakes[addr]; exists && stake.Amount.Sign() == 0 {
+	// Remove stake entry only if no stake and no claimable pending rewards
+	// remain. A zero-amount record with PendingRewards > 0 must survive so the
+	// owner can still claim those rewards.
+	if stake, exists := sm.stakes[addr]; exists && stake.Amount.Sign() == 0 && (stake.PendingRewards == nil || stake.PendingRewards.Sign() == 0) {
 		delete(sm.stakes, addr)
 	}
 
@@ -1452,6 +1465,17 @@ func (sm *StakingManager) ProcessUnstakeFromTx(from types.Address, value *big.In
 		}
 	}
 
+	// Bank any yield accrued on the full principal before reducing it so the
+	// reward period ends cleanly and PendingRewards survives a full unstake.
+	if blockHeight > stake.StakeHeight {
+		if stake.PendingRewards == nil {
+			stake.PendingRewards = big.NewInt(0)
+		}
+		pending := sm.computeStakingRewardsECONR11004(from, stake.Amount, blockHeight-stake.StakeHeight, true)
+		stake.PendingRewards.Add(stake.PendingRewards, pending)
+		stake.StakeHeight = blockHeight
+	}
+
 	// Reduce stake
 	stake.Amount = new(big.Int).Sub(stake.Amount, unstakeAmount)
 	sm.totalStaked = new(big.Int).Sub(sm.totalStaked, unstakeAmount)
@@ -1487,43 +1511,37 @@ func (sm *StakingManager) ProcessRewardClaimFromTx(from types.Address, currentHe
 		return nil, ErrStakeNotFound
 	}
 
-	// Validate stake amount is positive
-	if stake.Amount == nil || stake.Amount.Sign() <= 0 {
-		return big.NewInt(0), nil
-	}
-
-	// audit-fix R10-M2: use 5% APY consistent with RPC layer (ClaimRewards/CompoundRewards/GetPendingRewards).
-	// Previously 18.5% (185/1000) with 3s blocks —on-chain claims paid 3.7x more than RPC displayed.
-	// blocksPerYear = 365 * 24 * 60 * 60 / 12 = 2,628,000 blocks (12 second slots)
+	// Validate current height is greater than stake height. PendingRewards may
+	// still be claimable even when no new yield has accrued.
 	blocksPerYear := blocksPerYearStaking
+	rewards := big.NewInt(0)
+	if stake.Amount != nil && stake.Amount.Sign() > 0 && currentHeight > stake.StakeHeight {
+		blocksStaked := currentHeight - stake.StakeHeight
 
-	// Validate current height is greater than stake height
-	if currentHeight <= stake.StakeHeight {
-		return big.NewInt(0), nil
+		// Validate blocks staked is reasonable (prevent overflow)
+		if blocksStaked > blocksPerYear*10 {
+			// Cap at 10 years worth of blocks
+			blocksStaked = blocksPerYear * 10
+		}
+
+		//  NOTE: StakingAPY = 0 in current config (rewards disabled at the
+		// staking layer to avoid double rewards with consensus layer). The helper
+		// returns 0 in that case. PendingRewards (from previous top-ups when APY
+		// was non-zero) are still paid out below.
+		//
+		// ECON- (2026-07-20): use centralized helper so the integer-division
+		// remainder is carried forward per-address, making the long-run payout
+		// exact. consumeRemainder=true because this is a state-modifying path —
+		// the rewards are being distributed to the user, and StakeHeight will be
+		// reset below, ending the current reward period.
+		rewards = sm.computeStakingRewardsECONR11004(from, stake.Amount, blocksStaked, true)
 	}
-
-	blocksStaked := currentHeight - stake.StakeHeight
-
-	// Validate blocks staked is reasonable (prevent overflow)
-	if blocksStaked > blocksPerYear*10 {
-		// Cap at 10 years worth of blocks
-		blocksStaked = blocksPerYear * 10
-	}
-
-	//  NOTE: StakingAPY = 0 in current config (rewards disabled at the
-	// staking layer to avoid double rewards with consensus layer). The helper
-	// returns 0 in that case. PendingRewards (from previous top-ups when APY
-	// was non-zero) are still paid out below.
-	//
-	// ECON- (2026-07-20): use centralized helper so the integer-division
-	// remainder is carried forward per-address, making the long-run payout
-	// exact. consumeRemainder=true because this is a state-modifying path —
-	// the rewards are being distributed to the user, and StakeHeight will be
-	// reset below, ending the current reward period.
-	rewards := sm.computeStakingRewardsECONR11004(from, stake.Amount, blocksStaked, true)
 
 	// Validate reward amount is reasonable (max 100% of stake per claim)
-	maxReward := new(big.Int).Set(stake.Amount)
+	maxReward := big.NewInt(0)
+	if stake.Amount != nil {
+		maxReward.Set(stake.Amount)
+	}
 	if rewards.Cmp(maxReward) > 0 {
 		rewards = maxReward
 	}
@@ -1605,8 +1623,15 @@ func (sm *StakingManager) ProcessRewardClaimFromTx(from types.Address, currentHe
 	// Update total rewards distributed
 	sm.totalRewardsDistributed.Add(sm.totalRewardsDistributed, rewards)
 
-	// Reset stake height to current (rewards claimed)
-	stake.StakeHeight = currentHeight
+	// Reset stake height to current only when advancing (rewards claimed).
+	if currentHeight > stake.StakeHeight {
+		stake.StakeHeight = currentHeight
+	}
+
+	// Drop the zero-amount record once its pending rewards are fully paid.
+	if stake.Amount == nil || (stake.Amount.Sign() == 0 && (stake.PendingRewards == nil || stake.PendingRewards.Sign() == 0)) {
+		delete(sm.stakes, from)
+	}
 
 	// Track total rewards distributed for audit
 	sm.trackRewardClaim(from, rewards, currentHeight)
@@ -1731,8 +1756,9 @@ func (sm *StakingManager) CompleteUnstakeFromTx(from types.Address, currentHeigh
 	amount := new(big.Int).Set(request.Amount)
 	delete(sm.unstakeRequests, from)
 
-	// Remove stake entry if no stake remaining
-	if stake, exists := sm.stakes[from]; exists && stake.Amount.Sign() == 0 {
+	// Remove stake entry only if no stake and no claimable pending rewards
+	// remain.
+	if stake, exists := sm.stakes[from]; exists && stake.Amount.Sign() == 0 && (stake.PendingRewards == nil || stake.PendingRewards.Sign() == 0) {
 		delete(sm.stakes, from)
 	}
 

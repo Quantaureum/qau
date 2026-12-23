@@ -11,25 +11,23 @@ For any wallet and any message, signing the message and then recovering the sign
 address from the signature should return the original wallet address.
 Validates: Requirements 2.4
 
-Property 3: Mnemonic Derivation Fail-Closed
-The canonical Quantaureum mnemonic derivation is Dilithium3-based (HKDF-SHA256 over
-the raw mnemonic at m/44'/1668'/0'/0/0), which this SDK cannot reproduce, so
-Wallet.from_mnemonic always raises ValidationError instead of silently returning
-an address the node cannot spend from.
+Property 3: Fail-Closed Account Creation and Signing
+The canonical Quantaureum account model is Dilithium3-based: addresses are the
+last 20 bytes of SHA3-256 over the 1952-byte Dilithium3 public key and the node
+rejects secp256k1 signatures. This SDK is secp256k1-only, so every account
+creation and signing entrypoint (create_random, from_private_key, from_mnemonic,
+sign_message, sign_transaction) is fail-closed and raises instead of silently
+producing unspendable addresses or invalid signatures.
 """
 
 from __future__ import annotations
 
-import os
-import secrets
 from typing import TYPE_CHECKING, Optional, Union
 
-from eth_keys import keys as eth_keys  # type: ignore[attr-defined]
-from eth_keys.exceptions import BadSignature, ValidationError as EthValidationError  # type: ignore[attr-defined]
 from mnemonic import Mnemonic
 
-from ..exceptions import SignerError, ValidationError
-from ..utils.address import compute_address, get_address
+from ..exceptions import ErrorCode, SignerError, ValidationError
+from ..utils.address import get_address
 from .base import Signer
 
 if TYPE_CHECKING:
@@ -46,22 +44,22 @@ MNEMONIC_GENERATOR = Mnemonic("english")
 # derivation is Dilithium3-based, not secp256k1-based.
 DEFAULT_PATH = "m/44'/1668'/0'/0/0"
 
+SECP256K1_NOT_SUPPORTED_MESSAGE = (
+    "secp256k1 accounts and signing are not supported: Quantaureum requires "
+    "Dilithium3 keys (address = last 20 bytes of SHA3-256 over the 1952-byte "
+    "public key), so secp256k1 addresses and signatures are unspendable. Use "
+    "the canonical Go SDK (sdks/go-sdk) or a Dilithium3-capable signer."
+)
+
 
 class Wallet(Signer):
     """Wallet for managing private keys and signing transactions.
 
-    A Wallet holds a private key and can:
-    - Sign transactions
-    - Sign messages (EIP-191)
-    - Derive addresses
-    - Connect to providers for sending transactions
-
-    Wallets can be created from:
-    - Random entropy (create_random)
-    - Private key (from_private_key)
-
-    Mnemonic-based wallet creation is intentionally fail-closed because the
-    canonical Quantaureum derivation requires Dilithium3 (see from_mnemonic).
+    This SDK is secp256k1-only and the Quantaureum node requires Dilithium3
+    keys and signatures, so wallet creation and signing are fail-closed:
+    create_random, from_private_key, from_mnemonic, sign_message, and
+    sign_transaction always raise an error instead of producing unspendable
+    addresses or invalid signatures.
     """
 
     def __init__(
@@ -71,53 +69,22 @@ class Wallet(Signer):
         path: Optional[str] = None,
         provider: Optional["Provider"] = None,
     ) -> None:
-        """Initialize a wallet with a private key.
+        """Fail-closed: secp256k1 wallet creation is not supported.
 
         Args:
-            private_key: The 32-byte private key.
-            mnemonic: Optional mnemonic phrase used to derive this key.
-            path: Optional derivation path used with the mnemonic.
-            provider: Optional provider to connect to.
+            private_key: Accepted for API compatibility; not used.
+            mnemonic: Accepted for API compatibility; not used.
+            path: Accepted for API compatibility; not used.
+            provider: Accepted for API compatibility; not used.
 
         Raises:
-            ValidationError: If the private key is invalid.
+            ValidationError: Always. secp256k1 accounts are unspendable.
         """
-        if not isinstance(private_key, bytes):
-            raise ValidationError(
-                message=f"Private key must be bytes, got {type(private_key).__name__}",
-                field="private_key",
-                value=type(private_key).__name__,
-                expected="bytes",
-            )
-
-        if len(private_key) != 32:
-            raise ValidationError(
-                message=f"Private key must be 32 bytes, got {len(private_key)}",
-                field="private_key",
-                value=len(private_key),
-                expected="32 bytes",
-            )
-
-        # Validate the private key is in valid range
-        try:
-            self._eth_key = eth_keys.PrivateKey(private_key)
-        except EthValidationError as e:
-            raise ValidationError(
-                message=f"Invalid private key: {e}",
-                field="private_key",
-                value="[redacted]",
-                expected="valid secp256k1 private key",
-            ) from e
-
-        self._private_key = private_key
-        self._mnemonic = mnemonic
-        self._path = path
-        self._provider = provider
-
-        # Derive public key and address
-        self._public_key = self._eth_key.public_key
-        self._address = get_address(
-            "0x" + self._public_key.to_checksum_address()[2:]
+        raise ValidationError(
+            message=SECP256K1_NOT_SUPPORTED_MESSAGE,
+            field="private_key",
+            value="[redacted]",
+            expected="Dilithium3-derived key (use the canonical Go SDK)",
         )
 
     @property
@@ -147,25 +114,23 @@ class Wallet(Signer):
 
     @classmethod
     def create_random(cls, provider: Optional["Provider"] = None) -> "Wallet":
-        """Create a new wallet with a random private key.
+        """Fail-closed: random secp256k1 wallet creation is not supported.
 
         Args:
-            provider: Optional provider to connect to.
+            provider: Accepted for API compatibility; not used.
 
         Returns:
-            A new Wallet with a randomly generated private key.
-        """
-        # Generate 32 bytes of cryptographically secure random data
-        private_key = secrets.token_bytes(32)
+            Never returns.
 
-        # Ensure the key is valid (in the valid range for secp256k1)
-        # The probability of generating an invalid key is astronomically low
-        # but we check anyway
-        while True:
-            try:
-                return cls(private_key=private_key, provider=provider)
-            except ValidationError:
-                private_key = secrets.token_bytes(32)
+        Raises:
+            ValidationError: Always. secp256k1 addresses are unspendable.
+        """
+        raise ValidationError(
+            message=SECP256K1_NOT_SUPPORTED_MESSAGE,
+            field="private_key",
+            value="[redacted]",
+            expected="Dilithium3-derived key (use the canonical Go SDK)",
+        )
 
     @classmethod
     def from_private_key(
@@ -173,34 +138,24 @@ class Wallet(Signer):
         private_key: Union[str, bytes],
         provider: Optional["Provider"] = None,
     ) -> "Wallet":
-        """Create a wallet from a private key.
+        """Fail-closed: importing a secp256k1 private key is not supported.
 
         Args:
-            private_key: The private key as hex string (with or without 0x)
-                        or bytes.
-            provider: Optional provider to connect to.
+            private_key: Accepted for API compatibility; not used.
+            provider: Accepted for API compatibility; not used.
 
         Returns:
-            A new Wallet with the given private key.
+            Never returns.
 
         Raises:
-            ValidationError: If the private key is invalid.
+            ValidationError: Always. secp256k1 accounts are unspendable.
         """
-        if isinstance(private_key, str):
-            # Remove 0x prefix if present
-            if private_key.startswith(("0x", "0X")):
-                private_key = private_key[2:]
-            try:
-                private_key = bytes.fromhex(private_key)
-            except ValueError as e:
-                raise ValidationError(
-                    message=f"Invalid private key hex: {e}",
-                    field="private_key",
-                    value="[redacted]",
-                    expected="valid hex string",
-                ) from e
-
-        return cls(private_key=private_key, provider=provider)
+        raise ValidationError(
+            message=SECP256K1_NOT_SUPPORTED_MESSAGE,
+            field="private_key",
+            value="[redacted]",
+            expected="Dilithium3-derived key (use the canonical Go SDK)",
+        )
 
     @classmethod
     def from_mnemonic(
@@ -221,8 +176,7 @@ class Wallet(Signer):
 
         To use a mnemonic with Quantaureum, derive the Dilithium3 key with the
         canonical Go implementation (the go-sdk accounts package or the node's
-        mnemonic2key tool), then import the resulting key with
-        Wallet.from_private_key.
+        mnemonic2key tool).
 
         Args:
             mnemonic: Accepted for API compatibility; not used.
@@ -240,12 +194,11 @@ class Wallet(Signer):
                 "Mnemonic derivation is not supported: the canonical Quantaureum "
                 "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic "
                 "at m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive "
-                "the key with the canonical Go SDK or the node's mnemonic2key tool, "
-                "then import it with Wallet.from_private_key."
+                "the key with the canonical Go SDK or the node's mnemonic2key tool."
             ),
             field="mnemonic",
             value="[redacted]",
-            expected="Dilithium3-derived key (import via Wallet.from_private_key)",
+            expected="Dilithium3-derived key (use the canonical Go SDK)",
         )
 
     @classmethod
@@ -429,219 +382,38 @@ class Wallet(Signer):
         return "0x" + self._private_key.hex()
 
     def sign_message(self, message: Union[str, bytes]) -> str:
-        """Sign a message using EIP-191 personal_sign.
-
-        The message is prefixed with "\\x19Ethereum Signed Message:\\n{length}"
-        before hashing and signing.
+        """Fail-closed: secp256k1 message signing is not supported.
 
         Args:
-            message: The message to sign.
+            message: Accepted for API compatibility; not used.
 
         Returns:
-            The signature as a hex string with 0x prefix (65 bytes = 130 hex + 0x).
+            Never returns.
 
         Raises:
-            SignerError: If signing fails.
+            SignerError: Always. Quantaureum requires Dilithium3 signatures.
         """
-        from eth_hash.auto import keccak as eth_keccak
-
-        try:
-            # Convert message to bytes if string
-            if isinstance(message, str):
-                message_bytes = message.encode("utf-8")
-            else:
-                message_bytes = message
-
-            # Create EIP-191 prefixed message
-            prefix = f"\x19Ethereum Signed Message:\n{len(message_bytes)}".encode(
-                "utf-8"
-            )
-            prefixed_message = prefix + message_bytes
-
-            # Hash the prefixed message
-            message_hash = eth_keccak(prefixed_message)
-
-            # Sign the hash
-            signature = self._eth_key.sign_msg_hash(message_hash)
-
-            # Return signature as hex (r + s + v format, 65 bytes)
-            # eth_keys returns signature with v as 0 or 1, we need to add 27
-            r = signature.r.to_bytes(32, "big")
-            s = signature.s.to_bytes(32, "big")
-            v = (signature.v + 27).to_bytes(1, "big")
-
-            sig_hex: str = (r + s + v).hex()
-            return "0x" + sig_hex
-
-        except Exception as e:
-            raise SignerError(
-                message=f"Failed to sign message: {e}",
-            ) from e
+        raise SignerError(
+            message=SECP256K1_NOT_SUPPORTED_MESSAGE,
+            code=ErrorCode.SIGNING_ERROR,
+        )
 
     def sign_transaction(self, transaction: "TransactionRequest") -> str:
-        """Sign a transaction.
-
-        Supports both legacy (type 0) and EIP-1559 (type 2) transactions.
+        """Fail-closed: secp256k1 transaction signing is not supported.
 
         Args:
-            transaction: The transaction to sign.
+            transaction: Accepted for API compatibility; not used.
 
         Returns:
-            The signed transaction as a hex string with 0x prefix.
+            Never returns.
 
         Raises:
-            SignerError: If signing fails.
-            ValidationError: If required transaction fields are missing.
+            SignerError: Always. Quantaureum requires Dilithium3 signatures.
         """
-        from eth_hash.auto import keccak as eth_keccak
-        import rlp
-
-        try:
-            # Import TransactionRequest if needed
-            from ..types.transaction import TransactionRequest as TxRequest
-
-            # Determine transaction type
-            is_eip1559 = (
-                transaction.max_fee_per_gas is not None
-                or transaction.max_priority_fee_per_gas is not None
-            )
-
-            # Validate required fields
-            if transaction.chain_id is None:
-                raise ValidationError(
-                    message="chain_id is required for signing",
-                    field="chain_id",
-                    value=None,
-                    expected="integer chain ID",
-                )
-
-            if transaction.nonce is None:
-                raise ValidationError(
-                    message="nonce is required for signing",
-                    field="nonce",
-                    value=None,
-                    expected="integer nonce",
-                )
-
-            if transaction.gas_limit is None:
-                raise ValidationError(
-                    message="gas_limit is required for signing",
-                    field="gas_limit",
-                    value=None,
-                    expected="integer gas limit",
-                )
-
-            # Get values with defaults
-            to_address = (
-                bytes.fromhex(transaction.to[2:]) if transaction.to else b""
-            )
-            value = transaction.value or 0
-            data = (
-                bytes.fromhex(transaction.data[2:])
-                if transaction.data and transaction.data != "0x"
-                else b""
-            )
-
-            if is_eip1559:
-                # EIP-1559 transaction (type 2)
-                max_priority_fee = transaction.max_priority_fee_per_gas or 0
-                max_fee = transaction.max_fee_per_gas or 0
-
-                # RLP encode for signing (without signature)
-                # [chain_id, nonce, max_priority_fee_per_gas, max_fee_per_gas,
-                #  gas_limit, to, value, data, access_list]
-                unsigned_tx = [
-                    transaction.chain_id,
-                    transaction.nonce,
-                    max_priority_fee,
-                    max_fee,
-                    transaction.gas_limit,
-                    to_address,
-                    value,
-                    data,
-                    [],  # access_list (empty for now)
-                ]
-
-                # Encode with type prefix
-                encoded = b"\x02" + rlp.encode(unsigned_tx)
-                tx_hash = eth_keccak(encoded)
-
-                # Sign the hash
-                signature = self._eth_key.sign_msg_hash(tx_hash)
-
-                # Create signed transaction
-                # [chain_id, nonce, max_priority_fee_per_gas, max_fee_per_gas,
-                #  gas_limit, to, value, data, access_list, v, r, s]
-                signed_tx = [
-                    transaction.chain_id,
-                    transaction.nonce,
-                    max_priority_fee,
-                    max_fee,
-                    transaction.gas_limit,
-                    to_address,
-                    value,
-                    data,
-                    [],  # access_list
-                    signature.v,  # y_parity (0 or 1)
-                    signature.r,
-                    signature.s,
-                ]
-
-                # Encode with type prefix
-                encoded_tx: bytes = rlp.encode(signed_tx)
-                return "0x02" + encoded_tx.hex()
-
-            else:
-                # Legacy transaction (type 0) with EIP-155 replay protection
-                gas_price = transaction.gas_price or 0
-
-                # RLP encode for signing (EIP-155)
-                # [nonce, gas_price, gas_limit, to, value, data, chain_id, 0, 0]
-                unsigned_tx = [
-                    transaction.nonce,
-                    gas_price,
-                    transaction.gas_limit,
-                    to_address,
-                    value,
-                    data,
-                    transaction.chain_id,
-                    0,
-                    0,
-                ]
-
-                encoded = rlp.encode(unsigned_tx)
-                tx_hash = eth_keccak(encoded)
-
-                # Sign the hash
-                signature = self._eth_key.sign_msg_hash(tx_hash)
-
-                # Calculate v with EIP-155 chain ID
-                # v = chain_id * 2 + 35 + recovery_id
-                v = transaction.chain_id * 2 + 35 + signature.v
-
-                # Create signed transaction
-                # [nonce, gas_price, gas_limit, to, value, data, v, r, s]
-                signed_tx = [
-                    transaction.nonce,
-                    gas_price,
-                    transaction.gas_limit,
-                    to_address,
-                    value,
-                    data,
-                    v,
-                    signature.r,
-                    signature.s,
-                ]
-
-                legacy_encoded_tx: bytes = rlp.encode(signed_tx)
-                return "0x" + legacy_encoded_tx.hex()
-
-        except ValidationError:
-            raise
-        except Exception as e:
-            raise SignerError(
-                message=f"Failed to sign transaction: {e}",
-            ) from e
+        raise SignerError(
+            message=SECP256K1_NOT_SUPPORTED_MESSAGE,
+            code=ErrorCode.SIGNING_ERROR,
+        )
 
 
 __all__ = [

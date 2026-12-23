@@ -19,3 +19,9 @@ Each SDK has its own README with API examples and language-specific build
 instructions. The SDKs communicate with a node through its public JSON-RPC
 endpoint; no SDK source file contains node keys, wallet keys, server
 credentials, or deployment topology.
+
+Account creation and signing are fail-closed in the secp256k1-only Python,
+Rust, Java and C++ SDKs because Quantaureum requires Dilithium3 keys. Those
+SDKs remain usable for read-only JSON-RPC interaction, ABI encoding/decoding
+and utility helpers; use the Go or TypeScript SDK for canonical account
+derivation and signing.

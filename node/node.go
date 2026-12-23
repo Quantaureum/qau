@@ -197,7 +197,12 @@ type Node struct {
 	reloadMu   sync.Mutex // serializes concurrent reload attempts (SIGHUP + file watcher)
 
 	// Core components
-	blockStore            *block.BlockStore
+	blockStore *block.BlockStore
+	// R118-ETH-LIVENESS: evidence resolver for the proposer-liveness gate
+	// (attestation_liveness.go). Stored atomically because the fork-rollback
+	// callback registered in NewNode reads it while the block producer may
+	// still be initializing it.
+	livenessResolver      atomic.Pointer[proposerLivenessResolver]
 	stateDB               *state.StateDB
 	stateAlreadyPersisted bool
 	// R10-01 (2026-10-21 tenth-round audit): set by replayBlocksToRestoreState
@@ -691,6 +696,15 @@ type Node struct {
 	// syncStakingFromChain rescan (guarded by stakingResyncRunning).
 	stakingResyncPending atomic.Bool
 	stakingResyncRunning atomic.Bool
+	// R131-BLOCK-SIG: set when a block carrying a ValidatorKey op was committed
+	// while far behind (the live hook is skipped in that window). A full
+	// registry replay from the block store runs once the node catches up.
+	validatorKeysResyncPending   atomic.Bool
+	validatorKeysResyncRunning   atomic.Bool
+	validatorKeysResyncLastCheck atomic.Int64
+	// vkMu serializes live ValidatorKey op application with a full registry
+	// replay so a far-behind resync cannot drop a concurrent rotation/revoke.
+	vkMu sync.Mutex
 	// GHSA-j5w9: unix timestamp of the last rescan attempt. A node whose
 	// receipt frontier is still behind re-queues the rescan on every block;
 	// the truncated scan is cheap but must not run per-block.
@@ -758,6 +772,23 @@ func NewNode(cfg *Config) (*Node, error) {
 	// value of 0 keeps the legacy live-order translation.
 	SetEpochRewardsCanonicalOrderActivation(cfg.EpochRewardsCanonicalOrderActivationEpoch)
 
+	// M4-F4 fork guard: chain history produced before this epoch was settled
+	// under the legacy live-order index domain. Replaying it with the value
+	// armed derives a different state root at the first non-zero epoch-boundary
+	// reward and forks from the canonical chain (v0.2.0 fleet incident,
+	// 2026-12-19). Arming therefore requires a fully coordinated network-wide
+	// activation; warn loudly so a stale or divergent value cannot slip in.
+	if cfg.EpochRewardsCanonicalOrderActivationEpoch != 0 {
+		nodeLog.Warn("epochRewardsCanonicalOrderActivationEpoch is armed (%d): "+
+			"epochs at or after it derive epoch rewards in the canonical "+
+			"address-sorted index domain, while all chain history before it was "+
+			"settled under the legacy live-order domain. Replaying history with "+
+			"this value enabled diverges from the canonical chain at the first "+
+			"non-zero epoch-boundary reward. This value must be armed on every "+
+			"node of the network in the same coordinated activation, or set to 0.",
+			cfg.EpochRewardsCanonicalOrderActivationEpoch)
+	}
+
 	// CENSUS-PROP-STRICT: gate the strict census-proposer semantics behind a
 	// network-coordinated activation epoch. The switch is process-wide for
 	// the same reason: replay, sync verification, and production must derive
@@ -766,6 +797,24 @@ func NewNode(cfg *Config) (*Node, error) {
 	// history requires until the network arms the strict semantics.
 	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
 
+	// R123-GHSA-x52v: bind the QTD sealer list into the signed seal message
+	// from the configured epoch onward. Process-wide so producing, validating
+	// and replay paths verify the same message format. 0 keeps the legacy
+	// unbound message.
+	consensus.SetQTDSealerBindingActivation(cfg.QTDSealerBindingActivationEpoch)
+
+	// R8-GHSA-gqc7-vg24-fxj6: unique VRF output derivation from the configured
+	// epoch onward; process-wide so producer, validation and replay agree.
+	consensus.SetVRFUniqueOutputActivation(cfg.VRFUniqueOutputActivationEpoch)
+
+	// R8-GHSA-mf75-3m76-43c8: strict epoch-boundary census presence/settlement
+	// and stake-backed inactivity penalties; process-wide for determinism.
+	consensus.SetEpochRewardsCensusPresenceActivation(cfg.EpochRewardsCensusPresenceActivationEpoch)
+
+	// R9-GHSA-cgm6-j7c3-fvjc: strict header finality checkpoint bounds and
+	// no unverified header-finality adoption from the configured epoch.
+	consensus.SetFinalityHeaderEvidenceActivation(cfg.FinalityHeaderEvidenceActivationEpoch)
+
 	// CENSUS-VERIFY (GHSA-vgrq-2x72-7m5h): gate fail-closed census signature
 	// verification behind a network-coordinated activation epoch, same
 	// rationale as CENSUS-PROP-STRICT above: replay, sync verification, and
@@ -773,6 +822,21 @@ func NewNode(cfg *Config) (*Node, error) {
 	// unverified settlement for every epoch, which is what from-zero replay
 	// of chain history requires until the network arms the verification.
 	consensus.SetEpochRewardsCensusVerifyActivation(cfg.EpochRewardsCensusVerifyActivationEpoch)
+
+	// CENSUS-PROPOSER-VERIFY: bind census proposer-table entries to the
+	// deterministic elected proposer per slot from the configured epoch
+	// onward. 0 keeps the legacy range-only check for historical replay.
+	consensus.SetEpochRewardsCensusProposerVerifyActivation(cfg.EpochRewardsCensusProposerVerifyActivationEpoch)
+
+	// R131-BLOCK-SIG: enforce epoch-bounded session-key and revocation
+	// resolution on block proposal signatures from the configured epoch
+	// onward. 0 preserves the legacy base-key path for historical replay.
+	consensus.SetBlockSessionKeyEnforcementActivation(cfg.BlockSessionKeyEnforcementActivationEpoch)
+
+	// EPOCH-PENALTY-ATOMICITY: record strict epoch stake debits in state
+	// storage and apply them to QPOS only after block acceptance. 0 preserves
+	// legacy immediate behavior for historical replay.
+	consensus.SetEpochPenaltyStateAtomicityActivation(cfg.EpochPenaltyStateAtomicityActivationEpoch)
 
 	// R136-PROPOSER-ROOT-SELF-CHECK: gate the producer's empty-block root
 	// self-check behind a network-coordinated activation epoch. 0 keeps the
@@ -1660,7 +1724,11 @@ func (n *Node) cleanupPartialInit() {
 		n.shardProducer.Stop()
 	}
 	if n.blockProducer != nil {
-		n.blockProducer.Stop()
+		// R114 (2026-12-20, mainnet postmortem): use StopAsync, not Stop.
+		// This runs from Start()'s failure/panic defer with n.mu still held;
+		// produceLoop's commit path needs n.mu, so waiting here deadlocked
+		// startup forever (Start never returned, n.mu never released).
+		n.blockProducer.StopAsync()
 		// CONS-FIX: also stop QPOS background goroutines in abort path.
 		if qpos := n.blockProducer.QPOS(); qpos != nil {
 			qpos.Stop()
@@ -2629,7 +2697,7 @@ func (n *Node) initConsensus() error {
 	// reachable by the branch.
 	n.blockValidator.SetTSSV1ProposalActivationEpoch(n.config.TSSV1ProposalActivationEpoch)
 
-	n.blockValidator.SetValidatorLookup(n.validatorManager)
+	n.blockValidator.SetValidatorLookup(&epochValidatorKeyLookup{node: n})
 	n.blockValidator.SetKeyVersionValidator(&defaultKeyVersionValidator{})
 
 	// AUDIT (2026) R4-ECON-02: Wire NonceReader so block validation
@@ -4450,6 +4518,9 @@ func (n *Node) initSyncer() error {
 	// GHSA-75m6-p68m-v953: withdraw_unstake execution during sync/validation
 	// uses the same unstake ledger activation height as block production.
 	n.syncer.SetUnstakeWithdrawActivationHeight(n.unstakeWithdrawActivationHeight())
+	// GHSA-qxc5-mcj7-wpwv: sync/validation uses the same QVM SSTORE refund
+	// activation height as block production.
+	n.syncer.SetQVMRefundFixActivationHeight(n.config.QVMRefundFixActivationHeight)
 	// TSS: Set validator address for auto-discovery (peers auto-register Address→PeerID mapping)
 	if n.blockProducer != nil {
 		n.syncer.SetValidatorAddress(n.blockProducer.ValidatorAddr())
@@ -4485,6 +4556,13 @@ func (n *Node) initSyncer() error {
 		}
 		n.recordStateRootMismatch(height)
 	})
+	// R119-STATE-TRUST-AUTOHEAL (2026-12-21): a GENUINE verified root match
+	// (recomputed root == canonical header root) after a hard break proves the
+	// local state equals the canonical chain again and re-enables production.
+	// The R63 canonical-trust accept path does not fire this hook.
+	n.syncer.SetOnStateVerifiedMatch(func(height uint64) {
+		n.clearStateTrustAfterVerifiedMatch(height)
+	})
 	// R63-STATE-TRUST (2026-11-13): when the R63 canonical-trust path accepts
 	// a header root our derivation cannot reproduce, gate production (the
 	// node keeps following). A verified rebuild re-enables it.
@@ -4503,7 +4581,7 @@ func (n *Node) initSyncer() error {
 	// M4-F6: a single height that exhausted its bounded retry budget is
 	// unrecoverable in-process; stop producing and let an operator rebuild.
 	n.syncer.SetOnStateRootRetryExhausted(func(height uint64, attempts int) {
-		n.markStateTrustBroken(fmt.Sprintf("M4-F6: state-root mismatch retry limit reached at height %d after %d attempts", height, attempts))
+		n.markStateTrustBrokenAt(height, fmt.Sprintf("M4-F6: state-root mismatch retry limit reached at height %d after %d attempts", height, attempts))
 	})
 	// SNAP-ORPHAN-FIX (F6): the fail-closed heal for a rebuild escalation that
 	// could not reproduce the canonical root. The M4-F6 callback above already
@@ -4545,6 +4623,21 @@ func (n *Node) initSyncer() error {
 		nodeLog.Warn("stateRootLenient=true: live state-root mismatches will be LOGGED, not rejected (RPC/follower posture; sync-completion strict backstop suppressed by operator config)")
 	}
 	n.syncer.SetOnForkRollback(func(forkHeight uint64) {
+		// R118-ETH-LIVENESS: a fork rollback can replace recent blocks whose
+		// headers carried the epoch attestation censuses; drop cached
+		// evidence so the next election re-reads the canonical boundary
+		// headers.
+		if r := n.livenessResolver.Load(); r != nil {
+			r.Invalidate()
+		}
+		// R131-BLOCK-SIG: rolled-back blocks may carry ValidatorKey ops;
+		// replay the registry from the canonical chain once caught up.
+		n.validatorKeysResyncPending.Store(true)
+		// R121-STAKING-CKPT-FORK (2026-12-21): a fork rollback can replace a
+		// block the staking scan checkpoint is anchored to; repair (truncate +
+		// re-anchor) in the background so a later boot does not fall back to a
+		// full-genesis rescan.
+		go n.repairStakingScanCheckpointAfterFork(forkHeight)
 		n.syncBufMu.Lock()
 		// During cascade: only evict blocks at or above forkHeight.
 		// Blocks below forkHeight are still valid and should be kept
@@ -4611,11 +4704,17 @@ func (n *Node) initSyncer() error {
 				} else {
 					nodeLog.Error("OnForkRollback: failed to roll back stateDB to height %d: %v", forkHeight, err)
 				}
-				n.markStateTrustBroken(fmt.Sprintf(
+				n.markStateTrustBrokenAt(forkHeight, fmt.Sprintf(
 					"fork rollback to height %d failed: %v — chain history was already "+
 						"truncated, so local account state belongs to the abandoned branch",
 					forkHeight, err))
 			} else {
+				reconcileQPOSStakePenaltiesFromState(func() *consensus.QPOS {
+					if n.blockProducer != nil {
+						return n.blockProducer.QPOS()
+					}
+					return nil
+				}(), n.stateDB)
 				nodeLog.Info("OnForkRollback: stateDB rolled back to height %d successfully", forkHeight)
 			}
 		}
@@ -6073,6 +6172,19 @@ func (n *Node) replayBlocksToRestoreState() error {
 	// height as live execution so historical blocks keep their original state
 	// root and post-activation withdraws execute identically on restart.
 	executor.SetUnstakeLedgerActivationHeight(n.unstakeWithdrawActivationHeight())
+	// GHSA-qxc5-mcj7-wpwv: replay applies the same QVM SSTORE refund
+	// activation height as live execution.
+	executor.SetQVMRefundFixActivationHeight(n.config.QVMRefundFixActivationHeight)
+	// R123-GHSA-m3h2: replay applies the same permanently-slashed withdraw gate
+	// as live execution, rebuilt from the persisted slashing records.
+	var replayPermanentSlashed map[types.Address]uint64
+	if n.blockStore != nil {
+		replayPermanentSlashed = loadPersistedPermanentSlashHeights(n.blockStore.GetDB())
+	}
+	executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, height uint64) bool {
+		slashHeight, ok := replayPermanentSlashed[addr]
+		return ok && height >= slashHeight
+	})
 	stateAdapter := &stateDBAdapter{stateDB: n.stateDB}
 
 	totalTxs := 0
@@ -6256,8 +6368,17 @@ func (n *Node) replayBlocksToRestoreState() error {
 			latestHeight, computed[:8])
 	}
 	if computed != tipStateRoot {
-		return fmt.Errorf("R10-01: restored state root %x != tip block %d header StateRoot %x — state is NOT verified",
-			computed[:8], latestHeight, tipStateRoot[:8])
+		if n.config.ReplayTrustMode == "self" {
+			// Operator-declared untrusted header roots (replayTrustMode=self):
+			// the integrity checks above passed (full range, tip read, non-zero
+			// root), so trust the replayed execution state instead of the
+			// proposer-stamped tip header and boot verified. Loud, counted.
+			nodeLog.Warn("R10-01: restored state root %x != tip block %d header StateRoot %x — replayTrustMode=self: operator-declared untrusted header roots; trusting the replayed execution state (replayed %d/%d blocks, %d/%d transactions successful)",
+				computed[:8], latestHeight, tipStateRoot[:8], replayedHeights, latestHeight, successTxs, totalTxs)
+		} else {
+			return fmt.Errorf("R10-01: restored state root %x != tip block %d header StateRoot %x — state is NOT verified",
+				computed[:8], latestHeight, tipStateRoot[:8])
+		}
 	}
 	n.stateRestoreVerified = true
 	n.stateRestoreVerifiedHeight = latestHeight
@@ -7069,6 +7190,7 @@ func (n *Node) runPendingStakingResync() {
 			nodeLog.Warn("R79: staking rescan failed, keeping it queued: %v", err)
 			return
 		}
+		n.reconcileQPOSStakePenalties()
 		n.syncQPOSValidatorsFromStaking()
 		n.stakingResyncPending.Store(false)
 		nodeLog.Info("R79: staking state replayed, total staked=%s", n.stakingManager.GetTotalStaked().String())
@@ -7865,6 +7987,44 @@ func (n *Node) truncateFragmentedChain(continuousTip, latestHeight uint64) (trun
 	return truncated, false, nil
 }
 
+// persistedVerifyDecision is the outcome of the R45-STATE-PERSIST-FIX
+// restart check: whether a state loaded from persistent storage may be
+// trusted up to the continuous tip without a replay.
+type persistedVerifyDecision int
+
+const (
+	// persistedVerifyRootMatch: the persisted root reproduces the tip
+	// header's StateRoot — the same trust IsStateReady's zero-height
+	// shortcut uses; no replay needed.
+	persistedVerifyRootMatch persistedVerifyDecision = iota
+	// persistedVerifySelfModeTrust: roots disagree but the operator has
+	// declared header roots untrusted (replayTrustMode=self) and the
+	// persisted state covers the full tip — trust the execution state.
+	persistedVerifySelfModeTrust
+	// persistedVerifyDeferredRebuild: no proof either way — leave the
+	// state unverified and let rebuildState own the repair.
+	persistedVerifyDeferredRebuild
+	// persistedVerifyNoTipBlock: the continuous tip cannot be loaded —
+	// nothing to verify against; defer to rebuildState.
+	persistedVerifyNoTipBlock
+)
+
+// decidePersistedStateVerify maps the restart-time facts to one of the four
+// outcomes above. tipLoaded=false means the tip block is unavailable; in
+// that case the roots are not consulted (tipRoot is a placeholder).
+func decidePersistedStateVerify(computedRoot, tipRoot types.Hash, tipLoaded bool, replayTrustMode string, lastCommittedHeight, tipHeight uint64) persistedVerifyDecision {
+	if !tipLoaded {
+		return persistedVerifyNoTipBlock
+	}
+	if computedRoot == tipRoot {
+		return persistedVerifyRootMatch
+	}
+	if replayTrustMode == "self" && lastCommittedHeight == tipHeight {
+		return persistedVerifySelfModeTrust
+	}
+	return persistedVerifyDeferredRebuild
+}
+
 func (n *Node) startServices() error {
 	// Start block producer in dev mode (unless sync-only mode is enabled)
 	if n.config.DevMode && !n.config.SyncOnlyMode {
@@ -8096,11 +8256,26 @@ func (n *Node) startServices() error {
 						tipEpoch := tipBlk.Header.Epoch
 						tipAcc := tipBlk.Header.VRFAccumulator
 						if persistedAcc, ok := persistedAccs[tipEpoch]; ok && persistedAcc == tipAcc {
+							// R112-FASTBOOT-BATCH (2026-12-20): suppress the
+							// per-epoch persist callback while bulk-restoring
+							// the checkpoint. SetEpochVRFAccumulator fires
+							// SetVRFPersistCallback synchronously under qpos's
+							// lock, and every callback ran its own bolt Update
+							// + fdatasync — one disk commit per epoch. On a
+							// 34GB store (~23k epochs) that is 25-40 minutes
+							// of silent single-queue grinding on the
+							// synchronous startup path before the P2P listener
+							// binds, so the node looks wedged with peers=0.
+							// These values were JUST loaded from the store, so
+							// re-persisting them verbatim is pure waste; the
+							// in-memory assignment is all this path needs.
+							replayingVRF.Store(true)
 							for e, acc := range persistedAccs {
 								if e <= tipEpoch {
 									qpos.SetEpochVRFAccumulator(e, acc)
 								}
 							}
+							replayingVRF.Store(false)
 							if cleared := qpos.ClearColdStartEpochs(); cleared > 0 {
 								nodeLog.Info("FIX: cleared %d stale QPOS cold-start epoch flags after R52 rebuild (chain tip=%d)", cleared, continuousTip)
 							}
@@ -8242,17 +8417,31 @@ func (n *Node) startServices() error {
 				// canonical header (stateRoot match), no replay is needed.
 				if n.syncer != nil && n.stateDB != nil {
 					tipBlk, tipErr := n.blockStore.GetBlockByHeight(continuousTip)
-					if tipErr == nil && tipBlk != nil {
-						computed := n.stateDB.Root()
-						if computed == tipBlk.Header.StateRoot {
-							n.syncer.MarkStateVerified(continuousTip)
-							nodeLog.Info("FIX: marked persisted state as verified at height %d (stateRoot match=%x)",
-								continuousTip, computed[:8])
-						} else {
-							nodeLog.Warn("FIX: persisted stateRoot %x != tip block %d stateRoot %x — NOT marking verified; rebuildState will run on first incoming block",
-								computed[:8], continuousTip, tipBlk.Header.StateRoot[:8])
-						}
-					} else {
+					tipLoaded := tipErr == nil && tipBlk != nil
+					var tipRoot types.Hash
+					if tipLoaded {
+						tipRoot = tipBlk.Header.StateRoot
+					}
+					computed := n.stateDB.Root()
+					// R45-STATE-PERSIST-FIX (2026-08-12) decision matrix, extracted
+					// to decidePersistedStateVerify for testability (todo #19).
+					// R45 self-mode extension (2026-12-19): the committed-height
+					// guard inside the self branch is fail-closed — a state left
+					// behind by a mid-replay restart has lastCommittedHeight below
+					// the tip and is never trusted.
+					switch decidePersistedStateVerify(computed, tipRoot, tipLoaded, n.config.ReplayTrustMode, n.stateDB.LastCommittedHeight(), continuousTip) {
+					case persistedVerifyRootMatch:
+						n.syncer.MarkStateVerified(continuousTip)
+						nodeLog.Info("FIX: marked persisted state as verified at height %d (stateRoot match=%x)",
+							continuousTip, computed[:8])
+					case persistedVerifySelfModeTrust:
+						nodeLog.Warn("FIX: persisted stateRoot %x != tip block %d stateRoot %x — replayTrustMode=self: operator-declared untrusted header roots; trusting the persisted execution state (lastCommittedHeight=%d)",
+							computed[:8], continuousTip, tipRoot[:8], n.stateDB.LastCommittedHeight())
+						n.syncer.MarkStateVerified(continuousTip)
+					case persistedVerifyDeferredRebuild:
+						nodeLog.Warn("FIX: persisted stateRoot %x != tip block %d stateRoot %x — NOT marking verified; rebuildState will run on first incoming block",
+							computed[:8], continuousTip, tipRoot[:8])
+					default:
 						nodeLog.Warn("FIX: could not load tip block %d to verify stateRoot (err=%v) — deferring to rebuildState", continuousTip, tipErr)
 					}
 				}
@@ -8262,6 +8451,10 @@ func (n *Node) startServices() error {
 
 	// Sync staking validators to QPOS validator set (must happen after block producer init)
 	if n.blockProducer != nil && n.stakingManager != nil {
+		// EPOCH-PENALTY-ATOMICITY: hydrate persisted stake penalties before the
+		// base staking stakes are installed; AddStakingValidator subtracts the
+		// recorded penalty from each base stake update.
+		n.reconcileQPOSStakePenalties()
 		n.syncQPOSValidatorsFromStaking()
 	}
 
@@ -8908,6 +9101,30 @@ func (n *Node) EventBus() *event.TypeMux {
 	return n.eventBus
 }
 
+// validateIncomingP2PBlock performs the ingress checks required before a
+// network-supplied block may influence sync state. In particular,
+// NotifyIncomingBlock sets highestKnown and the syncing flag that gates block
+// production, so an unsigned fake BlockResp entry must never reach it.
+// Non-genesis blocks require the configured chain ID and a valid proposer
+// signature.
+func (n *Node) validateIncomingP2PBlock(blk *encoding.Block) bool {
+	if blk == nil || blk.Header == nil || blk.Header.ProposerAddr == (types.Address{}) {
+		return false
+	}
+	if blk.Header.ChainID != 0 && blk.Header.ChainID != n.chainID {
+		return false
+	}
+	if blk.Header.Height > 0 {
+		if blk.Header.ChainID == 0 || blk.Header.ChainID != n.chainID {
+			return false
+		}
+		if n.blockValidator == nil || n.blockValidator.ValidateSignature(blk.Header) != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // blockProcessingLoop processes incoming blocks
 func (n *Node) blockProcessingLoop() {
 	defer n.wg.Done()
@@ -8945,10 +9162,7 @@ func (n *Node) blockProcessingLoop() {
 			if err != nil {
 				continue
 			}
-			if blk.Header == nil || blk.Header.ProposerAddr == (types.Address{}) {
-				continue
-			}
-			if blk.Header.ChainID != 0 && blk.Header.ChainID != n.chainID {
+			if !n.validateIncomingP2PBlock(blk) {
 				continue
 			}
 			n.syncBufMu.Lock()
@@ -9878,10 +10092,19 @@ func (n *Node) blockInsertLoop() {
 					// effects, because the roster is only deterministic when the
 					// validator set is a function of the applied blocks.
 					n.captureTDilithium3DKGEpochRosterFromBlock(blk)
+				} else if shouldSwitch && blockHasValidatorKeyTx(blk) {
+					// R131-BLOCK-SIG: the live validator-key hook was skipped
+					// in the far-behind sync window. Queue a full registry
+					// replay so session-key/revocation verification cannot run
+					// on a stale registry once the node catches up.
+					n.validatorKeysResyncPending.Store(true)
+					nodeLog.Warn("blockInsertLoop: validator-key tx in block %d skipped while syncing - registry replay queued",
+						blk.Header.Height)
 				}
 				// Always give a queued rescan a chance: it self-guards on
 				// "still far behind" and on "already running".
 				n.runPendingStakingResync()
+				n.runPendingValidatorKeysResync()
 
 				// Publish new block event for real-time subscribers (GraphQL, WS, etc.)
 				if shouldSwitch && n.eventBus != nil {

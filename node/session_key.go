@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/quantaureum/qau/consensus"
 	"github.com/quantaureum/qau/crypto"
 )
 
@@ -64,31 +65,34 @@ func (bp *BlockProducer) loadSessionKeyIfConfigured() {
 	bpLog.Info("R131 session key loaded (pubkey-prefix %x) — activates only after on-chain rotation takes effect", bp.sessionPub[:4])
 }
 
-// activeSigningKey returns the key that must sign the given attestation.
+// activeSigningKey returns the key that must sign a block or attestation at
+// the given epoch.
 //
 // Rules (fail-closed):
-//   - If the validator identity is revoked → error (no signing at all).
-//   - If a session key is active at att.Target.Epoch AND the local session key
-//     matches the on-chain registered pubkey → session key.
+//   - If the validator identity is revoked at that epoch → error (no signing
+//     at all). Revocation is epoch-bounded, matching attestation/census
+//     verification semantics.
+//   - If a session key is active at epoch AND the local session key matches
+//     the on-chain registered pubkey → session key.
 //   - If a session key is active but the local copy is missing/mismatched →
-//     error (better to skip the attestation than to sign garbage with the
-//     stale base key, which would just be rejected by the network).
+//     error (skip the slot rather than signing with the stale base key, which
+//     the network rejects).
 //   - Otherwise → base identity key (pre-rotation behavior).
-func (bp *BlockProducer) activeSigningKey(attEpoch uint64) (*crypto.PrivateKey, error) {
+func (bp *BlockProducer) activeSigningKey(epoch uint64) (*crypto.PrivateKey, error) {
 	qpos := bp.qpos
 	if qpos == nil {
 		return bp.validatorKey, nil
 	}
-	if qpos.IsValidatorRevoked(bp.validatorAddr) {
-		return nil, fmt.Errorf("validator identity %x is revoked on-chain — refusing to sign", bp.validatorAddr)
+	if qpos.IsValidatorRevokedAtEpoch(bp.validatorAddr, epoch) {
+		return nil, fmt.Errorf("validator identity %x is revoked at epoch %d — refusing to sign", bp.validatorAddr, epoch)
 	}
-	active, onChain := qpos.EffectiveSessionPubKey(bp.validatorAddr, attEpoch)
+	active, onChain := qpos.EffectiveSessionPubKey(bp.validatorAddr, epoch)
 	if !onChain {
 		return bp.validatorKey, nil
 	}
 	if bp.sessionKey == nil || !bytes.Equal(bp.sessionPub, active) {
-		return nil, fmt.Errorf("session key must sign attestations from epoch %d, but local session key missing/mismatched (registered=%08x, local=%08x)",
-			attEpoch, tracePK(active), tracePK(bp.sessionPub))
+		return nil, fmt.Errorf("session key must sign from epoch %d, but local session key missing/mismatched (registered=%08x, local=%08x)",
+			epoch, tracePK(active), tracePK(bp.sessionPub))
 	}
 	return bp.sessionKey, nil
 }
@@ -98,4 +102,25 @@ func tracePK(b []byte) []byte {
 		return b[:4]
 	}
 	return b
+}
+
+// blockSigningKey selects the key for signing a block header at epoch.
+//
+// Before the block session-key enforcement activation epoch, legacy base-key
+// block signing is preserved so producers match verifiers while the network is
+// still on the legacy acceptance rule (even if a rotation exists on-chain).
+// Revocation always refuses to sign. From the activation epoch onward the same
+// activeSigningKey selection used by attestations applies: active session key
+// when registered, fail-closed when missing/mismatched.
+func (bp *BlockProducer) blockSigningKey(epoch uint64) (*crypto.PrivateKey, error) {
+	if bp.qpos == nil {
+		return bp.validatorKey, nil
+	}
+	if bp.qpos.IsValidatorRevokedAtEpoch(bp.validatorAddr, epoch) {
+		return nil, fmt.Errorf("validator identity %x is revoked at epoch %d — refusing to sign", bp.validatorAddr, epoch)
+	}
+	if !consensus.BlockSessionKeyEnforcementActive(epoch) {
+		return bp.validatorKey, nil
+	}
+	return bp.activeSigningKey(epoch)
 }

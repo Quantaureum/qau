@@ -505,6 +505,21 @@ type QPOS struct {
 	weightedProposerCutover uint64
 	weightedCumCache        map[uint64]*weightedEpochTable
 
+	// R118-ETH-LIVENESS (2026-12-21): epoch-gated inactivity exclusion from
+	// proposer election, the Ethereum inactivity-leak idea adapted to a
+	// per-slot elected proposer. From proposerLivenessActivation onward, a
+	// validator that attested in NONE of the evidence epochs
+	// [epoch-ProposerInactivityEvidenceLag, epoch-lag-window+1] (read from
+	// the canonical epoch-boundary attestation censuses via
+	// attestationLivenessProvider) is skipped during proposer selection, so
+	// a dead validator seat stops consuming its share of slots.
+	// 0 = disabled (legacy behavior, byte-identical). MUST be identical on
+	// every node of the network: proposer election is cross-verified, so a
+	// divergent value forks the chain at the activation epoch.
+	// See docs/qpos-proposer-liveness-ethereum-model.md.
+	proposerLivenessActivation  uint64
+	attestationLivenessProvider AttestationLivenessProvider
+
 	// R45-PoA-FIX (2026-08-12): epochs for which the deterministic
 	// shuffle was computed under a COLD-START fallback (VRF accumulator
 	// for epoch-2 was still zero when the shuffle was first requested,
@@ -543,6 +558,13 @@ type QPOS struct {
 
 	// Reward tracking per epoch
 	epochRewards map[uint64]*EpochRewards
+
+	// EPOCH-PENALTY-ATOMICITY (audit run-2): cumulative strict epoch stake
+	// penalties already reflected in the ValidatorSet stakes, keyed by
+	// validator address. Populated from deterministic state storage at startup
+	// and reconciled after rollbacks; AddStakingValidator subtracts the recorded
+	// penalty from a base stake update so a restake cannot erase it.
+	epochStakePenalties map[types.Address]*big.Int
 
 	// CENSUS-PROP-STRICT (audit R7): number of epoch-census slots this node
 	// skipped because the on-chain proposer table carried no entry for an
@@ -730,6 +752,7 @@ func NewQPOS(validators *ValidatorSet) (*QPOS, error) {
 		slashingValidator:       sv,
 		slashingAuditLog:        NewSlashingAuditLog(),
 		vkReg:                   newVKRegistry(), // R131
+		epochStakePenalties:     make(map[types.Address]*big.Int),
 		evidenceQueue:           make([]*SlashingEvidence, 0),
 		stopCh:                  make(chan struct{}),
 		// R40-P0 FIX (2026-08-04): Wire the Dilithium3 verifier into the sync

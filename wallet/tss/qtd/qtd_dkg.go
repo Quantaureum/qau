@@ -1070,26 +1070,61 @@ func shamirReconstruct(shares map[int][]byte, threshold int) ([]byte, error) {
 // (or extending VVector to a tagged format), (3) updating VerifyShare to
 // verify all three share types, and (4) updating QTDShare serialization
 // in qtd_security.go to persist all verification vectors.
-func generateVerificationVector(shareBytes []byte, threshold int) ([][]byte, error) {
+// pedersenVectorChunkSize is the number of share bytes bound by one Pedersen
+// commitment. Audit run-2: the old code committed only threshold 4-byte words
+// (e.g. 2 words of a 5120-byte S1 share), so tampering with every later word
+// passed VerifyShare. It also published the blinding beside each 32-bit
+// commitment, making the committed 32-bit word recoverable by a ~2^16 BSGS
+// discrete log. A 31-byte (248-bit) chunk is below the BLS12-381 scalar field
+// order (so commitment soundness stays exact) and large enough that the
+// published-blinding reduction to a discrete log is infeasible.
+const pedersenVectorChunkSize = 31
+
+// pedersenVectorLen returns the number of commitments needed to cover every
+// byte of a share.
+func pedersenVectorLen(shareBytesLen int) int {
+	if shareBytesLen <= 0 {
+		return 0
+	}
+	return (shareBytesLen + pedersenVectorChunkSize - 1) / pedersenVectorChunkSize
+}
+
+// pedersenChunkValue returns the little-endian integer value of chunk index
+// (the final chunk may be shorter than pedersenVectorChunkSize).
+func pedersenChunkValue(shareBytes []byte, index int) *big.Int {
+	start := index * pedersenVectorChunkSize
+	end := start + pedersenVectorChunkSize
+	if end > len(shareBytes) {
+		end = len(shareBytes)
+	}
+	if start >= end {
+		return new(big.Int)
+	}
+	reversed := make([]byte, end-start)
+	for i := start; i < end; i++ {
+		reversed[end-1-i] = shareBytes[i]
+	}
+	return new(big.Int).SetBytes(reversed)
+}
+
+func generateVerificationVector(shareBytes []byte, _ int) ([][]byte, error) {
 	gen, err := pedersen.NewGenerator()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Pedersen generator: %w", err)
 	}
+	n := pedersenVectorLen(len(shareBytes))
+	if n == 0 {
+		return nil, fmt.Errorf("shareBytes is empty")
+	}
+	vVector := make([][]byte, n)
 
-	vVector := make([][]byte, threshold)
-
-	for i := 0; i < threshold; i++ {
+	for i := 0; i < n; i++ {
 		// Generate cryptographically secure random blinding factor
 		blinding, err := pedersen.RandomBlinding()
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate random blinding: %w", err)
 		}
-
-		// Q21-022 FIX: Return error if shareBytes is too short instead of using zero.
-		if i*4+4 > len(shareBytes) {
-			return nil, fmt.Errorf("shareBytes too short: need %d bytes at offset %d, have %d", i*4+4, i*4, len(shareBytes))
-		}
-		value := big.NewInt(int64(binary.LittleEndian.Uint32(shareBytes[i*4 : i*4+4])))
+		value := pedersenChunkValue(shareBytes, i)
 
 		commitment := gen.Commit(value, blinding)
 		commitmentBytes := commitment.Bytes()
@@ -1117,8 +1152,11 @@ func generateVerificationVector(shareBytes []byte, threshold int) ([][]byte, err
 //
 // S2 and T0 shares can be verified with the same Pedersen commitment logic.
 func verifyPedersenCoefficients(gen *pedersen.Generator, shareBytes []byte, vVector [][]byte) bool {
-	checked := 0
-	for j := 0; j < len(vVector) && j*4+4 <= len(shareBytes); j++ {
+	required := pedersenVectorLen(len(shareBytes))
+	if required == 0 || len(vVector) != required {
+		return false
+	}
+	for j := 0; j < required; j++ {
 		entry := vVector[j]
 		if len(entry) != 80 {
 			return false
@@ -1130,7 +1168,7 @@ func verifyPedersenCoefficients(gen *pedersen.Generator, shareBytes []byte, vVec
 			return false
 		}
 
-		value := big.NewInt(int64(binary.LittleEndian.Uint32(shareBytes[j*4 : j*4+4])))
+		value := pedersenChunkValue(shareBytes, j)
 		blindingBytes := entry[48:80]
 		blinding := new(big.Int).SetBytes(blindingBytes)
 		expected := gen.Commit(value, blinding)
@@ -1141,9 +1179,8 @@ func verifyPedersenCoefficients(gen *pedersen.Generator, shareBytes []byte, vVec
 		if subtle.ConstantTimeCompare(expectedBytes, actualBytes) != 1 {
 			return false
 		}
-		checked++
 	}
-	return checked > 0
+	return true
 }
 
 // VerifyShare verifies a share against the verification vectors.
@@ -1198,50 +1235,10 @@ func VerifyShare(share *QTDShare, allVVectors [][][]byte, participantID int) err
 		return ErrShareVerification
 	}
 
-	verified := true
-	checked := 0
-	for j := 0; j < len(vVector) && j*4+4 <= len(share.S1ShareBytes); j++ {
-		entry := vVector[j]
-		// FIX: Require exactly 80 bytes (48-byte
-		// commitment + 32-byte random blinding). The previous legacy
-		// branch accepted 48..79 byte entries and derived the blinding
-		// deterministically from the share bytes via HMAC, which:
-		//   1. Created a circular dependency (blinding derived from share)
-		//   2. Allowed downgrade attacks (truncating 80-byte entries to
-		//      48 bytes forced verification down the insecure path)
-		// Now any entry shorter than 80 bytes fails verification.
-		if len(entry) != 80 {
-			verified = false
-			break
-		}
-
-		// Extract commitment (first 48 bytes) and blinding (next 32 bytes)
-		commitmentBytes := entry[:48]
-		commitment, cerr := pedersen.CommitmentFromBytes(commitmentBytes)
-		if cerr != nil {
-			verified = false
-			break
-		}
-
-		value := big.NewInt(int64(binary.LittleEndian.Uint32(share.S1ShareBytes[j*4 : j*4+4])))
-
-		// New format: commitment (48) + blinding (32) — random blinding
-		// generated by generateVerificationVector via pedersen.RandomBlinding()
-		blindingBytes := entry[48:80]
-		blinding := new(big.Int).SetBytes(blindingBytes)
-		expected := gen.Commit(value, blinding)
-
-		expectedBytes := expected.Bytes()
-		actualBytes := commitment.Bytes()
-
-		if subtle.ConstantTimeCompare(expectedBytes, actualBytes) != 1 {
-			verified = false
-			break
-		}
-		checked++
-	}
-
-	if !verified || checked == 0 {
+	// Audit run-2: verify the complete S1 share against the full-length
+	// verification vector; accepting a short vector left every later share
+	// word unauthenticated.
+	if !verifyPedersenCoefficients(gen, share.S1ShareBytes, vVector) {
 		return ErrShareVerification
 	}
 
@@ -1945,8 +1942,11 @@ func DecodeQTDShare(data []byte) (*QTDShare, error) {
 	if err != nil {
 		return nil, fmt.Errorf("QTDShare vCount: %w", err)
 	}
-	// L18-004 FIX: Limit vCount to prevent excessive allocation.
-	if vCount > 100 {
+	// L18-004 FIX: Limit vCount to prevent excessive allocation. Audit run-2:
+	// full-coverage vectors use one 80-byte commitment per 31-byte chunk (a
+	// Dilithium3 share is ~6 KB, i.e. <= 200 entries), so 512 is the new bound.
+	const maxQTDVectorEntries = 512
+	if vCount > maxQTDVectorEntries {
 		return nil, fmt.Errorf("QTDShare vCount too large: %d", vCount)
 	}
 	s.VVector = make([][]byte, vCount)
@@ -1970,7 +1970,7 @@ func DecodeQTDShare(data []byte) (*QTDShare, error) {
 		if err != nil {
 			return nil, fmt.Errorf("QTDShare vS2Count: %w", err)
 		}
-		if vS2Count > 100 {
+		if vS2Count > maxQTDVectorEntries {
 			return nil, fmt.Errorf("QTDShare vS2Count too large: %d", vS2Count)
 		}
 		s.VVectorS2 = make([][]byte, vS2Count)
@@ -1993,7 +1993,7 @@ func DecodeQTDShare(data []byte) (*QTDShare, error) {
 		if err != nil {
 			return nil, fmt.Errorf("QTDShare vT0Count: %w", err)
 		}
-		if vT0Count > 100 {
+		if vT0Count > maxQTDVectorEntries {
 			return nil, fmt.Errorf("QTDShare vT0Count too large: %d", vT0Count)
 		}
 		s.VVectorT0 = make([][]byte, vT0Count)

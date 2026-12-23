@@ -56,13 +56,10 @@ func snapDefect_chainWithTx(t *testing.T, s *Syncer, bs *block.BlockStore, count
 	return blocks
 }
 
-// TestSnapSkeletonDefect_PivotInstallKeepsStoredBlockBody pins the pivot
-// install fix: when the canonical pivot block was already persisted by the
-// concurrent block-sync path, completeSnapSync must NOT rewrite it with the
-// header-only pivot (which stripped the stored transactions and left
-// body-less canonical blocks in the store — the observed store pollution).
-// The state-root verification itself is covered elsewhere; here the block
-// validator is nil'd out so the test isolates the pivot-install branch.
+// TestSnapSkeletonDefect_PivotInstallKeepsStoredBlockBody: updated for the
+// 2026-12-17 fail-closed rule — without a block validator the snap session
+// must discard its imports and force full sync instead of advancing and
+// stripping the stored pivot block body.
 func TestSnapSkeletonDefect_PivotInstallKeepsStoredBlockBody(t *testing.T) {
 	s, bs, _ := r38p1_08_newSyncerWithStore(t)
 	blocks := snapDefect_chainWithTx(t, s, bs, 2)
@@ -81,26 +78,24 @@ func TestSnapSkeletonDefect_PivotInstallKeepsStoredBlockBody(t *testing.T) {
 	advanced := s.currentHeight
 	completed := s.snapSyncCompleted
 	s.mu.RUnlock()
-	if advanced != 2 {
-		t.Fatalf("currentHeight = %d, want 2 (snap advance)", advanced)
+	if advanced == 2 || completed {
+		t.Fatalf("snap advanced without a validator (currentHeight=%d completed=%v) — must fail closed", advanced, completed)
 	}
-	if !completed {
-		t.Fatal("snapSyncCompleted = false, want true")
+	if !s.IsFullSyncMode() {
+		t.Fatal("full sync mode must be forced when the validator is missing")
 	}
 	stored, err := bs.GetBlockByHeight(2)
 	if err != nil || stored == nil {
-		t.Fatalf("pivot block unreadable after snap: %v", err)
+		t.Fatalf("stored pivot block unreadable after abort: %v", err)
 	}
 	if len(stored.Transactions) != 1 {
-		t.Fatalf("pivot block body was stripped by the pivot install: %d transactions remain, want 1 — "+
-			"the header-only pivot must not overwrite a stored canonical block", len(stored.Transactions))
+		t.Fatalf("stored pivot block body was modified during abort: %d transactions remain, want 1", len(stored.Transactions))
 	}
 }
 
-// TestSnapSkeletonDefect_PivotInstallStillInstallsWhenAbsent proves the fix
-// did not break the original R62 path: with the pivot block NOT yet in the
-// store, completeSnapSync still installs the header-only pivot and advances
-// the tip (the next block's ParentHash lookup depends on it).
+// TestSnapSkeletonDefect_PivotInstallStillInstallsWhenAbsent: updated for the
+// 2026-12-17 fail-closed rule — a missing pivot block must NOT be recreated
+// from an unverified header when the validator is nil.
 func TestSnapSkeletonDefect_PivotInstallStillInstallsWhenAbsent(t *testing.T) {
 	s, bs, _ := r38p1_08_newSyncerWithStore(t)
 	blocks := snapDefect_chainWithTx(t, s, bs, 2)
@@ -123,15 +118,11 @@ func TestSnapSkeletonDefect_PivotInstallStillInstallsWhenAbsent(t *testing.T) {
 	s.mu.RLock()
 	advanced := s.currentHeight
 	s.mu.RUnlock()
-	if advanced != 2 {
-		t.Fatalf("currentHeight = %d, want 2 (pivot install)", advanced)
+	if advanced == 2 {
+		t.Fatalf("currentHeight = %d, want 0 (fail-closed abort)", advanced)
 	}
-	stored, err := bs.GetBlockByHeight(2)
-	if err != nil || stored == nil {
-		t.Fatalf("installed pivot block unreadable: %v", err)
-	}
-	if len(stored.Transactions) != 0 {
-		t.Fatalf("installed pivot should be the header-only carrier, got %d transactions", len(stored.Transactions))
+	if stored, err := bs.GetBlockByHeight(2); err == nil && stored != nil {
+		t.Fatal("an unverified pivot block must not be installed")
 	}
 }
 

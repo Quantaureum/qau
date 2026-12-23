@@ -124,12 +124,13 @@ type ExecutionContext struct {
 
 // ExecutionResult contains the result of contract execution.
 type ExecutionResult struct {
-	ReturnData []byte // Return data
-	GasUsed    uint64 // Gas consumed
-	GasRefund  uint64 // Gas refund
-	Logs       []*Log // Event logs
-	Err        error  // Execution error (nil = success)
-	Reverted   bool   // Was execution reverted
+	ReturnData   []byte // Return data
+	GasUsed      uint64 // Gas consumed after refunds (top-level result)
+	GasUsedGross uint64 // Gross gas consumed before EIP-3529 refunds (set by the refund-fix path)
+	GasRefund    uint64 // Gas refund
+	Logs         []*Log // Event logs
+	Err          error  // Execution error (nil = success)
+	Reverted     bool   // Was execution reverted
 }
 
 // StateDB interface for state access during execution.
@@ -184,6 +185,18 @@ type QVM interface {
 // audit-fix R2-L1: maximum entries in jump destination cache to prevent unbounded growth.
 const maxJumpDestCacheSize = 4096
 
+// Audit run-2: also bound the estimated retained bytes of the jump destination
+// cache. The entry cap alone allowed 4096 distinct 48 KB JUMPDEST-heavy codes
+// to pin multi-GB of map memory on every node.
+const maxJumpDestCacheBytes = 32 << 20
+
+// jumpDestEntryCost estimates the retained memory for one cached code's
+// destination map. It is deliberately conservative (the measured cost of a
+// 24 KB all-JUMPDEST map was ~590 KB; destCount*64 is ~1.5 MB for the same).
+func jumpDestEntryCost(codeLen, destCount int) int64 {
+	return int64(codeLen) + int64(destCount)*64 + 64
+}
+
 // Interpreter executes QVM bytecode.
 type Interpreter struct {
 	gasTable *GasTable
@@ -194,10 +207,13 @@ type Interpreter struct {
 	// audit-fix R3-M1: mutex protects jumpDestCache and jumpDestOrder from
 	// concurrent access when multiple goroutines call Execute().
 	cacheMu sync.Mutex
-	// Jump destination analysis cache (bounded)
+	// Jump destination analysis cache (bounded by entry count and bytes)
 	jumpDestCache map[Hash]map[uint64]bool
 	// audit-fix R2-L1: track insertion order for simple eviction
 	jumpDestOrder []Hash
+	// Audit run-2: estimated bytes retained by jumpDestCache and per-entry cost.
+	jumpDestBytes int64
+	jumpDestSizes map[Hash]int64
 
 	// R37-INFO FIX (2026-07-31): ecdsaAuthEnabled gates the AUTH/AUTHCALL
 	// EIP-7702 authorization path, which verifies a secp256k1 ECDSA
@@ -224,6 +240,11 @@ type Interpreter struct {
 	// directly and expect "unknown opcodes allowed" should call
 	// SetDevnetValidation(true) explicitly.
 	devnetValidation bool
+
+	// refundFixActivationHeight gates the GHSA-qxc5 SSTORE refund accounting
+	// fix. Zero leaves the historical behavior unchanged so replaying blocks
+	// below the activation height reproduces the original gas accounting.
+	refundFixActivationHeight uint64
 }
 
 // NewInterpreter creates a new QVM interpreter.
@@ -233,6 +254,7 @@ func NewInterpreter() *Interpreter {
 		precompiled:   precompiled.NewRegistry(),
 		jumpDestCache: make(map[Hash]map[uint64]bool),
 		jumpDestOrder: make([]Hash, 0, maxJumpDestCacheSize),
+		jumpDestSizes: make(map[Hash]int64),
 	}
 }
 
@@ -253,6 +275,26 @@ func NewInterpreter() *Interpreter {
 // supported (and is a sign of a wiring bug rather than a real use case).
 func (i *Interpreter) SetDevnetValidation(devnet bool) {
 	i.devnetValidation = devnet
+}
+
+// SetRefundFixActivationHeight sets the first block height at which the
+// transaction-level SSTORE refund fix is active. Height 0 disables the fix
+// (historical replay behavior).
+func (i *Interpreter) SetRefundFixActivationHeight(height uint64) {
+	i.refundFixActivationHeight = height
+}
+
+// refundFixActive reports whether the refund fix is active for ctx. Sub-calls
+// inherit the top-level frame's decision so an entire transaction executes
+// under one accounting regime.
+func (i *Interpreter) refundFixActive(ctx *ExecutionContext) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.ParentEnv != nil {
+		return ctx.ParentEnv.refundFix
+	}
+	return i.refundFixActivationHeight > 0 && ctx.BlockNumber >= i.refundFixActivationHeight
 }
 
 // EnableECDSAAuth enables the secp256k1 ECDSA AUTH authorization path.
@@ -290,6 +332,14 @@ func (i *Interpreter) Execute(ctx *ExecutionContext, stateDB StateDB) *Execution
 		// For top-level tx execution, ctx.ParentEnv is nil (correct — chain starts here).
 		// For sub-call execution, ctx.ParentEnv points to the calling environment.
 		parentEnv: ctx.ParentEnv,
+		refundFix: i.refundFixActive(ctx),
+	}
+	if env.refundFix {
+		if ctx.ParentEnv != nil && ctx.ParentEnv.txRefund != nil {
+			env.txRefund = ctx.ParentEnv.txRefund
+		} else {
+			env.txRefund = newTxRefundTracker()
+		}
 	}
 
 	// FIX: EIP-1153 transient storage is per-transaction, shared across all calls.
@@ -357,8 +407,19 @@ func (i *Interpreter) Execute(ctx *ExecutionContext, stateDB StateDB) *Execution
 		}
 	}
 
+	var refundSnapshot txRefundSnapshot
+	if env.txRefund != nil {
+		refundSnapshot = env.txRefund.snapshot()
+	}
+
 	// Execute bytecode
 	result := i.run(env)
+
+	// A failed or reverted frame's SSTORE refunds do not survive: roll the
+	// shared transaction refund tracker back to the frame entry state.
+	if env.txRefund != nil && (result.Err != nil || result.Reverted) {
+		env.txRefund.restore(refundSnapshot)
+	}
 
 	if env.tracer != nil {
 		env.tracer.CaptureEnd(result.ReturnData, result.GasUsed, result.Err)
@@ -549,26 +610,41 @@ func (i *Interpreter) analyzeJumpDests(code []byte) map[uint64]bool {
 		}
 	}
 
-	// Evict oldest entries if cache is full
-	if len(i.jumpDestCache) >= maxJumpDestCacheSize {
-		// Remove oldest quarter of entries
-		evictCount := maxJumpDestCacheSize / 4
-		if evictCount > len(i.jumpDestOrder) {
-			evictCount = len(i.jumpDestOrder)
+	if i.jumpDestCache == nil {
+		i.jumpDestCache = make(map[Hash]map[uint64]bool)
+	}
+	if i.jumpDestSizes == nil {
+		i.jumpDestSizes = make(map[Hash]int64)
+	}
+	entryBytes := jumpDestEntryCost(len(code), len(dests))
+	// A single oversized entry is returned to the caller but never cached.
+	if entryBytes > maxJumpDestCacheBytes {
+		return dests
+	}
+	// Evict oldest entries until both the entry-count and byte budgets fit.
+	for len(i.jumpDestCache) > 0 && (len(i.jumpDestCache) >= maxJumpDestCacheSize || i.jumpDestBytes+entryBytes > maxJumpDestCacheBytes) {
+		if len(i.jumpDestOrder) == 0 {
+			break
 		}
-		// MED-1 FIX: Copy slice before iteration to prevent race condition
-		// If another goroutine accesses jumpDestOrder during the delete loop,
-		// it might see partial/modified state. Copy first, then modify atomically.
-		toEvict := make([]Hash, evictCount)
-		copy(toEvict, i.jumpDestOrder[:evictCount])
-		for _, h := range toEvict {
-			delete(i.jumpDestCache, h)
+		h := i.jumpDestOrder[0]
+		i.jumpDestOrder = i.jumpDestOrder[1:]
+		if _, ok := i.jumpDestCache[h]; !ok {
+			continue
 		}
-		i.jumpDestOrder = i.jumpDestOrder[evictCount:]
+		delete(i.jumpDestCache, h)
+		if size, ok := i.jumpDestSizes[h]; ok {
+			i.jumpDestBytes -= size
+			if i.jumpDestBytes < 0 {
+				i.jumpDestBytes = 0
+			}
+			delete(i.jumpDestSizes, h)
+		}
 	}
 
-	// Insert into cache and track insertion order
+	// Insert into cache and track insertion order / size
 	i.jumpDestCache[codeHash] = dests
+	i.jumpDestSizes[codeHash] = entryBytes
+	i.jumpDestBytes += entryBytes
 	i.jumpDestOrder = append(i.jumpDestOrder, codeHash)
 
 	return dests

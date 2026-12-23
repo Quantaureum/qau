@@ -137,6 +137,14 @@ type BlockProducer struct {
 	// Protected by bp.mu.
 	epochCensus map[uint64][]byte
 
+	// R118-CENSUS-BOUNDARY (2026-12-21): epochs whose boundary processing
+	// (finality update, reward settlement, census collection) has already
+	// run on this producer. The produce-loop trigger and the attest-path
+	// trigger share this set so an epoch is processed at most once.
+	// Protected by epochBoundaryMu.
+	epochBoundaryMu   sync.Mutex
+	epochBoundaryDone map[uint64]bool
+
 	// FIX [HIGH]: fallbackEnabled controls whether this node
 	// may produce blocks as a fallback when the elected proposer is inactive.
 	//
@@ -1010,6 +1018,25 @@ func (bp *BlockProducer) initValidatorSet() {
 			bp.node.config.WeightedConsensusCutoverEpoch)
 	}
 
+	// R118-ETH-LIVENESS (2026-12-21): epoch-gated inactivity exclusion from
+	// proposer election (Ethereum inactivity-leak analog). The gate reads
+	// the canonical epoch-boundary attestation censuses through the node's
+	// block store; the ElectionVerifier shares this QPOS instance, so one
+	// wiring covers producer, validator and census paths.
+	if bp.node.config.ProposerLivenessActivationEpoch > 0 {
+		qpos.SetProposerLivenessActivation(bp.node.config.ProposerLivenessActivationEpoch)
+		if bp.node.blockStore != nil {
+			resolver := newProposerLivenessResolver(bp.node.blockStore)
+			bp.node.livenessResolver.Store(resolver)
+			qpos.SetAttestationLivenessProvider(resolver.AttestedAddresses)
+		} else {
+			bpLog.Warn("R118 proposer liveness exclusion armed WITHOUT an evidence resolver (blockStore nil) — gate will fail open")
+		}
+		bpLog.Info("R118 proposer liveness exclusion armed: activationEpoch=%d window=%d lag=%d",
+			bp.node.config.ProposerLivenessActivationEpoch,
+			consensus.ProposerInactivityWindowEpochs, consensus.ProposerInactivityEvidenceLag)
+	}
+
 	// VDF seed hardening (stage-2): activation-gated from node config.
 	// The ElectionVerifier shares this QPOS instance, so a single setter
 	// covers every consumer of the shuffle seed.
@@ -1105,18 +1132,44 @@ func (bp *BlockProducer) Start() error {
 	return nil
 }
 
-// Stop stops the block producer
+// Stop stops the block producer.
+//
+// R114 (2026-12-20, mainnet postmortem): cancel() and wg.Wait() must NEVER
+// wait for bp.mu. The produceLoop goroutines (tryAttest, buildBlock, epoch
+// boundaries, ...) take bp.mu while running and can block until the context
+// is canceled, so any code path that needs bp.mu before canceling is an
+// AB-BA deadlock (worker holds bp.mu waiting for ctx, Stop waits for bp.mu).
+// context.CancelFunc is idempotent and safe without the lock; wg.Wait runs
+// outside the lock for the same reason. Stop on a never-started producer is
+// a no-op (nil cancel guard, empty wait group).
 func (bp *BlockProducer) Stop() {
-	bp.mu.Lock()
-	defer bp.mu.Unlock()
-
-	if !bp.running {
-		return
+	if bp.cancel != nil {
+		bp.cancel()
 	}
-
-	bp.cancel()
-	bp.wg.Wait()
+	bp.mu.Lock()
 	bp.running = false
+	bp.mu.Unlock()
+
+	bp.wg.Wait()
+}
+
+// StopAsync cancels the producer without waiting for produceLoop to exit.
+//
+// R114 (2026-12-20, mainnet postmortem): cleanupPartialInit() runs from
+// Start()'s failure/panic defer while n.mu is still held. produceLoop's
+// commit path needs n.mu to publish block state, so a synchronous Stop()
+// there deadlocks the whole startup — observed on mainnet when a bolt
+// freelist panic propagated out of Start(): Stop waited on produceLoop,
+// produceLoop waited on n.mu, Start() never returned and n.mu was never
+// released. The failure path is tearing the process down anyway, so cancel
+// and move on; the goroutine exits on its own once the context is canceled.
+func (bp *BlockProducer) StopAsync() {
+	if bp.cancel != nil {
+		bp.cancel()
+	}
+	bp.mu.Lock()
+	bp.running = false
+	bp.mu.Unlock()
 }
 
 // GetCurrentSlot returns the current slot number based on time
@@ -1235,6 +1288,12 @@ func (bp *BlockProducer) produceLoop() {
 				bp.node.tdilithium3V1EarlyCeremonyTick(nextSlot)
 			}
 
+			// R118-CENSUS-BOUNDARY (2026-12-21): make sure the previous
+			// epoch's boundary (census collection, finality, rewards) ran
+			// before a boundary block is built on this tick. The attest
+			// path only reaches it when the epoch's last slot had a block.
+			bp.ensureEpochBoundaryProcessed(nextSlot)
+
 			bp.tryProduceBlock(nextSlot)
 
 			// P1-2/P1-3/P1-6/P1-8: Drive the Three Chambers lifecycle on each slot tick.
@@ -1284,7 +1343,14 @@ func (bp *BlockProducer) produceLoop() {
 					if v1OfflineArmed {
 						groupKey = nil
 					}
-					if len(groupKey) > 0 || v1OwnsActivation || v1OfflineArmed {
+					// R122-DKG-NOISE (2026-12-21): do not drive the distributed
+					// DKG runner on every slot when the offline ceremony is
+					// armed but this node holds no local share artifacts — the
+					// runner deterministically fails ("no candidate share is
+					// installed"), leaving the chamber in DKGRunning exactly as
+					// before while logging a WARN every ~12s.
+					offlineSharesReady := !v1OfflineArmed || (bp.node != nil && bp.node.offlineTDilithium3LocalSharesAvailable())
+					if len(groupKey) > 0 || v1OwnsActivation || (v1OfflineArmed && offlineSharesReady) {
 						completed := coordinator.CompleteDKGViaDistributedRunner(bp.qpos.GetCurrentEpoch())
 						if !completed && len(groupKey) > 0 && bp.node.config.NetworkID != MainnetNetworkID && !bp.node.config.TSSDistributedDKG {
 							completed = coordinator.TriggerDKG(groupKey)
@@ -1624,6 +1690,132 @@ func (bp *BlockProducer) waitForPreviousSlotBlock(slot uint64) {
 		slot, previousSlotBlockGrace, start)
 }
 
+// R118-SLOT-WAIT (2026-12-21): slot-boundary readiness wait.
+//
+// The slot clock gives the designated proposer one 12s slot. Three
+// conditions used to make tryProduceBlock return immediately at the slot
+// boundary even though each clears within a few hundred milliseconds in
+// normal operation:
+//
+//   - IsSyncing() momentarily true because a peer announced the previous
+//     slot's block and the syncer has not finished importing it yet;
+//   - peers connected but the first peer status has not been processed yet
+//     (R116-PEERSTATUS-GATE — must keep blocking so the stale-tip guard can
+//     work, but waiting beats skipping the slot);
+//   - highestKnown briefly above the local tip (the stale-tip condition).
+//
+// waitForSlotReadiness polls those transients for up to slotReadinessWait.
+// It never overrides a real sync: when the height gap exceeds
+// slotReadinessMaxGap it gives up at once so the node can keep syncing.
+const (
+	// slotReadinessWait bounds the wait at the slot boundary, leaving ample
+	// time inside the 12s slot to build and broadcast the block.
+	slotReadinessWait = 3 * time.Second
+	// slotReadinessPoll is the poll interval of the readiness wait.
+	slotReadinessPoll = 150 * time.Millisecond
+	// slotReadinessMaxGap is the largest height gap (peer height minus
+	// local tip) still treated as a transient catch-up worth waiting for.
+	slotReadinessMaxGap = 4
+)
+
+// slotReadinessState is the narrow view of the node the slot-boundary
+// readiness decision depends on. Pure data so the decision is unit-testable.
+type slotReadinessState struct {
+	hasSyncer       bool
+	syncing         bool
+	peers           int
+	peerStatusKnown bool
+	highestKnown    uint64
+	tipHeight       uint64
+}
+
+// slotReadinessBlocker returns a human-readable reason why production should
+// wait ("" = ready to proceed). hopeless is true when the state is a real
+// sync rather than a transient: waiting cannot clear it within the slot.
+func slotReadinessBlocker(st slotReadinessState) (blocker string, hopeless bool) {
+	if !st.hasSyncer {
+		return "", false
+	}
+	if st.highestKnown > st.tipHeight {
+		gap := st.highestKnown - st.tipHeight
+		if gap > slotReadinessMaxGap {
+			return fmt.Sprintf("real sync behind (gap=%d > %d)", gap, slotReadinessMaxGap), true
+		}
+		if st.syncing {
+			return fmt.Sprintf("transient syncing (gap=%d)", gap), false
+		}
+		return fmt.Sprintf("peer has newer block (tip=%d highestKnown=%d)", st.tipHeight, st.highestKnown), false
+	}
+	if st.syncing {
+		return "transient syncing", false
+	}
+	if st.peers > 0 && !st.peerStatusKnown {
+		return "peers connected but no peer status yet", false
+	}
+	return "", false
+}
+
+// waitForSlotReadiness waits, bounded by slotReadinessWait, for a transient
+// slot-boundary blocker to clear. Returns true when production may proceed
+// and false when the slot should be skipped.
+func (bp *BlockProducer) waitForSlotReadiness(slot uint64) bool {
+	if bp.node == nil || bp.node.syncer == nil {
+		return true
+	}
+	read := func() slotReadinessState {
+		st := slotReadinessState{
+			hasSyncer:       true,
+			syncing:         bp.node.syncer.IsSyncing(),
+			peerStatusKnown: bp.node.syncer.PeerStatusReceived(),
+			highestKnown:    bp.node.syncer.Status().HighestBlock,
+		}
+		if bp.node.p2pHost != nil {
+			st.peers = bp.node.p2pHost.PeerCount()
+		}
+		bp.node.mu.Lock()
+		if bp.node.currentBlock != nil && bp.node.currentBlock.Header != nil {
+			st.tipHeight = bp.node.currentBlock.Header.Height
+		}
+		bp.node.mu.Unlock()
+		return st
+	}
+
+	st := read()
+	blocker, hopeless := slotReadinessBlocker(st)
+	if blocker == "" {
+		return true
+	}
+	if hopeless {
+		bpLog.Info("tryProduceBlock: slot=%d, %s — skipping", slot, blocker)
+		return false
+	}
+
+	bpLog.Info("R118-SLOT-WAIT: slot=%d not ready at slot boundary (%s), waiting up to %s",
+		slot, blocker, slotReadinessWait)
+	deadline := time.Now().Add(slotReadinessWait)
+	for time.Now().Before(deadline) {
+		select {
+		case <-bp.ctx.Done():
+			return false
+		case <-time.After(slotReadinessPoll):
+		}
+		st = read()
+		blocker, hopeless = slotReadinessBlocker(st)
+		if blocker == "" {
+			bpLog.Info("R118-SLOT-WAIT: slot=%d ready after wait (tip=%d highestKnown=%d syncing=%v)",
+				slot, st.tipHeight, st.highestKnown, st.syncing)
+			return true
+		}
+		if hopeless {
+			bpLog.Info("R118-SLOT-WAIT: slot=%d aborted wait (%s)", slot, blocker)
+			return false
+		}
+	}
+	bpLog.Info("R118-SLOT-WAIT: slot=%d still not ready after %s (%s), skipping",
+		slot, slotReadinessWait, blocker)
+	return false
+}
+
 func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 	select {
 	case <-bp.ctx.Done():
@@ -1641,9 +1833,10 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 		}(),
 		bp.node.currentBlock != nil)
 
-	if bp.node.syncer != nil && bp.node.syncer.IsSyncing() {
-		return
-	}
+	// R118-SLOT-WAIT (2026-12-21): the transient IsSyncing() early return that
+	// sat here cost the slot whenever the previous slot's block was still
+	// being imported. It is now part of the bounded waitForSlotReadiness
+	// below (after the state-trust / state-ready / no-peer guards).
 
 	// R87-STATE-TRUST (2026-08-29): refuse to produce from state we know (or
 	// strongly suspect) has diverged from the network. Following the chain stays
@@ -1683,7 +1876,31 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 				}())
 			return
 		}
+		// R116-MAINNET-NO-PEERS (2026-12-21): never fall through to
+		// single-node production on mainnet. Producing on a stale tip while
+		// peers are unreachable forks the network: a validator that keeps
+		// producing while peerless can build a long private orphan branch and
+		// repeatedly propose forked blocks. Stay silent (fail-closed) instead.
+		if bp.node != nil && bp.node.config != nil && bp.node.config.NetworkID == MainnetNetworkID {
+			bpLog.Info("tryProduceBlock: slot=%d, no peers on mainnet after 5m grace — not producing (fail-closed)", slot)
+			return
+		}
 		bpLog.Warn("tryProduceBlock: no peers after 5m grace period, producing block anyway (single-node mode)")
+	}
+
+	// R118-SLOT-WAIT (2026-12-21): a slot-boundary transient must not cost
+	// the slot. Previously tryProduceBlock returned IMMEDIATELY when
+	// IsSyncing() was momentarily true (the previous slot's block had just
+	// been announced but not yet imported), when the first peer status had
+	// not arrived yet (R116-PEERSTATUS-GATE), or when highestKnown briefly
+	// exceeded the local tip (stale-tip guard). On mainnet this skipped ~13%
+	// of the slots assigned to LIVE validators, so a 12s slot clock produced
+	// a ~19s block cadence — the same class of loss as a dead validator
+	// seat. The wait is bounded to a fraction of the slot; a node still not
+	// ready at the deadline skips the slot exactly as before, and a real
+	// sync (gap larger than slotReadinessMaxGap) is never waited for.
+	if !bp.waitForSlotReadiness(slot) {
+		return
 	}
 
 	// R86-SLOT-RACE (2026-08-28): give the previous slot's block a moment to
@@ -1959,6 +2176,7 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 				newBlock.Header.Height, err))
 			return
 		}
+		applyEpochStakePenalties(bp.qpos, buildState.stakePenalties)
 	}
 
 	// Replace live state with our built state (and sync syncer's reference)
@@ -2215,12 +2433,54 @@ func (bp *BlockProducer) tryAttest(slot uint64) {
 }
 
 // processEpochBoundary handles epoch transition logic
+// claimEpochBoundary reserves the boundary processing of `epoch` for this
+// producer. Returns false when the epoch was already processed.
+//
+// R118-CENSUS-BOUNDARY (2026-12-21): processEpochBoundary used to be reachable
+// only from tryAttest, i.e. only after a canonical block for the epoch's LAST
+// slot was imported AND attested. Whenever that slot produced no block (a
+// missed slot), no node processed the epoch boundary: the next boundary block
+// embedded the empty census frame, the epoch settled zero rewards, and the
+// R118 liveness gate saw an empty census. Two triggers now exist (the attest
+// path at the last slot and ensureEpochBoundaryProcessed at the first tick of
+// the new epoch); this claim keeps them mutually exclusive.
+func (bp *BlockProducer) claimEpochBoundary(epoch uint64) bool {
+	bp.epochBoundaryMu.Lock()
+	defer bp.epochBoundaryMu.Unlock()
+	if bp.epochBoundaryDone[epoch] {
+		return false
+	}
+	if bp.epochBoundaryDone == nil {
+		bp.epochBoundaryDone = make(map[uint64]bool)
+	}
+	bp.epochBoundaryDone[epoch] = true
+	return true
+}
+
+// ensureEpochBoundaryProcessed runs the just-completed epoch's boundary
+// processing at the first tick of the new epoch when the attest path has not
+// already done so. Called from produceLoop BEFORE tryProduceBlock so the
+// boundary block (slot % SlotsPerEpoch == 0) built on this tick finds the
+// previous epoch's census cached even if the previous epoch's last slot had
+// no block.
+func (bp *BlockProducer) ensureEpochBoundaryProcessed(nextSlot uint64) {
+	if bp.qpos == nil || nextSlot == 0 || nextSlot%consensus.SlotsPerEpoch != 0 {
+		return
+	}
+	bp.processEpochBoundary(nextSlot - 1)
+}
+
 func (bp *BlockProducer) processEpochBoundary(slot uint64) {
 	if bp.qpos == nil {
 		return
 	}
 
 	epoch := consensus.SlotToEpoch(slot)
+	// R118-CENSUS-BOUNDARY: boundary processing runs at most once per epoch
+	// per node (see claimEpochBoundary).
+	if !bp.claimEpochBoundary(epoch) {
+		return
+	}
 	nodeName := bp.node.config.Name
 
 	// Check and update finality
@@ -2977,8 +3237,9 @@ func (bp *BlockProducer) waitForFallback(slot uint64) bool {
 // Inspired by go-ethereum's miner.environment — separates block building
 // from the live chain state to prevent races.
 type blockBuildState struct {
-	stateDB     *state.StateDB
-	parentBlock *encoding.Block
+	stateDB        *state.StateDB
+	parentBlock    *encoding.Block
+	stakePenalties []epochStakeDebit
 }
 
 // buildBlock builds a complete block WITHOUT holding n.mu or modifying n.currentBlock.
@@ -3103,6 +3364,16 @@ func (bp *BlockProducer) buildBlock(
 		// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation
 		// height as sync/validation paths.
 		executor.SetUnstakeLedgerActivationHeight(bp.node.unstakeWithdrawActivationHeight())
+		// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as
+		// sync/validation and node replay.
+		executor.SetQVMRefundFixActivationHeight(bp.node.config.QVMRefundFixActivationHeight)
+		// R123-GHSA-m3h2: block withdraw-unstake claims from permanently
+		// slashed accounts (slashing only reduces in-memory validator stake).
+		if bp.qpos != nil {
+			executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
+				return bp.qpos.IsPermanentlySlashedAddress(addr)
+			})
+		}
 
 		blockHashes := make(map[uint64]types.Hash)
 		if bp.node.blockStore != nil {
@@ -3245,10 +3516,16 @@ func (bp *BlockProducer) buildBlock(
 			// validators. If this epoch was already paid on durable state (e.g.
 			// a retried build), skip the credits but STILL embed the census below
 			// so the header remains path-independent.
+			strictCensus := consensus.EpochRewardsCensusPresenceActive(epoch)
 			rewardsAlreadyApplied := stateDB.EpochRewardApplied(prevEpoch)
 			bp.mu.Lock()
 			epochCensusBytes = append([]byte(nil), bp.epochCensus[prevEpoch]...)
 			bp.mu.Unlock()
+			if strictCensus && len(epochCensusBytes) == 0 {
+				bpLog.Error("Epoch %d boundary census missing under strict census activation — refusing to produce block %d",
+					prevEpoch, newHeight)
+				return nil
+			}
 			// R57-EPH-REWARD-FIX (2026-08-09): Ethereum-aligned determinism fix.
 			// Compute epoch rewards EXCLUSIVELY from the on-chain census cached
 			// by processEpochBoundary (CNS-EPH-001) and embedded in the header
@@ -3261,6 +3538,11 @@ func (bp *BlockProducer) buildBlock(
 			var rewards *consensus.EpochRewards
 			if len(epochCensusBytes) > 0 {
 				if atts, prop, err := consensus.DeserializeAttestationCensus(epochCensusBytes); err == nil {
+					if strictCensus && len(atts) == 0 {
+						bpLog.Error("Epoch %d boundary census is empty under strict census activation — refusing to produce block %d",
+							prevEpoch, newHeight)
+						return nil
+					}
 					// GHSA-vgrq-2x72-7m5h (QNT-01): the proposer must settle
 					// its own boundary block from a census the whole network
 					// will verify. If the cached census fails the settlement
@@ -3271,6 +3553,11 @@ func (bp *BlockProducer) buildBlock(
 					// frame → zero rewards), so the block stays consistent.
 					// Fail-closed: an unverifiable census never pays.
 					if err := bp.qpos.VerifyAttestationCensus(prevEpoch, atts, prop); err != nil {
+						if strictCensus {
+							bpLog.Error("Epoch %d census failed self-verification under strict census activation — refusing to produce block %d: %v",
+								prevEpoch, newHeight, err)
+							return nil
+						}
 						bpLog.Error("Epoch %d census failed self-verification — embedding no census and applying zero rewards: %v",
 							prevEpoch, err)
 						epochCensusBytes = nil
@@ -3278,14 +3565,21 @@ func (bp *BlockProducer) buildBlock(
 						rewards = bp.qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
 					}
 				} else {
+					if strictCensus {
+						bpLog.Error("Epoch %d census failed to deserialize under strict census activation — refusing to produce block %d: %v",
+							prevEpoch, newHeight, err)
+						return nil
+					}
 					bpLog.Warn("Failed to deserialize epoch %d census for reward computation: %v (applying zero rewards)",
 						prevEpoch, err)
 				}
 			}
-			if rewards != nil && rewards.TotalRewards.Sign() > 0 && !rewardsAlreadyApplied {
+			if rewards != nil && (strictCensus || rewards.TotalRewards.Sign() > 0) && !rewardsAlreadyApplied {
 				validators := bp.qpos.GetValidatorSet()
 				if validators != nil {
 					vList := epochRewardTargets(validators.Validators(), prevEpoch)
+					penaltySettlement := newEpochPenaltySettlement(bp.qpos, stateDB, strictCensus,
+						consensus.EpochPenaltyStateAtomicityActive(epoch))
 					if r87Diag() {
 						addrs := make([]string, 0, len(vList))
 						for i, v := range vList {
@@ -3318,12 +3612,7 @@ func (bp *BlockProducer) buildBlock(
 					for idx, penalty := range rewards.Penalties {
 						if penalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
 							addr := vList[idx].Address
-							balance := stateDB.GetBalance(addr)
-							newBal := new(big.Int).Sub(balance, penalty)
-							if newBal.Sign() < 0 {
-								newBal = big.NewInt(0)
-							}
-							stateDB.SetBalance(addr, newBal)
+							penaltySettlement.apply(addr, penalty)
 							bpLog.Info("Epoch %d: Applied %s qau-wei inactivity penalty to validator %x",
 								prevEpoch, penalty.String(), addr[:8])
 						}
@@ -3331,15 +3620,13 @@ func (bp *BlockProducer) buildBlock(
 					for idx, slashPenalty := range rewards.SlashingPenalties {
 						if slashPenalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
 							addr := vList[idx].Address
-							balance := stateDB.GetBalance(addr)
-							newBal := new(big.Int).Sub(balance, slashPenalty)
-							if newBal.Sign() < 0 {
-								newBal = big.NewInt(0)
-							}
-							stateDB.SetBalance(addr, newBal)
+							penaltySettlement.apply(addr, slashPenalty)
 							bpLog.Info("Epoch %d: Applied %s qau-wei slashing penalty to validator %x",
 								prevEpoch, slashPenalty.String(), addr[:8])
 						}
+					}
+					if buildState != nil {
+						buildState.stakePenalties = penaltySettlement.deferred()
 					}
 				}
 				// FIXED: Moved bpLog.Info INSIDE the `if rewards != nil && ...` block.
@@ -3479,7 +3766,7 @@ func (bp *BlockProducer) buildBlock(
 	var vrfValue types.Hash
 	if bp.validatorKey != nil {
 		vrfSeed := parentHash
-		proof, output, err := consensus.GenerateVRF(bp.validatorKey, vrfSeed)
+		proof, output, err := consensus.GenerateVRFAtEpoch(bp.validatorKey, vrfSeed, epoch)
 		if err != nil {
 			bpLog.Warn("Failed to generate VRF for block %d: %v (VRF fields will be empty)", newHeight, err)
 		} else {
@@ -3569,16 +3856,39 @@ func (bp *BlockProducer) buildBlock(
 	}
 
 	// --- Sign block ---
+	// R131 + audit run-2 (session-key-block-signing-gap): resolve the epoch's
+	// effective signing key up front. A revoked identity fails closed before
+	// any signing path, and an active session key is used for the block header
+	// (bypassing the base-key TSS/group paths) so the base identity key never
+	// authorizes proposals after rotation.
+	signingKey, keyErr := bp.blockSigningKey(epoch)
+	if keyErr != nil {
+		bpLog.Error("Refusing to sign block %d: signing key unavailable: %v", newHeight, keyErr)
+		return nil
+	}
+	usingSessionKey := signingKey != nil && bp.qpos != nil && bp.sessionKey != nil && signingKey == bp.sessionKey
+
 	// TSS-R3-B-1 P1: when both proposal feature layers are open (env opt-in +
-	// activation epoch), the header is signed by the Dilithium3 v1 four-signer
-	// proposal session over the canonical TSS binding; on success the group
-	// signature is the header signature and the legacy paths below are skipped.
-	// A closed gate or a failed session returns nil, and every legacy path
-	// below runs byte-for-byte unchanged (the individual fallback preserved).
-	// Try TSS threshold signing first (for QTD integration). If TSS is not available
-	// or fails (e.g., insufficient participants for multi-node coordination), fall back
-	// to individual Dilithium3 signing. The block validator handles both signature types.
-	if v1GroupSig := bp.node.tdilithium3V1ProposalHeaderSignature(newBlock.Header); len(v1GroupSig) > 0 {
+	// activation epoch) and no session key is active, the header is signed by
+	// the Dilithium3 v1 four-signer proposal session over the canonical TSS
+	// binding; on success the group signature is the header signature and the
+	// legacy paths below are skipped. A closed gate or a failed session returns
+	// nil, and every legacy path below runs unchanged (individual fallback
+	// preserved). Try TSS threshold signing first (for QTD integration). If TSS
+	// is not available or fails, fall back to individual Dilithium3 signing.
+	// The block validator handles both signature types.
+	if usingSessionKey {
+		signingData := bp.computeSigningData(newBlock.Header)
+		if signingData == nil {
+			return nil
+		}
+		sig, err := signingKey.Sign(signingData)
+		if err != nil {
+			bpLog.Error("Failed to sign block %d with session key: %v", newHeight, err)
+			return nil
+		}
+		newBlock.Header.Signature = sig
+	} else if v1GroupSig := bp.node.tdilithium3V1ProposalHeaderSignature(newBlock.Header); len(v1GroupSig) > 0 {
 		newBlock.Header.Signature = v1GroupSig
 	} else if bp.qpos != nil && bp.qpos.HasThresholdSigner() {
 		signingData := bp.computeSigningData(newBlock.Header)
@@ -3635,9 +3945,11 @@ func (bp *BlockProducer) buildBlock(
 							bpLog.Debug("TSS signing failed for block %d, falling back to individual Dilithium3: %v", newHeight, err)
 						}
 					}
-					// Fall back to individual Dilithium3 signing
-					if bp.validatorKey != nil {
-						sig, err = bp.validatorKey.Sign(signingData)
+					// Fall back to individual Dilithium3 signing (legacy: a
+					// producer with no individual key still leaves the header
+					// unsigned, matching pre-session-key behavior).
+					if signingKey != nil {
+						sig, err = signingKey.Sign(signingData)
 						if err != nil {
 							bpLog.Error("Failed to sign block %d with individual key: %v", newHeight, err)
 							return nil
@@ -3647,8 +3959,8 @@ func (bp *BlockProducer) buildBlock(
 				newBlock.Header.Signature = sig
 			} else {
 				bpLog.Warn("Could not determine elected proposer for TSS signing block %d, using individual Dilithium3", newHeight)
-				if bp.validatorKey != nil {
-					sig, err := bp.validatorKey.Sign(signingData)
+				if signingKey != nil {
+					sig, err := signingKey.Sign(signingData)
 					if err != nil {
 						bpLog.Error("Failed to sign block %d with individual key: %v", newHeight, err)
 						return nil
@@ -3657,10 +3969,10 @@ func (bp *BlockProducer) buildBlock(
 				}
 			}
 		}
-	} else if bp.validatorKey != nil {
+	} else if signingKey != nil {
 		signingData := bp.computeSigningData(newBlock.Header)
 		if signingData != nil {
-			sig, err := bp.validatorKey.Sign(signingData)
+			sig, err := signingKey.Sign(signingData)
 			if err != nil {
 				bpLog.Error("Failed to sign block %d: %v", newHeight, err)
 				return nil
@@ -4340,6 +4652,7 @@ func (bp *BlockProducer) produceBlock(slot uint64) {
 				newBlock.Header.Height, err))
 			return
 		}
+		applyEpochStakePenalties(bp.qpos, buildState.stakePenalties)
 	}
 
 	if stateCopy != nil {

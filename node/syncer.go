@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/big"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -255,10 +254,18 @@ type Syncer struct {
 	snapTargetHeader *encoding.BlockHeader
 	snapAccounts     map[types.Address][]byte
 	snapAccountCh    chan struct{}
+	// Audit run-2: cumulative bytes buffered in snapAccounts for the current
+	// account phase, bounded independently of the entry-count cap.
+	snapAccountBytes uint64
 	// AUDIT H-11: accounts for which the storage phase actually issued a
 	// request (derived from the imported account snapshot). Snap storage
 	// responses for any other account are unsolicited and rejected.
 	snapStorageWanted map[types.Address]bool
+	// Audit run-2: storage entries staged per account until the final page
+	// (MoreComing=false) is imported and VerifyImportedStorage succeeds. A
+	// peer that stops mid-stream can no longer leave unverified storage rows
+	// persisted in the state DB.
+	snapStoragePending map[types.Address][]p2p.SnapStorageEntry
 	// AUDIT-FULL IN-05 (2026-08-14): the peer serving this snap session.
 	// Requests are broadcast, so any peer may answer the FIRST state
 	// response; that peer is then pinned as the session's single server
@@ -295,6 +302,12 @@ type Syncer struct {
 	// check so the node can track how long it has been diverging. Injected by
 	// node.go; nil in unit tests.
 	onStateRootResult func(height uint64, matched bool)
+	// R119-STATE-TRUST-AUTOHEAL (2026-12-21): invoked ONLY for genuine
+	// verified state-root matches (recomputed root == canonical header root):
+	// live per-block apply and a rebuild whose final root verified. The R63
+	// canonical-trust accept path never fires it. Injected by node.go; nil in
+	// unit tests.
+	onStateVerifiedMatch func(height uint64)
 	// R63-STATE-TRUST (2026-11-13): reports whether the R63 canonical-trust
 	// path accepted a header root the local derivation could not reproduce
 	// (diverged=true) or a rebuild verified the derivation (diverged=false).
@@ -536,6 +549,10 @@ type Syncer struct {
 	// unstake ledger is active. Injected by the node so block execution during
 	// sync/validation matches block production.
 	unstakeWithdrawActivationHeight uint64
+	// GHSA-qxc5-mcj7-wpwv: first block height at which the QVM SSTORE refund
+	// accounting fix is active. Injected by the node so sync/validation matches
+	// block production.
+	qvmRefundFixActivationHeight uint64
 
 	// peerStatusReceived tracks whether we have received at least one
 	// valid StatusMessage from any peer. Used by waitForInitialSync to
@@ -728,6 +745,13 @@ func (s *Syncer) SetMultisigStore(store *multisig.MultisigStateStore) {
 // execution during sync/validation.
 func (s *Syncer) SetUnstakeWithdrawActivationHeight(height uint64) {
 	s.unstakeWithdrawActivationHeight = height
+}
+
+// SetQVMRefundFixActivationHeight sets the first block height at which the QVM
+// SSTORE refund accounting fix (GHSA-qxc5-mcj7-wpwv) is active during sync and
+// block validation.
+func (s *Syncer) SetQVMRefundFixActivationHeight(height uint64) {
+	s.qvmRefundFixActivationHeight = height
 }
 
 // SetCheckpointManager sets the checkpoint manager for fork recovery.
@@ -1231,6 +1255,9 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 				syncLog.Info("ProcessBlock: advanced currentHeight to %d (block already in store)", s.currentHeight)
 			}
 		}
+		// R118-SYNC-CLEAR (2026-12-21): drop the transient syncing flags as
+		// soon as the local head reaches the highest known peer height.
+		s.clearSyncFlagIfCaughtUpLocked()
 		s.mu.Unlock()
 		if !s.isSyncActive() {
 			if latestHeight, err := s.blockStore.GetLatestHeight(); err == nil && blk.Header.Height > latestHeight {
@@ -1273,6 +1300,23 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 							blk.Header.Height, sigErr)
 						return ErrForkDetected
 					}
+				}
+
+				// R117-SELF-FORK-HEAL (2026-12-21): when the conflicting local
+				// block at forkPoint was produced by THIS node's own validator,
+				// a validly signed competing block from the network is enough
+				// to adopt the peer chain. Every peer gossips the SAME
+				// canonical child block, so the per-forkPoint unique-block
+				// counter (forkSeenBlocks) never climbs past 1 and the
+				// peerCount threshold below can never be reached — the node
+				// stayed wedged in the match=false loop forever.
+				selfFork := false
+				s.mu.RLock()
+				ownValidator := s.validatorAddress
+				s.mu.RUnlock()
+				if ownValidator != (types.Address{}) && ourBlock.Header != nil &&
+					ourBlock.Header.ProposerAddr == ownValidator {
+					selfFork = true
 				}
 
 				// Ethereum-style fork resolution: no artificial limit on reorg attempts.
@@ -1359,10 +1403,16 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 					return ErrForkDetected
 				}
 
-				if attempts+1 >= peerCount {
-					// All peers have been tried. Accept the fork as canonical and roll back.
-					syncLog.Warn("FORK ACCEPTED at height %d: all %d peers agree on this chain (attempts=%d). Rolling back to %d and re-syncing.",
-						forkPoint, peerCount, attempts+1, rollbackHeight)
+				if selfFork || attempts+1 >= peerCount {
+					// R117-SELF-FORK-HEAL: see selfFork above.
+					if selfFork {
+						syncLog.Warn("R117-SELF-FORK-HEAL at height %d: local block %x was produced by this node's own validator %x; a validly signed competing block from peers conflicts with it — accepting the peer chain and rolling back to %d",
+							forkPoint, ourHash[:8], ownValidator[:8], rollbackHeight)
+					} else {
+						// All peers have been tried. Accept the fork as canonical and roll back.
+						syncLog.Warn("FORK ACCEPTED at height %d: all %d peers agree on this chain (attempts=%d). Rolling back to %d and re-syncing.",
+							forkPoint, peerCount, attempts+1, rollbackHeight)
+					}
 
 					// R30 (2026-10-30) SAFETY: finality floor. Deleting at or below
 					// the floor removes blocks this node already finalized; the
@@ -1673,6 +1723,14 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 		// and the conflicting block is dropped. Fork resolution (reorg)
 		// must go through DeleteBlocksFromHeight + PutBlock explicitly.
 		if errors.Is(err, block.ErrBlockConflict) {
+			// R117-SELF-FORK-HEAL (2026-12-21): the block we hold at this
+			// height was produced by THIS node's own validator and a validly
+			// signed competing block arrived from the network. Adopt the peer
+			// chain: roll back our unfinalized block and let sync re-import
+			// the canonical branch.
+			if s.tryAcceptSelfSameHeightFork(blk, blockHash) {
+				return nil
+			}
 			syncLog.Warn("ProcessBlock: same-height fork conflict at %d — keeping existing canonical block, dropping peer block (hash=%x)",
 				blk.Header.Height, blockHash[:8])
 			return ErrForkDetected
@@ -1915,6 +1973,9 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 			}
 		}
 	}
+	// R118-SYNC-CLEAR (2026-12-21): a successfully applied block that closes
+	// the gap to highestKnown ends the transient sync immediately.
+	s.clearSyncFlagIfCaughtUpLocked()
 	s.mu.Unlock()
 
 	return nil
@@ -1985,6 +2046,7 @@ func (s *Syncer) rollbackFailedApply(blk *encoding.Block) error {
 	if err := s.stateDB.RollbackToHeight(height); err != nil {
 		return fmt.Errorf("%w: height=%d: %v", ErrStateRollbackAfterApply, height, err)
 	}
+	reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
 
 	if err := s.blockStore.DeleteBlockAtHeight(height); err != nil {
 		return fmt.Errorf("%w: height=%d: block delete failed after state rollback: %v",
@@ -2018,9 +2080,13 @@ func (s *Syncer) rollbackRebuildApply(height uint64) error {
 	if s.stateDB == nil || height == 0 {
 		return nil
 	}
-	return s.stateDB.WithExecutionFrame(func() error {
+	if err := s.stateDB.WithExecutionFrame(func() error {
 		return s.stateDB.RollbackToHeight(height)
-	})
+	}); err != nil {
+		return err
+	}
+	reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
+	return nil
 }
 
 // SetStrictStateRoot enables or disables strict state-root validation.
@@ -2056,6 +2122,15 @@ func (s *Syncer) SetStateRootLenientByConfig() {
 // state-root comparison during block application.
 func (s *Syncer) SetOnStateRootResult(fn func(height uint64, matched bool)) {
 	s.onStateRootResult = fn
+}
+
+// SetOnStateVerifiedMatch installs the R119-STATE-TRUST-AUTOHEAL hook invoked
+// only for genuine verified state-root matches (recomputed root == canonical
+// header root): live per-block apply and a rebuild whose final root verified.
+// It is never called on the R63 canonical-trust accept path, which is not a
+// proof of state equality.
+func (s *Syncer) SetOnStateVerifiedMatch(fn func(height uint64)) {
+	s.onStateVerifiedMatch = fn
 }
 
 // SetOnStateDerivationResult installs the R63-STATE-TRUST hook invoked when
@@ -2262,6 +2337,10 @@ func (s *Syncer) escalateStateRootRetryExhaustion(height uint64, attempts int) {
 // the live insert loop apply tip blocks over a half-rebuilt state); the
 // replay's own completion releases it with a fresh retry budget.
 func (s *Syncer) RestartStateFromGenesis() {
+	// EPOCH-PENALTY-ATOMICITY: the caller wiped/replaced state, so the
+	// persisted stake-penalty ledger is now empty/restored; reconcile QPOS
+	// before replaying blocks so replayed penalties are not applied twice.
+	reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
 	s.SetFullSyncMode(true)
 	s.mu.Lock()
 	s.stateVerifiedHeight = 0
@@ -2324,6 +2403,11 @@ func (s *Syncer) reportStateRoot(height uint64, matched bool) {
 		// path never reaches here during sync (applyBlock is skipped), so
 		// only genuinely re-executed blocks advance the baseline.
 		s.MarkStateVerified(height)
+		// R119-STATE-TRUST-AUTOHEAL: a genuine matched root is proof the
+		// local state equals the canonical chain at this height.
+		if s.onStateVerifiedMatch != nil {
+			s.onStateVerifiedMatch(height)
+		}
 	}
 	if s.onStateRootResult != nil {
 		s.onStateRootResult(height, matched)
@@ -2424,18 +2508,36 @@ func (s *Syncer) applyEpochRewards(blk *encoding.Block) error {
 // Below the activation epoch the legacy unverified settlement applies
 // unchanged, keeping from-zero replay of chain history byte-identical.
 func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encoding.Block) error {
+	debits, err := applyEpochRewardsDetailed(qpos, stateDB, blk)
+	if err != nil {
+		return err
+	}
+	// Package-level wrapper retains immediate application semantics for the
+	// boot-time replay throwaway QPOS; block application paths call
+	// applyEpochRewardsDetailed and defer QPOS application until acceptance.
+	applyEpochStakePenalties(qpos, debits)
+	return nil
+}
+
+// applyEpochRewardsDetailed is ApplyEpochRewards for block-application paths:
+// under EPOCH-PENALTY-ATOMICITY it returns the state-persisted stake debits
+// without mutating QPOS, so the caller applies them only after commit and
+// state-root/root validation succeed.
+func applyEpochRewardsDetailed(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encoding.Block) ([]epochStakeDebit, error) {
 	if qpos == nil || stateDB == nil || blk == nil || blk.Header == nil {
-		return nil
+		return nil, nil
 	}
 	slot := blk.Header.Slot
 	if slot == 0 {
-		return nil
+		return nil, nil
 	}
 	slotInEpoch := slot % consensus.SlotsPerEpoch
 	if slotInEpoch != 0 {
-		return nil
+		return nil, nil
 	}
-	prevEpoch := consensus.SlotToEpoch(slot) - 1
+	blockEpoch := consensus.SlotToEpoch(slot)
+	prevEpoch := blockEpoch - 1
+	strictCensus := consensus.EpochRewardsCensusPresenceActive(blockEpoch)
 
 	// M4-F2: idempotency gate. The marker is written in the same batch as the
 	// rewarded balances, so "already applied" means the credit is durable.
@@ -2444,61 +2546,53 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	if stateDB.EpochRewardApplied(prevEpoch) {
 		syncLog.Info("M4-F2: epoch %d rewards already applied — skipping duplicate application for block %d slot %d",
 			prevEpoch, blk.Header.Height, slot)
-		return nil
+		return nil, nil
 	}
 
-	// CNS-EPH-001: Recompute rewards deterministically from the on-chain census
-	// embedded in this epoch-boundary block's header, so ALL nodes derive the
-	// SAME rewards as the proposer (path-independent). This is the root-cause
-	// fix for forks caused by differing P2P-collected attestation sets. Fall
-	// back to the locally computed rewards only if the header carries no usable
-	// census (e.g. pre-upgrade blocks).
-	// R57-EPH-REWARD-FIX (2026-08-09): Ethereum-aligned determinism fix.
-	//
-	// The epoch reward is now a PURE function of the census embedded in the
-	// block header (CNS-EPH-001). It is computed EXCLUSIVELY from that census;
-	// the previous GetEpochRewards(prevEpoch) fallback was REMOVED because it
-	// depended on each node's P2P-collected attestation set, which could differ
-	// across honest nodes → divergent rewards → divergent state roots → fork.
-	//
-	// If the header carries no valid census (or it fails to deserialize), we
-	// apply ZERO rewards — deterministically, on every node, because the
-	// proposer applies the same rule (it embeds the census it used, or embeds
-	// nothing and applies zero). There is no local fallback on either side, so
-	// the reward is byte-identical across proposer and all validators.
+	// R57-EPH-REWARD-FIX: rewards are computed EXCLUSIVELY from the on-chain
+	// census embedded in the boundary block header. No local fallback exists on
+	// either side, so every node derives the same reward/reward-zero verdict.
 	var rewards *consensus.EpochRewards
 	if censusData := blk.Header.Attestations; len(censusData) > 0 {
 		if atts, prop, err := consensus.DeserializeAttestationCensus(censusData); err == nil {
-			// GHSA-vgrq-2x72-7m5h (QNT-01): verify every census attestation
-			// signature against the chain-reconstructed signed payload BEFORE
-			// the census may influence settlement. Fail-closed: an error here
-			// rejects the block (the caller propagates it), so a fabricated
-			// census can neither mint attester/proposer rewards nor impose
-			// inactivity penalties on honest validators.
+			if strictCensus && len(atts) == 0 {
+				return nil, fmt.Errorf("block %d epoch %d attestation census is empty: %w: %w",
+					blk.Header.Height, prevEpoch, ErrCensusInvalid, errors.New("census contains no attestations"))
+			}
 			if err := qpos.VerifyAttestationCensus(prevEpoch, atts, prop); err != nil {
 				syncLog.Error("applyEpochRewards: block %d header census for epoch %d FAILED verification — rejecting block: %v",
 					blk.Header.Height, prevEpoch, err)
-				// GHSA-vgrq-2x72-7m5h: wrap the sentinel so ProcessBlock's
-				// M4-F1 removal path and rebuildRange's fail-closed stop can
-				// identify this as an INVALID block (not a transient apply
-				// failure) via errors.Is.
-				return fmt.Errorf("block %d epoch %d census failed verification: %w: %w",
+				return nil, fmt.Errorf("block %d epoch %d census failed verification: %w: %w",
 					blk.Header.Height, prevEpoch, ErrCensusInvalid, err)
 			}
 			rewards = qpos.ComputeEpochRewardsFromCensus(prevEpoch, atts, prop)
 		} else {
+			if strictCensus {
+				return nil, fmt.Errorf("block %d epoch %d attestation census malformed: %w: %w",
+					blk.Header.Height, prevEpoch, ErrCensusInvalid, err)
+			}
 			syncLog.Warn("applyEpochRewards: block %d header census failed to deserialize: %v (applying zero rewards)",
 				blk.Header.Height, err)
 		}
+	} else if strictCensus {
+		return nil, fmt.Errorf("block %d epoch %d missing attestation census: %w: %w",
+			blk.Header.Height, prevEpoch, ErrCensusInvalid, errors.New("missing census"))
 	}
-	if rewards == nil || rewards.TotalRewards.Sign() == 0 {
-		return nil
+	if rewards == nil {
+		return nil, nil
+	}
+	// Legacy mode keeps the historical zero-total early return; strict mode
+	// must still apply inactivity penalties and write the applied marker when
+	// TotalRewards happens to be zero.
+	if !strictCensus && rewards.TotalRewards.Sign() == 0 {
+		return nil, nil
 	}
 	validators := qpos.GetValidatorSet()
 	if validators == nil {
-		return nil
+		return nil, nil
 	}
 	vList := epochRewardTargets(validators.Validators(), prevEpoch)
+	settlement := newEpochPenaltySettlement(qpos, stateDB, strictCensus, consensus.EpochPenaltyStateAtomicityActive(blockEpoch))
 	if r87Diag() {
 		addrs := make([]string, 0, len(vList))
 		for i, v := range vList {
@@ -2527,30 +2621,18 @@ func ApplyEpochRewards(qpos *consensus.QPOS, stateDB *state.StateDB, blk *encodi
 	}
 	for idx, penalty := range rewards.Penalties {
 		if penalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
-			addr := vList[idx].Address
-			balance := stateDB.GetBalance(addr)
-			newBal := new(big.Int).Sub(balance, penalty)
-			if newBal.Sign() < 0 {
-				newBal = big.NewInt(0)
-			}
-			stateDB.SetBalance(addr, newBal)
+			settlement.apply(vList[idx].Address, penalty)
 		}
 	}
 	for idx, slashPenalty := range rewards.SlashingPenalties {
 		if slashPenalty.Sign() > 0 && idx >= 0 && idx < len(vList) {
-			addr := vList[idx].Address
-			balance := stateDB.GetBalance(addr)
-			newBal := new(big.Int).Sub(balance, slashPenalty)
-			if newBal.Sign() < 0 {
-				newBal = big.NewInt(0)
-			}
-			stateDB.SetBalance(addr, newBal)
+			settlement.apply(vList[idx].Address, slashPenalty)
 		}
 	}
 	stateDB.MarkEpochRewardPending(prevEpoch, blk.Header.Height)
 	syncLog.Info("applyEpochRewards: block %d slot %d prevEpoch %d rewards=%s penalties=%s",
 		blk.Header.Height, slot, prevEpoch, rewards.TotalRewards.String(), rewards.TotalPenalties.String())
-	return nil
+	return settlement.deferred(), nil
 }
 
 // applyBlockInternal applies a block's transactions to the state.
@@ -2562,6 +2644,7 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	if blk == nil || blk.Header == nil || s.stateDB == nil {
 		return nil
 	}
+	var deferredStake []epochStakeDebit
 
 	// R4-07 (2026-10-21 audit) FIX: claim the exclusive execution frame of the
 	// live StateDB for the whole block transition (transaction execution, epoch
@@ -2659,8 +2742,10 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		// create a rebuild-to-resync failure loop. Applying rewards here is
 		// correct and cannot double-credit, because the replayed blocks are not
 		// in state.
-		if err := s.applyEpochRewards(blk); err != nil {
-			return err
+		var rewardErr error
+		deferredStake, rewardErr = applyEpochRewardsDetailed(s.qpos, s.stateDB, blk)
+		if rewardErr != nil {
+			return rewardErr
 		}
 		// AUDIT (2026) R2-HIGH-02 (NODE-): Empty blocks MUST also
 		// validate the state root. Previously the committed root was discarded
@@ -2699,6 +2784,7 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		} else {
 			s.reportStateRoot(blk.Header.Height, true)
 		}
+		applyEpochStakePenalties(s.qpos, deferredStake)
 		return nil
 	}
 
@@ -2719,6 +2805,15 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation height
 	// as block production.
 	executor.SetUnstakeLedgerActivationHeight(s.unstakeWithdrawActivationHeight)
+	// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as block
+	// production and node replay.
+	executor.SetQVMRefundFixActivationHeight(s.qvmRefundFixActivationHeight)
+	// R123-GHSA-m3h2: same permanently-slashed withdraw gate as block production.
+	if s.qpos != nil {
+		executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
+			return s.qpos.IsPermanentlySlashedAddress(addr)
+		})
+	}
 	stateAdapter := &stateDBAdapter{stateDB: s.stateDB}
 
 	// Build block context for execution
@@ -2796,10 +2891,12 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// state-root mismatch → rebuild↔resync death loop. rebuildRange replays
 	// only blocks not yet in state (R57), so their rewards are not credited and
 	// applying them here cannot double-credit.
-	if err := s.applyEpochRewards(blk); err != nil {
+	var rewardErr error
+	deferredStake, rewardErr = applyEpochRewardsDetailed(s.qpos, s.stateDB, blk)
+	if rewardErr != nil {
 		// GHSA-vgrq-2x72-7m5h: a boundary block whose header census fails
 		// signature verification is INVALID — reject it before commit.
-		return err
+		return rewardErr
 	}
 
 	if r87Diag() {
@@ -2934,6 +3031,7 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		}
 	}
 
+	applyEpochStakePenalties(s.qpos, deferredStake)
 	return nil
 }
 
@@ -3238,7 +3336,14 @@ func (s *Syncer) checkSync() {
 			syncLog.Info("checkSync: advancing currentHeight from %d to %d (storeHeight=%d, continuous check)", s.currentHeight, newHeight, storeHeight)
 			s.currentHeight = newHeight
 		} else if storeHeight > 0 && storeHeight < s.currentHeight {
-			continuousTip := s.findContinuousTip()
+			// R117-SYNC-TIP-FASTPATH (2026-12-21): use the block store's
+			// single-transaction continuity scan. The previous helper
+			// (Syncer.findContinuousTip) called GetBlockByHeight once per
+			// height from 1 while checkSync held s.mu — a benign
+			// produce/PutBlock race (currentHeight advanced one tick before
+			// the latest pointer moved) parked the syncer lock for minutes on
+			// a large block store and froze the node.
+			continuousTip := s.blockStore.FindContinuousTip()
 			// R62×R38-SNAP-PIVOT-MARKER: same floor rule as the sync-active
 			// branch above — a stale-head correction must never rewind the
 			// head below state that has been verifiably covered.
@@ -3247,7 +3352,16 @@ func (s *Syncer) checkSync() {
 					continuousTip, floor)
 				continuousTip = floor
 			}
-			if continuousTip < s.currentHeight {
+			if continuousTip >= s.currentHeight {
+				// R117-SYNC-TIP-FASTPATH: the lag was only the latest pointer
+				// — the block at currentHeight is present and continuous in
+				// the store. Re-anchor the pointer so later ticks see
+				// storeHeight == currentHeight instead of re-entering this
+				// branch every tick.
+				if blk, err := s.blockStore.GetBlockByHeight(s.currentHeight); err == nil && blk != nil {
+					s.blockStore.SetLatestBlock(blk)
+				}
+			} else if continuousTip < s.currentHeight {
 				syncLog.Warn("checkSync: currentHeight %d > continuousTip %d, resetting", s.currentHeight, continuousTip)
 				s.currentHeight = continuousTip
 				if blk, err := s.blockStore.GetBlockByHeight(continuousTip); err == nil {
@@ -3703,15 +3817,86 @@ func (s *Syncer) findForkRollbackPoint(forkHeight uint64) uint64 {
 	return forkHeight
 }
 
-func (s *Syncer) findContinuousTip() uint64 {
-	tip := uint64(0)
-	for h := uint64(1); h <= s.currentHeight; h++ {
-		if _, err := s.blockStore.GetBlockByHeight(h); err != nil {
-			break
-		}
-		tip = h
+// tryAcceptSelfSameHeightFork implements the R117-SELF-FORK-HEAL branch for a
+// same-height conflict (PutBlockWithIndex returned ErrBlockConflict): when the
+// block already stored at the conflicting height was produced by this node's
+// own validator and the incoming competing block carries a valid proposer
+// signature, roll back the own unfinalized block and let the syncer re-import
+// the canonical branch from peers. Returns true when the rollback was performed.
+func (s *Syncer) tryAcceptSelfSameHeightFork(conflictBlk *encoding.Block, conflictHash types.Hash) bool {
+	if s == nil || s.blockStore == nil || conflictBlk == nil || conflictBlk.Header == nil {
+		return false
 	}
-	return tip
+	height := conflictBlk.Header.Height
+	if height == 0 {
+		return false
+	}
+	s.mu.RLock()
+	own := s.validatorAddress
+	s.mu.RUnlock()
+	if own == (types.Address{}) {
+		return false
+	}
+	ourBlock, err := s.blockStore.GetBlockByHeight(height)
+	if err != nil || ourBlock == nil || ourBlock.Header == nil {
+		return false
+	}
+	if ourBlock.Header.ProposerAddr != own {
+		return false
+	}
+	ourHash := block.ComputeBlockHash(ourBlock.Header)
+	if ourHash == conflictHash {
+		return false
+	}
+	if s.blockValidator != nil {
+		if sigErr := s.blockValidator.ValidateSignature(conflictBlk.Header); sigErr != nil {
+			syncLog.Warn("R117-SELF-FORK-HEAL: rejecting unsigned/unverifiable competing block at %d: %v", height, sigErr)
+			return false
+		}
+	}
+	s.mu.RLock()
+	alreadyAccepted := s.forkAccepted[height]
+	s.mu.RUnlock()
+	if alreadyAccepted {
+		return false
+	}
+	if s.forkRollbackExhausted(height) {
+		return false
+	}
+	if blocked, floor := s.rollbackBelowFinality(height); blocked {
+		syncLog.Error("R117-SELF-FORK-HEAL refused at height %d: below finality floor (slot %d)", height, floor)
+		s.mu.Lock()
+		s.forkRefusedFinality[height] = true
+		s.mu.Unlock()
+		return false
+	}
+	deleted, derr := s.blockStore.DeleteBlocksFromHeight(height)
+	if derr != nil {
+		syncLog.Error("R117-SELF-FORK-HEAL: DeleteBlocksFromHeight(%d) failed: %v", height, derr)
+		return false
+	}
+	s.mu.Lock()
+	s.pendingBlocks = make(map[types.Hash]*pendingBlockEntry)
+	s.currentHeight = height - 1
+	atomic.StoreInt32(&s.syncActive, 1)
+	s.syncing = true
+	s.forkAccepted[height] = true
+	s.forkAbandonedHash[height] = ourHash
+	s.forkRecoveryAttempts = make(map[uint64]int)
+	s.forkSeenBlocks = make(map[uint64]map[types.Hash]struct{})
+	if conflictBlk.Header.Height > s.highestKnown {
+		s.highestKnown = conflictBlk.Header.Height
+	}
+	requestEnd := s.highestKnown
+	s.mu.Unlock()
+	s.noteStateRolledBackTo(height)
+	if s.onForkRollback != nil {
+		s.onForkRollback(height)
+	}
+	syncLog.Warn("R117-SELF-FORK-HEAL at height %d: local block %x (own validator %x) replaced by competing signed block %x — deleted %d blocks, re-syncing from %d",
+		height, ourHash[:8], own[:8], conflictHash[:8], deleted, height)
+	s.requestBlocksFromBestPeer(height, requestEnd)
+	return true
 }
 
 func (s *Syncer) requestMissingBlocks() {
@@ -4044,6 +4229,29 @@ func (s *Syncer) NotifyIncomingBlock(height uint64) {
 	}
 }
 
+// clearSyncFlagIfCaughtUpLocked drops the transient syncing flags as soon as
+// the local head reaches the highest known peer height.
+//
+// R118-SYNC-CLEAR (2026-12-21): NotifyIncomingBlock sets syncing/syncActive
+// the moment a peer announces a block, and previously those flags were only
+// cleared by the 5-second checkSync tick. A node that imported the previous
+// slot's block within milliseconds therefore still reported
+// IsSyncing()==true for up to 5 seconds — long enough to miss the very slot
+// it was elected to produce (a measured cause of skipped slots on mainnet).
+// Clearing on catch-up mirrors Ethereum's head update: once the local head
+// is at the known network head there is nothing to sync. A real sync (gap
+// still open), a snap sync in progress, or peers with no known height yet
+// (highestKnown == 0) keep the flags untouched. Caller holds s.mu.
+func (s *Syncer) clearSyncFlagIfCaughtUpLocked() {
+	if s.highestKnown == 0 || s.currentHeight < s.highestKnown || s.snapSyncing {
+		return
+	}
+	if s.syncing || atomic.LoadInt32(&s.syncActive) == 1 {
+		s.syncing = false
+		atomic.StoreInt32(&s.syncActive, 0)
+	}
+}
+
 // UpdateCurrentHeight updates the current synced height (called by block producer)
 func (s *Syncer) UpdateCurrentHeight(height uint64) {
 	s.mu.Lock()
@@ -4052,6 +4260,9 @@ func (s *Syncer) UpdateCurrentHeight(height uint64) {
 	if height > s.currentHeight {
 		s.currentHeight = height
 	}
+	// R118-SYNC-CLEAR: a locally produced block can also close the transient
+	// gap; clear the syncing flags at once instead of waiting for checkSync.
+	s.clearSyncFlagIfCaughtUpLocked()
 }
 
 // IsSyncing returns whether the syncer is currently syncing.
@@ -4628,23 +4839,27 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	if s.snapSyncing {
 		return
 	}
+	// Audit 2026-12-17: the snap pivot header must come from the canonical
+	// block store. Header-first skeleton headers are not execution-validated
+	// and skipping heights means their parent hash cannot be checked, so a
+	// peer-supplied skeleton header could poison the imported state root.
+	blk, err := s.blockStore.GetBlockByHeight(targetBlock)
+	if err != nil || blk == nil || blk.Header == nil {
+		syncLog.Warn("startSnapSyncLocked: snap target block %d not in canonical store — refusing unverified pivot header (err=%v)", targetBlock, err)
+		return
+	}
 	s.snapSyncing = true
 	s.snapTargetBlock = targetBlock
 	// R12-NODE-002: Store header for state root verification after import.
-	if blk, err := s.blockStore.GetBlockByHeight(targetBlock); err == nil && blk != nil && blk.Header != nil {
-		s.snapTargetHeader = blk.Header
-	} else if hdr, ok := s.skeletonHeaders[targetBlock]; ok && hdr != nil {
-		// ETHEREUM-PARITY SYNC (2026-08-13): the header-first skeleton may
-		// already hold the pivot header even when the full block has not been
-		// downloaded yet — use it so the post-import state-root check applies.
-		s.snapTargetHeader = hdr
-	}
+	s.snapTargetHeader = blk.Header
 	s.snapAccounts = make(map[types.Address][]byte)
+	s.snapAccountBytes = 0
 	s.snapAccountCh = make(chan struct{}, 1)
 	// AUDIT-FULL IN-05: new snap session — forget the previous server pin.
 	s.snapServerChosen = false
 	s.snapServerPeer = ""
 	s.snapStorageWanted = make(map[types.Address]bool)
+	s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	s.snapCodeWanted = make(map[types.Hash]bool)
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
@@ -4737,9 +4952,19 @@ func (s *Syncer) requestSnapState() {
 // cap aborts the snap attempt so sync restarts from another peer.
 const maxSnapAccounts = 1_000_000
 
+// maxSnapAccountBytes bounds the cumulative bytes of buffered snap accounts.
+// The 1,000,000-entry cap alone allowed gigabytes of attacker-controlled
+// account payloads (each account can be up to ~1 MiB) before triggering.
+const maxSnapAccountBytes uint64 = 256 << 20
+
 func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateResponse) {
 	s.mu.Lock()
 	if !s.snapSyncing {
+		s.mu.Unlock()
+		return
+	}
+	if resp.BlockHeight != s.snapTargetBlock {
+		syncLog.Warn("Snap sync: REJECTING state response for height %d (session target %d)", resp.BlockHeight, s.snapTargetBlock)
 		s.mu.Unlock()
 		return
 	}
@@ -4757,9 +4982,11 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 	imported := 0
 	for _, acc := range resp.Accounts {
 		if _, exists := s.snapAccounts[acc.Address]; !exists {
-			// AUDIT H-12: enforce the hard cap; abort on breach.
-			if len(s.snapAccounts) >= maxSnapAccounts {
-				syncLog.Error("Snap sync: ABORTING — account count exceeded hard cap %d (malicious or corrupt peer)", maxSnapAccounts)
+			accountCost := uint64(len(acc.Account)) + uint64(len(acc.Address))
+			// AUDIT H-12 + audit run-2: enforce both entry-count and cumulative
+			// byte caps; abort on breach.
+			if len(s.snapAccounts) >= maxSnapAccounts || s.snapAccountBytes+accountCost > maxSnapAccountBytes {
+				syncLog.Error("Snap sync: ABORTING — account count/byte hard cap exceeded (entries=%d bytes=%d; malicious or corrupt peer)", len(s.snapAccounts), s.snapAccountBytes+accountCost)
 				// SNAP-ORPHAN-FIX (F1): an aborted session must end exactly
 				// like the R111B/R58 fail-closed paths below — discard every
 				// key this import track still owns and force full sync.
@@ -4779,6 +5006,7 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 				s.snapSyncing = false
 				s.snapSyncCompleted = false
 				s.snapAccounts = nil
+				s.snapAccountBytes = 0
 				s.snapCodeWanted = nil
 				s.snapStorageWanted = nil
 				s.snapDataPhase = false
@@ -4790,6 +5018,7 @@ func (s *Syncer) HandleSnapStateResponse(from p2p.PeerID, resp *p2p.SnapStateRes
 				return
 			}
 			s.snapAccounts[acc.Address] = acc.Account
+			s.snapAccountBytes += accountCost
 			imported++
 		}
 	}
@@ -4911,10 +5140,9 @@ func (s *Syncer) completeSnapSync() {
 			if blk, err := s.blockStore.GetBlockByHeight(s.snapTargetBlock); err == nil && blk != nil && blk.Header != nil {
 				s.snapTargetHeader = blk.Header
 				syncLog.Info("R62-SNAP-ADVANCE: backfilled snapTargetHeader from blockStore at %d (was nil at snap start)", s.snapTargetBlock)
-			} else if hdr, ok := s.skeletonHeaders[s.snapTargetBlock]; ok && hdr != nil {
-				s.snapTargetHeader = hdr
-				syncLog.Info("R62-SNAP-ADVANCE: backfilled snapTargetHeader from skeletonHeaders at %d (was nil at snap start)", s.snapTargetBlock)
 			}
+			// Audit 2026-12-17: never backfill the pivot header from
+			// skeletonHeaders — those headers are not execution-validated.
 		}
 	}
 	// R111B-SNAP-FAIL-CLOSED (2026-10-18): the pivot header is REQUIRED to verify
@@ -4953,6 +5181,29 @@ func (s *Syncer) completeSnapSync() {
 		return
 	}
 	// every block instead of trusting downloaded state.
+	// Audit 2026-12-17: fail closed when no block validator is available —
+	// state-root verification must never be skipped silently.
+	if s.snapTargetHeader != nil && s.blockValidator == nil {
+		syncLog.Error("R111B-SNAP-FAIL-CLOSED: snap session finished without a block validator (target=%d) — state root CANNOT be verified; discarding imported state and forcing full sync",
+			s.snapTargetBlock)
+		if s.stateDB != nil {
+			if err := s.stateDB.ClearSnapImport(); err != nil {
+				syncLog.Error("Snap sync: failed to clear imported state: %v", err)
+			}
+		}
+		s.snapSyncing = false
+		s.snapSyncCompleted = false
+		s.snapAccounts = nil
+		s.snapCodeWanted = nil
+		s.snapStorageWanted = nil
+		s.snapDataPhase = false
+		s.snapDataBytes = 0
+		s.snapServerChosen = false
+		s.snapServerPeer = ""
+		s.SetFullSyncMode(true)
+		s.mu.Unlock()
+		return
+	}
 	if s.blockValidator != nil && s.snapTargetHeader != nil {
 		// Audit 2026-12-15: verify the REBUILT trie root over the durable
 		// accounts, not stateDB.Root() — ImportAccount only writes raw DB
@@ -5181,6 +5432,7 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 	for _, addr := range storageAddrs {
 		s.snapStorageWanted[addr] = true
 	}
+	s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	s.snapDataPhase = len(codeHashes) > 0 || len(storageAddrs) > 0
 	s.snapDataBytes = 0
 	s.snapStorageReqStart = make(map[types.Address]types.Hash)
@@ -5240,8 +5492,10 @@ func (s *Syncer) abortSnapSession(reason string) {
 	}
 	s.snapSyncing = false
 	s.snapAccounts = nil
+	s.snapAccountBytes = 0
 	s.snapCodeWanted = nil
 	s.snapStorageWanted = nil
+	s.snapStoragePending = nil
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
 	s.snapStorageReqStart = nil
@@ -5397,37 +5651,24 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.abortSnapSession("snap data byte budget exceeded")
 		return
 	}
-	imported := 0
-	for _, entry := range resp.Entries {
-		if err := s.stateDB.ImportStorage(addr, entry.Key, entry.Value); err != nil {
-			syncLog.Error("Snap sync: failed to import storage slot for %x: %v", addr[:8], err)
-			continue
-		}
-		imported++
+	// Audit run-2: stage pages until the final page is received. Importing
+	// every page immediately let a pinned peer send one MoreComing page of
+	// arbitrary values and stop, leaving unverified storage rows persisted
+	// without ever reaching VerifyImportedStorage.
+	s.mu.Lock()
+	if s.snapStoragePending == nil {
+		s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	}
-	if imported > 0 {
-		syncLog.Info("Snap sync: imported %d storage slots for %x", imported, addr[:8])
-	}
+	s.snapStoragePending[addr] = append(s.snapStoragePending[addr], resp.Entries...)
+	s.mu.Unlock()
 
 	// FIX (2026-08-15): a Truncated storage response
 	// indicates the server hit maxSnapServeStorage before the account's
-	// storage set was complete. This is the more dangerous truncation
-	// case — the receiver does NOT run a state-root check after storage
-	// import (completeSnapSync verifies the account phase only), so a
-	// truncated storage set would silently leave the trie inconsistent.
-	// Abort the entire snap sync and free the session so the caller can
-	// fall back to a different peer (which is expected to serve either
-	// the full set or a non-truncated partial via MoreComing continuation).
+	// storage set was complete. Abort before importing any staged page.
 	if resp.Truncated {
 		syncLog.Error("Snap sync: ABORTING — pinned server %s truncated storage export at hard cap for account %x (storage set incomplete, no downstream state-root verification)",
 			from.String()[:8], addr[:8])
 		s.mu.Lock()
-		// SNAP-ORPHAN-FIX (F1): same fail-closed tail as the account-phase
-		// aborts. The account-phase imports were already promoted (their
-		// ledger entry was forgotten once the pivot marker was written), so
-		// this discard removes exactly the unverified storage/bytecode keys
-		// tracked since then; anything still on disk untracked cannot be
-		// surgically removed and would poison a later replay.
 		if s.stateDB != nil {
 			if err := s.stateDB.ClearSnapImport(); err != nil {
 				syncLog.Error("Snap sync: failed to clear imported state: %v", err)
@@ -5439,6 +5680,7 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.snapAccounts = nil
 		s.snapCodeWanted = nil
 		s.snapStorageWanted = nil
+		s.snapStoragePending = nil
 		s.snapDataPhase = false
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
@@ -5456,6 +5698,24 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.requestSnapStorage(addr, startKey)
 		return
 	}
+
+	// Final page: now import the complete staged storage set and verify it
+	// against the account record's StorageRoot.
+	s.mu.Lock()
+	pending := append([]p2p.SnapStorageEntry(nil), s.snapStoragePending[addr]...)
+	delete(s.snapStoragePending, addr)
+	s.mu.Unlock()
+	imported := 0
+	for _, entry := range pending {
+		if err := s.stateDB.ImportStorage(addr, entry.Key, entry.Value); err != nil {
+			syncLog.Error("Snap sync: failed to import storage slot for %x: %v", addr[:8], err)
+			continue
+		}
+		imported++
+	}
+	if imported > 0 {
+		syncLog.Info("Snap sync: imported %d storage slots for %x", imported, addr[:8])
+	}
 	// Audit 2026-12-15: verify the complete imported storage set against the
 	// account record's StorageRoot (the account record itself is bound by the
 	// rebuilt state root). Fail closed on mismatch exactly like truncation.
@@ -5472,6 +5732,7 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 			s.snapAccounts = nil
 			s.snapCodeWanted = nil
 			s.snapStorageWanted = nil
+			s.snapStoragePending = nil
 			s.snapDataPhase = false
 			s.snapServerChosen = false
 			s.snapServerPeer = ""
@@ -5564,12 +5825,21 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 		step = 1
 	}
 
+	// Audit 2026-12-17: fail closed when no block validator is configured.
+	// Accepting skeleton headers without consensus checks let a peer poison the
+	// snap-sync pivot state root.
+	if s.blockValidator == nil {
+		syncLog.Warn("HandleHeaderResponse: block validator unavailable — rejecting skeleton headers (reqID=%d)", resp.RequestID)
+		return
+	}
+
 	toHeight := pending.toHeight
 	if toHeight == 0 {
 		toHeight = pending.fromHeight + skeletonHeadersPerReq - 1
 	}
 	var prevHash types.Hash
 	var prevHeight uint64
+	var prevHeader *encoding.BlockHeader
 	imported := 0
 	for i, raw := range resp.Headers {
 		hdr, err := encoding.UnmarshalBlockHeader(raw)
@@ -5586,18 +5856,17 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 				hdr.Height, pending.fromHeight, toHeight, resp.RequestID)
 			break
 		}
-		if s.blockValidator != nil {
-			if sigErr := s.blockValidator.ValidateSignature(hdr); sigErr != nil {
-				syncLog.Warn("HandleHeaderResponse: rejecting header %d with invalid proposer signature (reqID=%d): %v",
-					hdr.Height, resp.RequestID, sigErr)
-				break
-			}
-			if eligErr := s.blockValidator.ValidateProposerEligibility(hdr); eligErr != nil {
-				syncLog.Warn("HandleHeaderResponse: rejecting header %d with ineligible proposer (reqID=%d): %v",
-					hdr.Height, resp.RequestID, eligErr)
-				break
-			}
+		if sigErr := s.blockValidator.ValidateSignature(hdr); sigErr != nil {
+			syncLog.Warn("HandleHeaderResponse: rejecting header %d with invalid proposer signature (reqID=%d): %v",
+				hdr.Height, resp.RequestID, sigErr)
+			break
 		}
+		if eligErr := s.blockValidator.ValidateProposerEligibility(hdr); eligErr != nil {
+			syncLog.Warn("HandleHeaderResponse: rejecting header %d with ineligible proposer (reqID=%d): %v",
+				hdr.Height, resp.RequestID, eligErr)
+			break
+		}
+		var parentHeader *encoding.BlockHeader
 		if i > 0 {
 			if hdr.Height != prevHeight+step {
 				syncLog.Warn("HandleHeaderResponse: height discontinuity at %d (expected %d, reqID=%d)", hdr.Height, prevHeight+step, resp.RequestID)
@@ -5608,6 +5877,7 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 				syncLog.Warn("HandleHeaderResponse: parent hash mismatch at height %d (reqID=%d) — peer served an inconsistent chain", hdr.Height, resp.RequestID)
 				break
 			}
+			parentHeader = prevHeader
 		} else {
 			// Audit 2026-12-15: anchor the first header of every response to
 			// the canonical block at height-1 we already hold (fail-closed when
@@ -5626,9 +5896,16 @@ func (s *Syncer) HandleHeaderResponse(resp *p2p.HeaderResponse) {
 					hdr.Height, hdr.ParentHash[:8], want[:8], resp.RequestID)
 				break
 			}
+			parentHeader = prevBlk.Header
+		}
+		if valErr := s.blockValidator.ValidateSkeletonHeader(hdr, parentHeader); valErr != nil {
+			syncLog.Warn("HandleHeaderResponse: rejecting header %d (reqID=%d): %v",
+				hdr.Height, resp.RequestID, valErr)
+			break
 		}
 		prevHash = block.ComputeBlockHash(hdr)
 		prevHeight = hdr.Height
+		prevHeader = hdr
 
 		s.mu.Lock()
 		if _, exists := s.skeletonHeaders[hdr.Height]; !exists {
@@ -6468,6 +6745,8 @@ func (s *Syncer) rebuildState(fromHeight, toHeight uint64) bool {
 				})
 				if err != nil {
 					syncLog.Error("rebuildState: failed to rollback stateDB to baseline %d: %v (continuing anyway, rebuild may fail)", baseline, err)
+				} else {
+					reconcileQPOSStakePenaltiesFromState(s.qpos, s.stateDB)
 				}
 				// R123-ROLLBACK-EATS-BASELINE (2026-10-24): RollbackToHeight
 				// is >=-INCLUSIVE — it restores the post-(baseline-1) state
@@ -6836,7 +7115,13 @@ func (s *Syncer) rebuildRange(fromHeight, toHeight uint64) bool {
 	s.stateVerifiedHeight = toHeight
 	cb := s.onStateDBVerified
 	sr := s.onStateRootResult
+	svm := s.onStateVerifiedMatch
 	s.mu.Unlock()
+	// R119-STATE-TRUST-AUTOHEAL: the rebuild's final computed root matched
+	// the canonical header root — genuine proof, clear any hard break.
+	if svm != nil {
+		svm(toHeight)
+	}
 	// R119-REBUILD-TRUST (2026-10-20): the per-block state-root feed
 	// (reportStateRoot) is bypassed during rebuildRange by design
 	// (skipStateRootValidation=true), so Node.recordStateRootMatch — the

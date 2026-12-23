@@ -490,6 +490,11 @@ func (s *Server) SetAuthManager(am *AuthManager) {
 // audit-fix R5-H1: wire rate limiting into request pipeline.
 func (s *Server) SetRateLimiter(rl *RateLimiter) {
 	s.rateLimiter = rl
+	if rl != nil {
+		// Installing a limiter enables enforcement even when the caller
+		// constructed Config without EnableRateLimit.
+		s.enableRateLimit = true
+	}
 }
 
 // SetDevMode sets whether the server runs in development mode.
@@ -640,22 +645,17 @@ func (s *Server) authenticateFromContext(ctx context.Context, method string) *Er
 }
 
 // Start starts the HTTP server
-func (s *Server) Start(addr string) error {
+// rootHandler returns the root HTTP handler shared by Start and StartTLS.
+// Every method, including OPTIONS preflight, goes through handleHTTP so
+// security headers, CORS, and rate limiting are applied uniformly.
+func (s *Server) rootHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		s.setCORSHeaders(w, r)
-		if r.Method == http.MethodOptions {
-			// FIX: Add security headers to OPTIONS preflight response
-			// to prevent MIME sniffing and clickjacking on preflight responses.
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("X-Frame-Options", "DENY")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		s.handleHTTP(w, r)
-	})
+	mux.HandleFunc("/", s.handleHTTP)
+	return mux
+}
 
-	var handler http.Handler = mux
+func (s *Server) Start(addr string) error {
+	handler := s.rootHandler()
 	if s.tracingEnabled {
 		handler = tracing.RPCInstrumentation(true)(handler)
 	}
@@ -716,18 +716,7 @@ func (s *Server) Stop(ctx context.Context) error {
 // StartTLS starts the HTTPS server with TLS encryption.
 // audit-fix M-2: production deployments should use TLS to protect RPC traffic.
 func (s *Server) StartTLS(addr, certFile, keyFile string) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		setSecurityHeaders(w)
-		s.setCORSHeaders(w, r)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		s.handleHTTP(w, r)
-	})
-
-	var handler http.Handler = mux
+	handler := s.rootHandler()
 	if s.tracingEnabled {
 		handler = tracing.RPCInstrumentation(true)(handler)
 	}

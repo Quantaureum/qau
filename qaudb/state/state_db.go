@@ -1868,6 +1868,77 @@ func (s *StateDB) GetStorageExists(addr types.Address, key types.Hash) (types.Ha
 	return value, true
 }
 
+// ForEachStorage invokes fn for every storage slot currently visible for addr.
+// Dirty (staged) writes overlay committed values and dirty-only keys are
+// emitted after the database iteration in sorted key order, so the traversal
+// is deterministic. fn returns false to stop early. A database iterator error
+// is returned fail-closed.
+func (s *StateDB) ForEachStorage(addr types.Address, fn func(key, value types.Hash) bool) error {
+	if s == nil || fn == nil {
+		return nil
+	}
+	prefix := append(storagePrefix, addr[:]...)
+	prefix = append(prefix, 0xFF)
+
+	s.mu.RLock()
+	db := s.db
+	var dirty map[types.Hash]types.Hash
+	if len(s.dirtyStorage[addr]) > 0 {
+		dirty = make(map[types.Hash]types.Hash, len(s.dirtyStorage[addr]))
+		for k, v := range s.dirtyStorage[addr] {
+			dirty[k] = v
+		}
+	}
+	s.mu.RUnlock()
+
+	seen := make(map[types.Hash]struct{})
+	if db != nil {
+		// Unlimited iteration (limit=0): staking-contract storage can exceed the
+		// default 100k iterator cap once many accounts use the unstake ledger.
+		iter := db.NewIteratorWithLimit(prefix, nil, 0)
+		for iter.Next() {
+			rawKey := iter.Key()
+			if len(rawKey) != len(prefix)+len(types.Hash{}) {
+				continue
+			}
+			var key, value types.Hash
+			copy(key[:], rawKey[len(prefix):])
+			rawVal := iter.Value()
+			if len(rawVal) > 0 {
+				copy(value[:], rawVal)
+			}
+			if dv, ok := dirty[key]; ok {
+				value = dv
+			}
+			seen[key] = struct{}{}
+			if !fn(key, value) {
+				iter.Release()
+				return nil
+			}
+		}
+		err := iter.Error()
+		iter.Release()
+		if err != nil {
+			return fmt.Errorf("state_db: ForEachStorage(%x) iteration failed: %w", addr, err)
+		}
+	}
+	extra := make([]types.Hash, 0, len(dirty))
+	for key := range dirty {
+		if _, ok := seen[key]; !ok {
+			extra = append(extra, key)
+		}
+	}
+	sort.Slice(extra, func(i, j int) bool {
+		return bytes.Compare(extra[i][:], extra[j][:]) < 0
+	})
+	for _, key := range extra {
+		if !fn(key, dirty[key]) {
+			break
+		}
+	}
+	return nil
+}
+
 // SetStorage sets a storage value
 func (s *StateDB) SetStorage(addr types.Address, key, value types.Hash) {
 	s.mu.Lock()
@@ -2204,10 +2275,7 @@ func (s *StateDB) Commit(blockHeight ...uint64) (types.Hash, error) {
 		if s.beforeImages[height] == nil {
 			s.beforeImages[height] = make(map[types.Address]*accountBeforeImage)
 		}
-		for addr := range s.dirtyAccounts {
-			if _, exists := s.beforeImages[height][addr]; exists {
-				continue // already saved for this height
-			}
+		captureAccountBeforeImage := func(addr types.Address) *accountBeforeImage {
 			// Read pre-commit state directly from the database (bypassing dirty state)
 			// to capture the OLD value before it's overwritten by this commit.
 			bi := &accountBeforeImage{}
@@ -2224,12 +2292,21 @@ func (s *StateDB) Commit(blockHeight ...uint64) (types.Hash, error) {
 				}
 			}
 			// nil bi.account means the account didn't exist before this block
-			s.beforeImages[height][addr] = bi
+			return bi
 		}
-		// Also save before-images for dirty storage
+		for addr := range s.dirtyAccounts {
+			if _, exists := s.beforeImages[height][addr]; exists {
+				continue // already saved for this height
+			}
+			s.beforeImages[height][addr] = captureAccountBeforeImage(addr)
+		}
+		// Also save before-images for dirty storage. A storage-only mutation
+		// (SetStorage without a balance/nonce touch) must still capture the
+		// pre-existing account; otherwise RollbackToHeight sees a nil account
+		// before-image and deletes the entire account instead of restoring it.
 		for addr, storage := range s.dirtyStorage {
 			if s.beforeImages[height][addr] == nil {
-				s.beforeImages[height][addr] = &accountBeforeImage{}
+				s.beforeImages[height][addr] = captureAccountBeforeImage(addr)
 			}
 			if s.beforeImages[height][addr].storage == nil {
 				s.beforeImages[height][addr].storage = make(map[types.Hash]types.Hash)

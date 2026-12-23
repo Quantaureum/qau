@@ -57,24 +57,13 @@ std::array<uint8_t, 64> ECDSA::derivePublicKey(const std::array<uint8_t, 32>& pr
 
 std::tuple<std::array<uint8_t, 32>, std::array<uint8_t, 32>, uint8_t>
 ECDSA::sign(const std::array<uint8_t, 32>& hash, const std::array<uint8_t, 32>& privateKey) {
-#ifdef HAVE_SECP256K1
-    secp256k1_ecdsa_recoverable_signature sig;
-    if (!secp256k1_ecdsa_sign_recoverable(static_cast<secp256k1_context*>(context_), &sig, hash.data(), privateKey.data(), nullptr, nullptr)) {
-        throw std::runtime_error("Failed to sign hash");
-    }
-
-    uint8_t output[64];
-    int recid;
-    secp256k1_ecdsa_recoverable_signature_serialize_compact(static_cast<secp256k1_context*>(context_), output, &recid, &sig);
-
-    std::array<uint8_t, 32> r, s;
-    std::memcpy(r.data(), output, 32);
-    std::memcpy(s.data(), output + 32, 32);
-
-    return {r, s, static_cast<uint8_t>(recid)};
-#else
-    throw std::runtime_error("ECDSA::sign not implemented - requires libsecp256k1");
-#endif
+    // Fail-closed: Quantaureum requires Dilithium3 signatures; a secp256k1
+    // signature can never be accepted by the node, so refuse to produce one.
+    (void)hash;
+    (void)privateKey;
+    throw std::runtime_error(
+        "secp256k1 signing is not supported: Quantaureum requires Dilithium3 "
+        "signatures. Use the canonical Go SDK or a Dilithium3-capable signer");
 }
 
 bool ECDSA::verify(

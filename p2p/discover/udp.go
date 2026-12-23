@@ -94,6 +94,7 @@ type pendingRequest struct {
 	callback     func(any, error)
 	deadline     time.Time
 	expectedAddr *net.UDPAddr // CRITICAL: Verify response sender matches expected
+	expectedNode *enode.Node  // Target node for a PING; promoted on PONG
 }
 
 // safeCallback invokes a discovery callback with panic recovery.
@@ -551,6 +552,11 @@ func (t *UDPTransport) handlePong(from *net.UDPAddr, payload []byte) {
 	if exists {
 		if req.expectedAddr != nil && sameUDPAddr(req.expectedAddr, from) {
 			t.markVerified(from.IP.String())
+			// Promote the PING target from the unverified candidate pool now
+			// that endpoint ownership is proven by a completed PING/PONG.
+			if req.expectedNode != nil && t.table != nil {
+				t.table.AddEndpointVerifiedNode(req.expectedNode) //nolint:errcheck
+			}
 		}
 	}
 }
@@ -875,7 +881,7 @@ func (t *UDPTransport) Ping(node *enode.Node) error {
 			return
 		}
 		resultCh <- nil
-	}, addr)
+	}, addr, node)
 
 	// P2-DEADLINE FIX (R29, 2026-07-26): Check SetWriteDeadline error
 	// before attempting WriteToUDP. A failure here means the socket is
@@ -933,7 +939,7 @@ func (t *UDPTransport) FindNode(node *enode.Node, target enode.ID) ([]*enode.Nod
 		} else {
 			errCh <- errUDPInvalidReply
 		}
-	}, addr)
+	}, addr, nil)
 
 	// P2-DEADLINE FIX (R29, 2026-07-26): Check SetWriteDeadline error
 	// before attempting WriteToUDP. A failure here means the socket is
@@ -979,7 +985,7 @@ func (t *UDPTransport) nextReqID() uint32 {
 	return binary.BigEndian.Uint32(b)
 }
 
-func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), addr *net.UDPAddr) {
+func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node) {
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
 
@@ -1002,6 +1008,7 @@ func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), 
 		callback:     callback,
 		deadline:     time.Now().Add(udpPendingTimeout),
 		expectedAddr: addr,
+		expectedNode: node,
 	}
 }
 
@@ -1120,9 +1127,8 @@ func (t *UDPTransport) Bootstrap(nodes []*enode.Node) {
 			if err := t.Ping(node); err != nil {
 				return
 			}
-			if t.table != nil {
-				t.table.AddNode(node)
-			}
+			// A successful PING/PONG already promoted the node into the table
+			// via AddEndpointVerifiedNode in handlePong; do not re-quarantine.
 		}(n)
 	}
 }

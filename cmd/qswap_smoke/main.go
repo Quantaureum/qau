@@ -206,10 +206,10 @@ var (
 	stSelRate       = []byte{0x3b, 0xa0, 0xb9, 0xa9} // exchangeRate()
 	stSelBacking    = []byte{0xeb, 0x2c, 0xd2, 0x58} // totalBacking()
 
-	rSelAddLiq = []byte{0x51, 0xc6, 0x59, 0x0a} // addLiquidity(uint256)
-	rSelRemLiq = []byte{0x9c, 0x8f, 0x9f, 0x23} // removeLiquidity(uint256)
-	rSelSwapQ  = []byte{0x57, 0x92, 0x4c, 0xcd} // swapExactQauForToken(uint256)
-	rSelSwapT  = []byte{0x6d, 0xe9, 0xca, 0x14} // swapTokenForQau(uint256,uint256)
+	rSelAddLiq = []byte{0x9c, 0xd4, 0x41, 0xda} // addLiquidity(uint256,uint256)
+	rSelRemLiq = []byte{0x9d, 0x7d, 0xe6, 0xb3} // removeLiquidity(uint256,uint256)
+	rSelSwapQ  = []byte{0x37, 0xc6, 0x89, 0xb3} // swapExactQauForToken(uint256,uint256)
+	rSelSwapT  = []byte{0x60, 0x65, 0x4f, 0x00} // swapTokenForQau(uint256,uint256,uint256)
 )
 
 func addrWord(a string) []byte {

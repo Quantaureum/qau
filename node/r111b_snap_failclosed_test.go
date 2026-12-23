@@ -58,11 +58,10 @@ func TestCompleteSnapSync_NilPivotHeaderFailsClosed(t *testing.T) {
 	}
 }
 
-// With a pivot header present the guard must NOT fire: the session proceeds to
-// the normal completion path (nil blockValidator harness skips the root compare,
-// R62 advance is skipped by currentHeight >= target, and the session completes).
-// Guards against over-tightening the fail-closed check.
-func TestCompleteSnapSync_NilPivotHeaderGuardDoesNotFireWithHeader(t *testing.T) {
+// Audit 2026-12-17: the state-root verification block must also fail closed
+// when no block validator is configured. Previously a nil validator silently
+// skipped root verification and allowed the session to complete.
+func TestCompleteSnapSync_NilValidatorFailsClosedWithHeader(t *testing.T) {
 	s := NewSyncer(nil, nil, nil, nil, 1668)
 
 	s.mu.Lock()
@@ -79,13 +78,13 @@ func TestCompleteSnapSync_NilPivotHeaderGuardDoesNotFireWithHeader(t *testing.T)
 	stillSyncing := s.snapSyncing
 	s.mu.RUnlock()
 
-	if !completed {
-		t.Fatal("a session WITH a pivot header must complete (snapSyncCompleted=true)")
+	if completed {
+		t.Fatal("a session without a block validator must NOT report completion")
 	}
 	if stillSyncing {
-		t.Fatal("session must clear snapSyncing on the happy path")
+		t.Fatal("session must abort when state root cannot be verified")
 	}
-	if atomic.LoadInt32(&s.fullSyncMode) == 1 {
-		t.Fatal("happy path must not force full sync")
+	if atomic.LoadInt32(&s.fullSyncMode) != 1 {
+		t.Fatal("full sync mode must be forced when the validator is missing")
 	}
 }

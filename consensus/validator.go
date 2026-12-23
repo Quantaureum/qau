@@ -373,11 +373,21 @@ func (q *QPOS) verifyAttestationSignature(att *Attestation, validators []*Valida
 		return fmt.Errorf("%w: empty signature", ErrInvalidAttestation)
 	}
 
+	// R8-GHSA-67cm-hwjw-45mx: validate slot/epoch consistency BEFORE any
+	// registry lookup. P2P gossip verifies signatures before ProcessAttestation
+	// checks these fields, so an attacker-chosen Target.Epoch must never reach
+	// session-key resolution.
+	if att.Target.Epoch != SlotToEpoch(att.Slot) {
+		return fmt.Errorf("%w: target epoch %d does not match slot epoch %d",
+			ErrInvalidAttestation, att.Target.Epoch, SlotToEpoch(att.Slot))
+	}
+
 	validator := validators[att.ValidatorIndex]
 
-	// R131: revoked validator identities produce no valid attestations.
-	if q.IsValidatorRevoked(validator.Address) {
-		return fmt.Errorf("%w: validator %d identity is revoked", ErrInvalidAttestation, att.ValidatorIndex)
+	// R131 + R8-GHSA-67cm-hwjw-45mx: historical pre-revocation epochs remain
+	// verifiable; revocation rejects at and after RevocationEpoch.
+	if q.IsValidatorRevokedAtEpoch(validator.Address, att.Target.Epoch) {
+		return fmt.Errorf("%w: validator %d identity is revoked at epoch %d", ErrInvalidAttestation, att.ValidatorIndex, att.Target.Epoch)
 	}
 
 	pubKeyBytes := validator.PublicKeyBytes
@@ -890,9 +900,21 @@ func (q *QPOS) AddStakingValidator(addr types.Address, stake *big.Int) bool {
 	if validatorsCapExceeded(vs.Size()) {
 		return false
 	}
+	// EPOCH-PENALTY-ATOMICITY: a base stake update must not erase a previously
+	// persisted strict epoch stake penalty. Apply the recorded cumulative
+	// penalty to the effective stake passed to the ValidatorSet.
+	effectiveStake := stake
+	if stake != nil {
+		if p := q.epochStakePenalties[addr]; p != nil && p.Sign() > 0 {
+			effectiveStake = new(big.Int).Sub(effectiveStake, p)
+			if effectiveStake.Sign() < 0 {
+				effectiveStake = big.NewInt(0)
+			}
+		}
+	}
 	// C21-004 FIX: Use ValidatorSet's public API instead of directly accessing
 	// internal fields. This ensures proper locking via vs.mu and invariant enforcement.
-	added := vs.AddValidator(addr, stake)
+	added := vs.AddValidator(addr, effectiveStake)
 
 	// Clear shuffle cache when validators change
 	q.shuffleCache = make(map[uint64][]int)
@@ -976,13 +998,48 @@ func (q *QPOS) shiftValidatorIndexedStateLocked(removedIdx int) {
 		}
 		q.slashedValidators = next
 	}
+	// Stored per-slot attestations are resolved against the live, index-
+	// addressed validators slice in tryUpdateFinality. Rewrite their
+	// ValidatorIndex: drop the removed validator's votes and decrement every
+	// index above removedIdx. Without this, a stale index is attributed to
+	// whichever validator shifted into that position. Run this BEFORE
+	// re-keying validatorAttestations because both maps can share the same
+	// *Attestation pointers — filtering must see the pre-shift indices.
+	if len(q.attestations) > 0 {
+		for slot, list := range q.attestations {
+			filtered := list[:0]
+			for _, att := range list {
+				if att == nil {
+					continue
+				}
+				switch {
+				case att.ValidatorIndex == removedIdx:
+					continue
+				case att.ValidatorIndex > removedIdx:
+					att.ValidatorIndex--
+				}
+				filtered = append(filtered, att)
+			}
+			q.attestations[slot] = filtered
+		}
+	}
 	if len(q.validatorAttestations) > 0 {
 		next := make(map[int]map[uint64]*Attestation, len(q.validatorAttestations))
 		for idx, slots := range q.validatorAttestations {
 			switch {
 			case idx < removedIdx:
+				for _, att := range slots {
+					if att != nil {
+						att.ValidatorIndex = idx
+					}
+				}
 				next[idx] = slots
 			case idx > removedIdx:
+				for _, att := range slots {
+					if att != nil {
+						att.ValidatorIndex = idx - 1
+					}
+				}
 				next[idx-1] = slots
 			}
 		}

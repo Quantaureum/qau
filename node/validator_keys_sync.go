@@ -8,9 +8,11 @@
 package node
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/quantaureum/qau/consensus"
 	"github.com/quantaureum/qau/economics"
@@ -76,6 +78,8 @@ func (n *Node) syncValidatorKeysFromBlock(blk *encoding.Block) {
 	if qpos == nil {
 		return
 	}
+	n.vkMu.Lock()
+	defer n.vkMu.Unlock()
 	for _, tx := range blk.Transactions {
 		if tx.Type != encoding.TxTypeValidatorKey || tx.To == nil ||
 			*tx.To != economics.ValidatorKeyRegistryAddress {
@@ -126,6 +130,109 @@ func (n *Node) vkSnapshotPath() string {
 	return filepath.Join(n.config.DataDir, "validator_keys.json")
 }
 
+// blockHasValidatorKeyTx reports whether blk carries a ValidatorKey registry
+// operation (rotation / bind / revoke).
+func blockHasValidatorKeyTx(blk *encoding.Block) bool {
+	if blk == nil {
+		return false
+	}
+	for _, tx := range blk.Transactions {
+		if tx == nil {
+			continue
+		}
+		if tx.Type == encoding.TxTypeValidatorKey && tx.To != nil &&
+			*tx.To == economics.ValidatorKeyRegistryAddress {
+			return true
+		}
+	}
+	return false
+}
+
+// vkReplayOp is one ValidatorKey transaction collected from the block store.
+type vkReplayOp struct {
+	from   types.Address
+	data   []byte
+	height uint64
+	epoch  uint64
+}
+
+// collectVKReplayOps scans [fromHeight, toHeight] for ValidatorKey ops. It does
+// not mutate the registry and fails closed on an unreadable block.
+func (n *Node) collectVKReplayOps(fromHeight, toHeight uint64) ([]vkReplayOp, error) {
+	if n.blockStore == nil || fromHeight > toHeight {
+		return nil, nil
+	}
+	var ops []vkReplayOp
+	for height := fromHeight; height <= toHeight; height++ {
+		blk, err := n.blockStore.GetBlockByHeight(height)
+		if err != nil || blk == nil {
+			return nil, fmt.Errorf("validator-keys replay: block %d unreadable: %v", height, err)
+		}
+		for _, tx := range blk.Transactions {
+			if tx == nil || tx.Type != encoding.TxTypeValidatorKey || tx.To == nil ||
+				*tx.To != economics.ValidatorKeyRegistryAddress {
+				continue
+			}
+			ops = append(ops, vkReplayOp{
+				from:   tx.From,
+				data:   append([]byte(nil), tx.Data...),
+				height: height,
+				epoch:  blk.Header.Epoch,
+			})
+		}
+	}
+	return ops, nil
+}
+
+// replayVKSnapshotsFromChain rebuilds the in-memory registry from the
+// canonical block store from genesis to the current tip and persists the
+// resulting snapshot. It collects all operations BEFORE clearing the live
+// registry, so an unreadable height never leaves a partial registry behind.
+func (n *Node) replayVKSnapshotsFromChain() error {
+	qpos := n.qposForVK()
+	if qpos == nil || n.blockStore == nil {
+		return nil
+	}
+	latestHeight, _ := n.blockStore.GetLatestHeight()
+	if latestHeight == 0 {
+		return nil
+	}
+	ops, err := n.collectVKReplayOps(1, latestHeight)
+	if err != nil {
+		return err
+	}
+
+	// Serialize with live ValidatorKey application. Re-check the tip under
+	// the lock so confirmed blocks committed while we scanned are included;
+	// blocks committed after this point have their post-commit hook blocked on
+	// vkMu and will apply on top of the rebuilt registry.
+	n.vkMu.Lock()
+	defer n.vkMu.Unlock()
+	if after, _ := n.blockStore.GetLatestHeight(); after > latestHeight {
+		more, err := n.collectVKReplayOps(latestHeight+1, after)
+		if err != nil {
+			return err
+		}
+		ops = append(ops, more...)
+	}
+	qpos.ResetVKRegistry()
+	applied := 0
+	for _, op := range ops {
+		if err := qpos.ApplyValidatorKeyTx(op.from, op.data, op.height, op.epoch); err != nil {
+			nodeLog.Warn("vk replay op rejected: h=%d err=%v", op.height, err)
+			continue
+		}
+		applied++
+	}
+	n.persistVKSnapshot()
+	if applied > 0 {
+		nodeLog.Info("validator-keys registry replayed from chain: %d ops", applied)
+	} else {
+		nodeLog.Info("validator-keys registry empty after full replay — snapshot persisted to skip future rescans")
+	}
+	return nil
+}
+
 // loadVKSnapshots restores the registry from snapshot if present, otherwise
 // replays ValidatorKey txs from chain head-to-tail (first boot / snapshot
 // loss). Follows the syncStakingFromChain precedent.
@@ -143,45 +250,47 @@ func (n *Node) loadVKSnapshots() {
 			return
 		}
 	}
-	if n.blockStore == nil {
+	if err := n.replayVKSnapshotsFromChain(); err != nil {
+		nodeLog.Warn("validator-keys replay incomplete: %v", err)
+	}
+}
+
+// runPendingValidatorKeysResync replays the session-key registry from the
+// canonical block store once, after a far-behind sync skipped live key ops.
+// Rate-limited to one attempt per stakingRescanMinIntervalSeconds.
+func (n *Node) runPendingValidatorKeysResync() {
+	if !n.validatorKeysResyncPending.Load() {
 		return
 	}
-	latestHeight, _ := n.blockStore.GetLatestHeight()
-	if latestHeight == 0 {
+	if n.isFarBehindForStakingSync() {
 		return
 	}
-	applied := 0
-	for height := uint64(1); height <= latestHeight; height++ {
-		blk, err := n.blockStore.GetBlockByHeight(height)
-		if err != nil || blk == nil {
-			continue
-		}
-		for _, tx := range blk.Transactions {
-			if tx.Type != encoding.TxTypeValidatorKey || tx.To == nil ||
-				*tx.To != economics.ValidatorKeyRegistryAddress {
-				continue
-			}
-			// Same deterministic per-block epoch as the live path.
-			epoch := blk.Header.Epoch
-			if err := qpos.ApplyValidatorKeyTx(tx.From, tx.Data, height, epoch); err != nil {
-				nodeLog.Warn("vk replay op rejected: h=%d err=%v", height, err)
-				continue
-			}
-			applied++
-		}
+	now := time.Now().Unix()
+	if last := n.validatorKeysResyncLastCheck.Load(); last != 0 &&
+		now-last < stakingRescanMinIntervalSeconds {
+		return
 	}
-	if applied > 0 {
-		nodeLog.Info("validator-keys registry replayed from chain: %d ops", applied)
-		n.persistVKSnapshot()
-	} else {
-		// R111-VK-EMPTY-SNAPSHOT (2026-10-17): persist the (empty) snapshot even
-		// when the replay found no ops. Without this, a chain with zero
-		// ValidatorKey transactions never writes a snapshot, so EVERY boot
-		// re-runs the O(chain height) block scan before P2P binds — hours of
-		// disk-speed grinding on hosts whose blocks.db exceeds RAM.
-		n.persistVKSnapshot()
-		nodeLog.Info("validator-keys registry empty after full replay — snapshot persisted to skip future rescans")
+	if !n.validatorKeysResyncRunning.CompareAndSwap(false, true) {
+		return
 	}
+	n.validatorKeysResyncLastCheck.Store(now)
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		defer n.validatorKeysResyncRunning.Store(false)
+		defer func() {
+			if r := recover(); r != nil {
+				nodeLog.Error("panic in runPendingValidatorKeysResync: %v", r)
+			}
+		}()
+		nodeLog.Info("validator-keys resync: replaying registry from canonical chain")
+		if err := n.replayVKSnapshotsFromChain(); err != nil {
+			nodeLog.Warn("validator-keys resync failed, keeping it queued: %v", err)
+			return
+		}
+		n.validatorKeysResyncPending.Store(false)
+		nodeLog.Info("validator-keys resync complete")
+	}()
 }
 
 // vkEntryToJSON renders a registry entry for RPC.

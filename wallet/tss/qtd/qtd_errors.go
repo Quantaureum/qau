@@ -27,4 +27,5 @@ var (
 	// nor detect duplicate submissions. An attacker could submit commitments for unauthorized participants or duplicate a participant's commitment.
 	ErrInvalidParticipant  = errors.New("qtd: invalid participant not in participant list")
 	ErrDuplicateCommitment = errors.New("qtd: duplicate round1 commitment from same participant")
+	ErrDuplicateReveal     = errors.New("qtd: duplicate round2 reveal from same participant")
 )

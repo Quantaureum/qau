@@ -78,6 +78,7 @@ func TestR30F8_FinalityBoundAcceptsClaimsInsideTheHeaderEpoch(t *testing.T) {
 		{name: "genesis block carries nothing", header: 0, want: true},
 		{name: "both at the header epoch", justified: 5, finalized: 5, header: 5, want: true},
 		{name: "finalized behind justified", justified: 5, finalized: 4, header: 5, want: true},
+		{name: "finalized outruns justified", justified: 4, finalized: 5, header: 5, want: false},
 		{name: "justified one past", justified: 6, finalized: 5, header: 5, want: false},
 		{name: "finalized one past", justified: 5, finalized: 6, header: 5, want: false},
 		{name: "overflowed claim", justified: ^uint64(0), finalized: ^uint64(0), header: 5, want: false},

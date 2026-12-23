@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/quantaureum/qau/core"
 	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/qaudb/block"
 	"github.com/quantaureum/qau/qaudb/db"
@@ -113,13 +114,13 @@ func pivotMarker_pivotHeader(t *testing.T, p *pivotMarker_incidentShape, parent 
 
 // stageSnapSession stages a snap session at the given pivot the way the
 // production session ends: the account set is buffered, the pivot header
-// (with the verifiable state root) is known, and the state-root check is
-// skipped via a nil validator (the R111B harness pattern).
+// (with the verifiable state root) is known, and a validator is present so
+// state-root verification runs instead of failing closed.
 func (p *pivotMarker_incidentShape) stageSnapSession(t *testing.T, pivotHeight uint64, pivotHeader *encoding.BlockHeader) {
 	t.Helper()
 	addr, accData := pivotMarker_testAccount(t)
 	p.s.mu.Lock()
-	p.s.blockValidator = nil
+	p.s.blockValidator = core.NewBlockValidator(1333, 30000000)
 	p.s.snapSyncing = true
 	p.s.snapTargetBlock = pivotHeight
 	p.s.snapTargetHeader = pivotHeader
@@ -387,14 +388,14 @@ func TestSnapPivotMarker_PivotInstallFailureFailsClosed(t *testing.T) {
 	// every retry attempt.
 	conflictingHeader := r38p1_08_makeValidChildHeader(blocks[0].Header)
 	conflictingHeader.Signature = make([]byte, 3293)
-	conflictingHeader.StateRoot = types.Hash{0xCC}
+	conflictingHeader.StateRoot = root
 	conflictingHeader.ReceiptRoot = types.Hash{0xDD}
 	if block.ComputeBlockHash(conflictingHeader) == block.ComputeBlockHash(blocks[1].Header) {
 		t.Fatal("precondition: the conflicting header must hash differently from the stored pivot")
 	}
 
 	p.s.mu.Lock()
-	p.s.blockValidator = nil
+	p.s.blockValidator = core.NewBlockValidator(1333, 30000000)
 	p.s.snapSyncing = true
 	p.s.snapTargetBlock = 2
 	p.s.snapTargetHeader = conflictingHeader

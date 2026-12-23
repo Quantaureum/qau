@@ -512,6 +512,42 @@ func (vs *ValidatorSet) Validators() []*Validator {
 	return result
 }
 
+// ValidatorLivenessEntry is a lightweight projection of a validator used by
+// the R118 proposer-liveness gate and its census resolver. It carries only
+// the fields liveness needs so the per-slot proposer path does not pay the
+// deep-copy cost of Validators()/GetValidatorByIndex (stakes + pubkeys).
+type ValidatorLivenessEntry struct {
+	Address types.Address
+	Active  bool
+}
+
+// LivenessSnapshot returns the live validator list projected to
+// (Address, Active) in live insertion order. The snapshot is a copy made
+// under vs.mu, so callers may retain it without holding the lock.
+func (vs *ValidatorSet) LivenessSnapshot() []ValidatorLivenessEntry {
+	vs.mu.RLock()
+	defer vs.mu.RUnlock()
+	out := make([]ValidatorLivenessEntry, len(vs.validators))
+	for i, v := range vs.validators {
+		if v == nil {
+			continue
+		}
+		out[i] = ValidatorLivenessEntry{Address: v.Address, Active: v.Active}
+	}
+	return out
+}
+
+// ValidatorAddressAt returns the address at live index idx without copying
+// the full validator. Used by the R118 liveness exclusion scan.
+func (vs *ValidatorSet) ValidatorAddressAt(idx int) (types.Address, bool) {
+	vs.mu.RLock()
+	defer vs.mu.RUnlock()
+	if idx < 0 || idx >= len(vs.validators) || vs.validators[idx] == nil {
+		return types.Address{}, false
+	}
+	return vs.validators[idx].Address, true
+}
+
 // TotalStake returns the total stake of all active validators
 func (vs *ValidatorSet) TotalStake() *big.Int {
 	// CON-ELEC-01 FIX: read under the lock (see Validators()); ReduceStake and
@@ -842,6 +878,47 @@ func (vs *ValidatorSet) ReduceStake(index int, penalty *big.Int) bool {
 	if cb != nil {
 		// P3-NODE-06 FIX (R30, 2026-07-27): wrap callback in safeCallback
 		// so a panic cannot kill the caller's goroutine.
+		safeCallback("ValidatorSet.onStakeChanged", func() { cb(cbAddr, cbStake) })
+	}
+	return true
+}
+
+// AdjustStake adds delta (negative to reduce, positive to increase) to the
+// validator's stake, clamping at zero, preserving its Active flag and updating
+// cumulative stakes/callback. Audit run-2: rollback reconciliation can restore
+// a previously collected epoch penalty, which needs an increase path that does
+// not reactivate the validator via AddValidator.
+func (vs *ValidatorSet) AdjustStake(index int, delta *big.Int) bool {
+	vs.mu.Lock()
+	if index < 0 || index >= len(vs.validators) {
+		vs.mu.Unlock()
+		return false
+	}
+	if delta == nil {
+		vs.mu.Unlock()
+		return false
+	}
+	v := vs.validators[index]
+	if v.Stake == nil {
+		v.Stake = big.NewInt(0)
+	}
+	newStake := new(big.Int).Add(v.Stake, delta)
+	if newStake.Sign() < 0 {
+		newStake = big.NewInt(0)
+	}
+	v.Stake = newStake
+	vs.recomputeCumulativeStakesLocked()
+
+	var cb func(types.Address, *big.Int)
+	var cbAddr types.Address
+	var cbStake *big.Int
+	if vs.onStakeChanged != nil {
+		cb = vs.onStakeChanged
+		cbAddr = v.Address
+		cbStake = new(big.Int).Set(v.Stake)
+	}
+	vs.mu.Unlock()
+	if cb != nil {
 		safeCallback("ValidatorSet.onStakeChanged", func() { cb(cbAddr, cbStake) })
 	}
 	return true

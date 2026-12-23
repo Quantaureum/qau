@@ -746,6 +746,17 @@ func (q *QPOS) MarkValidatorSlashedByAddress(addr types.Address, permanent bool,
 
 	index := q.validators.GetValidatorIndex(addr)
 	if index < 0 {
+		// Audit run-2: a permanently slashed validator may already have left
+		// the active set (e.g. after a full unstake). Permanence must still be
+		// recorded in the address set so the withdraw gate remains closed;
+		// only temporary slashes require a live validator entry to unjail.
+		if permanent {
+			if q.permanentlySlashedAddrs == nil {
+				q.permanentlySlashedAddrs = make(map[types.Address]bool)
+			}
+			q.permanentlySlashedAddrs[addr] = true
+			return nil
+		}
 		return fmt.Errorf("validator %x not found in validator set", addr[:8])
 	}
 
@@ -995,6 +1006,177 @@ func (q *QPOS) IsSlashed(validatorIndex int) bool {
 	defer q.mu.RUnlock()
 	_, slashed := q.slashedValidators[validatorIndex]
 	return slashed
+}
+
+// DebitValidatorStakeForPenalty reduces a validator's consensus stake by up to
+// amount and returns the amount actually collected (R8-GHSA-mf75-3m76-43c8).
+// Legacy immediate epoch-penalty path (pre EPOCH-PENALTY-ATOMICITY activation).
+func (q *QPOS) DebitValidatorStakeForPenalty(addr types.Address, amount *big.Int) *big.Int {
+	if q == nil || amount == nil || amount.Sign() <= 0 {
+		return big.NewInt(0)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.validators == nil {
+		return big.NewInt(0)
+	}
+	idx := q.validators.GetValidatorIndex(addr)
+	if idx < 0 {
+		return big.NewInt(0)
+	}
+	v := q.validators.GetValidatorByIndex(idx)
+	if v == nil || v.Stake == nil || v.Stake.Sign() <= 0 {
+		return big.NewInt(0)
+	}
+	take := new(big.Int).Set(amount)
+	if take.Cmp(v.Stake) > 0 {
+		take.Set(v.Stake)
+	}
+	if !q.validators.ReduceStake(idx, take) {
+		return big.NewInt(0)
+	}
+	return take
+}
+
+// GetValidatorStake returns a copy of the validator's current effective
+// consensus stake, or zero when the validator is unknown.
+func (q *QPOS) GetValidatorStake(addr types.Address) *big.Int {
+	if q == nil {
+		return big.NewInt(0)
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.validators == nil {
+		return big.NewInt(0)
+	}
+	v := q.validators.GetValidator(addr)
+	if v == nil || v.Stake == nil {
+		return big.NewInt(0)
+	}
+	return new(big.Int).Set(v.Stake)
+}
+
+// ApplyEpochStakePenalty applies an already-persisted strict epoch stake
+// penalty to the in-memory consensus stake after the boundary block has been
+// accepted. The cumulative ledger map is updated alongside the stake so later
+// stake updates and rollback reconciliation stay consistent.
+func (q *QPOS) ApplyEpochStakePenalty(addr types.Address, amount *big.Int) *big.Int {
+	if q == nil || amount == nil || amount.Sign() <= 0 {
+		return big.NewInt(0)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.validators == nil {
+		return big.NewInt(0)
+	}
+	idx := q.validators.GetValidatorIndex(addr)
+	if idx < 0 {
+		return big.NewInt(0)
+	}
+	v := q.validators.GetValidator(addr)
+	if v == nil || v.Stake == nil || v.Stake.Sign() <= 0 {
+		return big.NewInt(0)
+	}
+	take := new(big.Int).Set(amount)
+	if take.Cmp(v.Stake) > 0 {
+		take.Set(v.Stake)
+	}
+	if !q.validators.AdjustStake(idx, new(big.Int).Neg(take)) {
+		return big.NewInt(0)
+	}
+	if q.epochStakePenalties == nil {
+		q.epochStakePenalties = make(map[types.Address]*big.Int)
+	}
+	prev := q.epochStakePenalties[addr]
+	if prev == nil {
+		prev = big.NewInt(0)
+	}
+	q.epochStakePenalties[addr] = new(big.Int).Add(prev, take)
+	return take
+}
+
+// ReconcileEpochStakePenalties makes the in-memory validator stakes match the
+// authoritative cumulative penalty ledger loaded from deterministic state
+// storage (startup hydration, fork rollback, rebuild baseline rewind). Only
+// the difference from the last applied ledger is moved, preserving other stake
+// changes (staking/unstaking). Entries for addresses not currently in the
+// validator set are retained so a later re-stake still applies the penalty.
+func (q *QPOS) ReconcileEpochStakePenalties(ledger map[types.Address]*big.Int) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.epochStakePenalties == nil {
+		q.epochStakePenalties = make(map[types.Address]*big.Int)
+	}
+	keys := make(map[types.Address]struct{}, len(q.epochStakePenalties)+len(ledger))
+	for addr := range q.epochStakePenalties {
+		keys[addr] = struct{}{}
+	}
+	for addr := range ledger {
+		keys[addr] = struct{}{}
+	}
+	for addr := range keys {
+		oldP := q.epochStakePenalties[addr]
+		if oldP == nil {
+			oldP = big.NewInt(0)
+		}
+		newP := big.NewInt(0)
+		if raw := ledger[addr]; raw != nil && raw.Sign() > 0 {
+			newP = new(big.Int).Set(raw)
+		}
+		delta := new(big.Int).Sub(newP, oldP)
+		if delta.Sign() != 0 && q.validators != nil {
+			if idx := q.validators.GetValidatorIndex(addr); idx >= 0 {
+				if delta.Sign() > 0 {
+					v := q.validators.GetValidator(addr)
+					if v != nil && v.Stake != nil && v.Stake.Sign() > 0 {
+						take := new(big.Int).Set(delta)
+						if take.Cmp(v.Stake) > 0 {
+							take.Set(v.Stake)
+						}
+						if take.Sign() > 0 {
+							q.validators.AdjustStake(idx, new(big.Int).Neg(take))
+						}
+					}
+				} else {
+					q.validators.AdjustStake(idx, new(big.Int).Neg(delta))
+				}
+			}
+		}
+		if newP.Sign() > 0 {
+			q.epochStakePenalties[addr] = newP
+		} else {
+			delete(q.epochStakePenalties, addr)
+		}
+	}
+}
+
+// IsPermanentlySlashedAddress reports whether addr is a validator with a
+// permanent slashing entry (double-signing / surround-vote class) or in the
+// permanent-slashed address set. Temporary jails are not reported.
+//
+// R123-GHSA-m3h2: used by the transaction executor to block withdrawal of
+// contract-backed unstake principal for permanently slashed accounts.
+func (q *QPOS) IsPermanentlySlashedAddress(addr types.Address) bool {
+	if q == nil {
+		return false
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.permanentlySlashedAddrs != nil && q.permanentlySlashedAddrs[addr] {
+		return true
+	}
+	if q.validators == nil {
+		return false
+	}
+	idx := q.validators.GetValidatorIndex(addr)
+	if idx < 0 {
+		return false
+	}
+	entry, ok := q.slashedValidators[idx]
+	return ok && entry != nil && entry.Permanent
 }
 
 // GetSlashedValidators returns a snapshot of all slashed validators.

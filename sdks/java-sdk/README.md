@@ -45,62 +45,32 @@ try (QuantaureumClient client = QuantaureumSDK.createClient("http://localhost:85
 
 ### Create an Account
 
+Account creation is fail-closed: Quantaureum requires Dilithium3 keys
+(address = last 20 bytes of SHA3-256 over the 1952-byte public key), so this
+secp256k1-only SDK cannot create spendable accounts. `Account.create()`,
+`Account.fromPrivateKey(...)`, `Account.fromPrivateKeyHex(...)`, and
+`Account.fromMnemonic(...)` all throw `UnsupportedOperationException`. Use the
+canonical Go SDK (`sdks/go-sdk`) or another Dilithium3-capable signer.
+
 ```java
 import com.quantaureum.sdk.accounts.Account;
 
-// Create a new random account
-Account account = Account.create();
-System.out.println("Address: " + account.getAddress());
-
-// Create from private key
-Account account = Account.fromPrivateKeyHex("0x...");
-
-// Note: Account.fromMnemonic is fail-closed — the canonical Quantaureum
-// mnemonic derivation is Dilithium3-based (HKDF-SHA256 at m/44'/1668'/0'/0/0)
-// and cannot be reproduced by this SDK. Derive the key with the canonical Go
-// SDK or the node's mnemonic2key tool, then import it from the private key.
-
-// Generate a new mnemonic
+// Generate a new BIP-39 mnemonic (still supported)
 String mnemonic = Account.generateMnemonic();
+
+// Account.create() / fromPrivateKey / fromPrivateKeyHex / fromMnemonic
+// always throw UnsupportedOperationException.
 ```
 
-### Send a Transaction
+### Send a Transaction / Sign a Message (Not Supported)
 
-```java
-import com.quantaureum.sdk.types.*;
-
-// Build transaction
-TransactionRequest tx = TransactionRequest.builder()
-    .to(Address.fromHex("0x..."))
-    .value(Convert.etherToWei("1.0"))
-    .gas(21000)
-    .gasPrice(client.getGasPrice())
-    .nonce(client.getNonce(account.getAddress()))
-    .build();
-
-// Sign and send
-SignedTransaction signedTx = account.signTransaction(tx, client.getChainId());
-Hash txHash = client.sendTransaction(signedTx);
-System.out.println("Transaction hash: " + txHash);
-
-// Wait for receipt
-TransactionReceipt receipt = client.getTransactionReceipt(txHash).orElseThrow();
-System.out.println("Status: " + (receipt.isSuccess() ? "Success" : "Failed"));
-```
-
-### Sign a Message
-
-```java
-import com.quantaureum.sdk.accounts.Signature;
-
-// Sign a message
-byte[] message = "Hello, Quantaureum!".getBytes();
-Signature signature = account.signMessage(message);
-
-// Recover signer
-Address signer = signature.recover(message);
-assert signer.equals(account.getAddress());
-```
+The Java SDK is read-only for chain interaction because it cannot create a
+spendable Quantaureum account. `Account.create()`, `fromPrivateKey(...)`,
+`fromPrivateKeyHex(...)`, and `fromMnemonic(...)` always throw
+`UnsupportedOperationException`; no `Account` instance can be constructed, so
+transaction/message signing is unreachable. Build and sign transactions with
+the canonical Go SDK (`sdks/go-sdk`) or another Dilithium3-capable signer, then
+submit the raw signed transaction through `QuantaureumClient`.
 
 ### Utility Functions
 
@@ -144,14 +114,14 @@ boolean valid = Address.isValid("0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00");
 
 | Method | Description |
 |--------|-------------|
-| `create()` | Create new random account |
-| `fromPrivateKey(bytes)` | Create from private key bytes |
-| `fromPrivateKeyHex(hex)` | Create from hex private key |
+| `create()` | Not supported: always throws `UnsupportedOperationException` (secp256k1 accounts are unspendable) |
+| `fromPrivateKey(bytes)` | Not supported: always throws `UnsupportedOperationException` |
+| `fromPrivateKeyHex(hex)` | Not supported: always throws `UnsupportedOperationException` |
 | `fromMnemonic(phrase)` | Not supported: always throws `UnsupportedOperationException` (canonical derivation is Dilithium3-based) |
 | `generateMnemonic()` | Generate new mnemonic |
-| `getAddress()` | Get account address |
-| `signMessage(message)` | Sign a message |
-| `signTransaction(tx, chainId)` | Sign a transaction |
+| `getAddress()` | Unreachable: no `Account` instance can be constructed |
+| `signMessage(message)` | Unreachable: no `Account` instance can be constructed (secp256k1 signing unsupported) |
+| `signTransaction(tx, chainId)` | Unreachable: no `Account` instance can be constructed (secp256k1 signing unsupported) |
 
 ### Types
 

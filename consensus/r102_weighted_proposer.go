@@ -166,12 +166,25 @@ func (q *QPOS) buildWeightedEpochTableLocked(epoch uint64) *weightedEpochTable {
 		cum:   make([]*big.Int, 0, n),
 		total: big.NewInt(0),
 	}
+	// R118-ETH-LIVENESS (2026-12-21): fold the epoch's liveness exclusion
+	// into the table — an excluded validator carries zero proposer weight
+	// for this epoch. Deterministic: the exclusion is derived from canonical
+	// chain data via the provider, exactly as the legacy shuffle scan in
+	// GetProposerForSlot / getProposerIndexForSlotUnlocked derives it.
+	excluded := q.livenessGateSnapshotLocked().excluded(epoch, q.validators)
 	running := big.NewInt(0)
 	for i := 0; i < n; i++ {
 		// Direct map read (caller holds the WRITE lock — IsSlashed would
 		// self-RLock and deadlock here).
 		if _, slashed := q.slashedValidators[i]; slashed || !isValidatorActive(q.validators, i) {
 			continue
+		}
+		if len(excluded) > 0 {
+			if addr, ok := q.validators.ValidatorAddressAt(i); ok {
+				if _, isExcluded := excluded[addr]; isExcluded {
+					continue
+				}
+			}
 		}
 		v := q.validators.GetValidatorByIndex(i)
 		if v == nil || v.Stake == nil || v.Stake.Sign() <= 0 {

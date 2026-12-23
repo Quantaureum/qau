@@ -60,6 +60,63 @@ func newRestoreVerifyCmd() *cobra.Command {
 	}
 }
 
+// R123-GHSA-22x9: extraction limits for qauctl restore. The archive is
+// untrusted input (report GHSA-22x9-ww2m-h9vj): every entry is normalized and
+// confined to dataDir, --skip-keystore is evaluated on the canonical path,
+// symlinks are never followed, header-supplied permission bits are ignored
+// (files always 0600, directories 0700) and the total extracted bytes are
+// capped. restoreMaxTotalBytes is a variable so tests can lower it.
+var restoreMaxTotalBytes int64 = 64 << 30 // 64 GiB
+
+const (
+	restoreMaxSingleFileBytes int64 = 1 << 30 // 1 GiB per file
+	restoreFileMode                 = 0o600
+	restoreDirMode                  = 0o700
+)
+
+// restorePathIsKeystore reports whether a cleaned archive path (already
+// normalized and slash-separated) lives under the keystore directory.
+func restorePathIsKeystore(cleanSlash string) bool {
+	return cleanSlash == "keystore" || strings.HasPrefix(cleanSlash, "keystore/")
+}
+
+// ensureRestorePathSafe rejects a restore target when any existing component
+// of the path below root is a symlink, or when an existing non-directory or
+// directory conflicts with the entry type. Missing components are fine (they
+// are created under root by the caller).
+func ensureRestorePathSafe(root, target string, wantDir bool) error {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("illegal tar entry path escapes data directory: %s", target)
+	}
+	cur := root
+	parts := strings.Split(rel, string(filepath.Separator))
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				return nil // remaining components will be created by MkdirAll/OpenFile
+			}
+			return fmt.Errorf("failed to inspect restore path %s: %w", cur, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to follow existing symlink in restore path: %s", cur)
+		}
+		last := i == len(parts)-1
+		if !last && !info.IsDir() {
+			return fmt.Errorf("restore path component is not a directory: %s", cur)
+		}
+		if last && !wantDir && info.IsDir() {
+			return fmt.Errorf("refusing to overwrite directory with regular file: %s", cur)
+		}
+	}
+	return nil
+}
+
 func restoreBackup(backupPath string, force, skipKeystore bool) error {
 	// Check if backup file exists
 	if _, err := os.Stat(backupPath); os.IsNotExist(err) {
@@ -108,6 +165,7 @@ func restoreBackup(backupPath string, force, skipKeystore bool) error {
 
 	fmt.Println("Restoring from backup...")
 	restoredFiles := 0
+	var totalExtracted int64
 
 	for {
 		header, err := tarReader.Next()
@@ -118,19 +176,24 @@ func restoreBackup(backupPath string, force, skipKeystore bool) error {
 			return fmt.Errorf("failed to read tar entry: %w", err)
 		}
 
-		// Skip keystore if requested
-		if skipKeystore && strings.HasPrefix(header.Name, "keystore") {
+		// #nosec audit-remediation R12-2: Tar Slip path traversal defense
+		// Layer 1: Clean the path and reject absolute paths or parent references
+		// R123-GHSA-22x9: canonicalize BEFORE the skip-keystore check so an
+		// alias such as ./keystore/x or chaindata/../keystore/x cannot bypass
+		// --skip-keystore and overwrite the keystore.
+		if filepath.IsAbs(header.Name) {
+			return fmt.Errorf("illegal tar entry path (absolute): %s", header.Name)
+		}
+		cleanName := filepath.Clean(header.Name)
+		if cleanName == "." || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) || strings.HasPrefix(cleanName, string(filepath.Separator)) || filepath.IsAbs(cleanName) {
+			return fmt.Errorf("illegal tar entry path (traversal attempt): %s", header.Name)
+		}
+		cleanSlash := filepath.ToSlash(cleanName)
+		if skipKeystore && restorePathIsKeystore(cleanSlash) {
 			if verbose {
 				fmt.Printf("  Skipping %s\n", header.Name)
 			}
 			continue
-		}
-
-		// #nosec audit-remediation R12-2: Tar Slip path traversal defense
-		// Layer 1: Clean the path and reject absolute paths or parent references
-		cleanName := filepath.Clean(header.Name)
-		if strings.HasPrefix(cleanName, "..") || strings.HasPrefix(cleanName, string(filepath.Separator)) {
-			return fmt.Errorf("illegal tar entry path (traversal attempt): %s", header.Name)
 		}
 
 		// Layer 2: Create target path and verify it stays within dataDir
@@ -149,32 +212,67 @@ func restoreBackup(backupPath string, force, skipKeystore bool) error {
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, os.FileMode(header.Mode).Perm()); err != nil { //nolint:gosec,G115
+			// R123-GHSA-22x9: never follow symlinks and ignore header mode bits.
+			if err := ensureRestorePathSafe(dataDir, targetPath, true); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(targetPath, restoreDirMode); err != nil {
 				return fmt.Errorf("failed to create directory %s: %w", targetPath, err)
 			}
 
 		case tar.TypeReg:
+			// R123-GHSA-22x9: reject symlink paths, header sizes beyond the
+			// per-file or remaining total budget, and write with a fixed 0600
+			// mode (header.Mode is untrusted, could be 0777/setuid).
+			if err := ensureRestorePathSafe(dataDir, targetPath, false); err != nil {
+				return err
+			}
+			if header.Size < 0 || header.Size > restoreMaxSingleFileBytes {
+				return fmt.Errorf("tar entry %s size %d exceeds restore limit %d", header.Name, header.Size, restoreMaxSingleFileBytes)
+			}
+			if totalExtracted > restoreMaxTotalBytes-header.Size {
+				return fmt.Errorf("restore archive exceeds total extraction limit of %d bytes", restoreMaxTotalBytes)
+			}
 			// Ensure parent directory exists
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0750); err != nil {
+			if err := os.MkdirAll(filepath.Dir(targetPath), restoreDirMode); err != nil {
 				return fmt.Errorf("failed to create parent directory: %w", err)
 			}
 
-			outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode).Perm()) // #nosec G115 -- Perm() masks to 9 bits
+			outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, restoreFileMode)
 			if err != nil {
 				return fmt.Errorf("failed to create file %s: %w", targetPath, err)
 			}
 
-			const maxSingleFileSize = 1 << 30
-			if _, err := io.Copy(outFile, io.LimitReader(tarReader, maxSingleFileSize)); err != nil { // #nosec G110 G104
-				outFile.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
-				return fmt.Errorf("failed to write file %s: %w", targetPath, err)
+			written, copyErr := io.Copy(outFile, io.LimitReader(tarReader, header.Size)) // #nosec G110
+			closeErr := outFile.Close()
+			if copyErr != nil {
+				_ = os.Remove(targetPath)
+				return fmt.Errorf("failed to write file %s: %w", targetPath, copyErr)
 			}
-			outFile.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
+			if written != header.Size {
+				_ = os.Remove(targetPath)
+				return fmt.Errorf("tar entry %s truncated: wrote %d of %d bytes", header.Name, written, header.Size)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("failed to close file %s: %w", targetPath, closeErr)
+			}
+			// Enforce the mode on pre-existing files too (OpenFile keeps the old mode).
+			if err := os.Chmod(targetPath, restoreFileMode); err != nil {
+				return fmt.Errorf("failed to set permissions on %s: %w", targetPath, err)
+			}
+			totalExtracted += written
 			restoredFiles++
 
 			if verbose {
 				fmt.Printf("  Restored %s\n", header.Name)
 			}
+
+		case tar.TypeSymlink, tar.TypeLink:
+			// R123-GHSA-22x9: never materialize links from an untrusted backup.
+			return fmt.Errorf("refusing tar link entry %s (symlink/hardlink entries are not allowed)", header.Name)
+
+		default:
+			// Other in-band metadata entries carry no filesystem object.
 		}
 	}
 
