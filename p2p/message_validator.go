@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/quantaureum/qau/consensus"
+	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/types"
 	"github.com/quantaureum/qau/wallet/tss/protocol"
 	"github.com/quantaureum/qau/wallet/tss/protocol/dilithium3v1"
@@ -465,6 +466,25 @@ func NewMessageValidator() *MessageValidator {
 	v.RegisterValidator(MsgTypeShardAttestation, &sizeRangeValidator{minSize: 32, maxSize: 4 * 1024})
 	v.RegisterValidator(MsgTypeCrossShardMsg, &sizeRangeValidator{minSize: 32, maxSize: 64 * 1024})
 	v.RegisterValidator(MsgTypeCrossShardReceipt, &sizeRangeValidator{minSize: 32, maxSize: 4 * 1024})
+
+	// P0-10 DAS registration: register validators for the danksharding DAS
+	// protocol message types (50-53). Without these, ValidateRawMessage
+	// rejects every inbound DAS frame with ErrInvalidMessageType in readLoop
+	// BEFORE it reaches handleDASProtocol, and readLoop classifies that
+	// rejection as a ViolationBadMessage penalty against the SENDING peer
+	// and its IP — penalizing honest DAS-sampling validators. The bounds
+	// mirror handleDASProtocol's own envelope checks: sample request and
+	// response are fixed-size wire structs (encoding.DASSampleRequestSize /
+	// encoding.DASSampleResponseSize, which include the P1-12 RequestID
+	// field); attestations are variable but bounded at the handler's 10KB
+	// cap, with the decoder's minimum (61 fixed bytes + 4-byte signature
+	// length prefix = 65; aggregate decoder floor 20) as the lower bound.
+	// Malformed frames still fail here with ErrInvalidMessageFormat and are
+	// penalized as before — only the honest-type rejection is removed.
+	v.RegisterValidator(MsgTypeDASSampleReq, &sizeRangeValidator{minSize: encoding.DASSampleRequestSize, maxSize: encoding.DASSampleRequestSize})
+	v.RegisterValidator(MsgTypeDASSampleResp, &sizeRangeValidator{minSize: encoding.DASSampleResponseSize, maxSize: encoding.DASSampleResponseSize})
+	v.RegisterValidator(MsgTypeDASAttestation, &sizeRangeValidator{minSize: 65, maxSize: 10 * 1024})
+	v.RegisterValidator(MsgTypeDASAggregateAttest, &sizeRangeValidator{minSize: 20, maxSize: 10 * 1024})
 
 	// L16-009 FIX: Start cleanup goroutine by default to prevent unbounded
 	// growth of seenMessages map. Uses context.Background() so the goroutine

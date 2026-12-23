@@ -347,10 +347,13 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// Fall-through: legacy path with RLock re-acquired.
 	}
 
-	// Try cache under read lock (common fast path).
+	// Try cache under read lock (common fast path). A valid entry is a
+	// permutation of exactly the snapshot's n positions; anything else is
+	// treated as a miss so the write-locked path below recomputes (and
+	// replaces) it.
 	shuffled := q.shuffleCache[epoch]
 	var shuffledCopy []int
-	if shuffled != nil {
+	if shuffled != nil && len(shuffled) == n {
 		shuffledCopy = make([]int, len(shuffled))
 		copy(shuffledCopy, shuffled)
 		q.mu.RUnlock()
@@ -370,9 +373,6 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		q.mu.RUnlock()
 
 		// Store in cache under write lock (brief, rare path).
-		// Guard with a pointer-equality check so we don't cache a shuffle
-		// computed for a validator set that has since been replaced by
-		// updateValidatorSet / AddStakingValidator (which also clear the cache).
 		//
 		// R88-B (2026-08-29): coldStartEpochs is ALSO marked here, under the
 		// WRITE lock — computeDeterministicShuffleForEpoch itself no longer
@@ -384,14 +384,39 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// IsProposerScheduleReadyForSlot checks refuse to act on the fallback
 		// shuffle.
 		q.mu.Lock()
-		if q.validators == validators {
-			if _, exists := q.shuffleCache[epoch]; !exists {
-				q.shuffleCache[epoch] = computed
-				q.evictStaleShuffleCacheLocked()
+		// Freshness re-validation under the write lock: a concurrent
+		// AddStakingValidator / RemoveStakingValidator mutates the set in
+		// place (pointer unchanged, ValidatorCount changed) and clears the
+		// caches, and updateValidatorSet swaps the set — any of these can
+		// land between our RLock snapshot and this Lock, so a pointer guard
+		// alone would let the !exists check below store a shuffle computed
+		// for the stale n (the R38-P1-10 pointer guard cannot see in-place
+		// mutations). If the live set no longer matches the snapshot,
+		// re-derive it and recompute the shuffle under this lock before
+		// storing (computeDeterministicShuffleForEpoch is safe to call under
+		// the write lock — GetCommitteeForSlot already does).
+		if cur := q.validators; cur == nil || cur.ValidatorCount() != n {
+			if cur == nil || cur.ValidatorCount() == 0 {
+				q.mu.Unlock()
+				return nil, ErrNotProposer
 			}
-			if coldStart {
-				q.coldStartEpochs[epoch] = struct{}{}
-			}
+			validators = cur
+			n = cur.ValidatorCount()
+			computed, coldStart = q.computeDeterministicShuffleForEpoch(epoch, n)
+			shuffledCopy = make([]int, len(computed))
+			copy(shuffledCopy, computed)
+		} else if cur != validators {
+			// Same-size set swap: the permutation depends only on
+			// (epoch, n), so the computed shuffle stays valid — adopt the
+			// new set for the index→validator resolution below.
+			validators = cur
+		}
+		if cached, exists := q.shuffleCache[epoch]; !exists || len(cached) != n {
+			q.shuffleCache[epoch] = computed
+			q.evictStaleShuffleCacheLocked()
+		}
+		if coldStart {
+			q.coldStartEpochs[epoch] = struct{}{}
 		}
 		q.mu.Unlock()
 	}

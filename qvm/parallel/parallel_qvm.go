@@ -375,6 +375,29 @@ func (pq *ParallelQVM) validateResults() bool {
 
 		for addr, reads := range result.ReadSet {
 			for key, readVersion := range reads {
+				// FIX(run-02): A read satisfied by the transaction's own
+				// write (isolatedStateWrapper records it with
+				// Version.TxIndex == reader) is a self-read and validates
+				// trivially: the tx's own final write is deterministic
+				// within the incarnation, and stale-incarnation results
+				// were already rejected above. getFinalWriteVersion scans
+				// only writers i < txIdx, so without this case every
+				// write-then-read pattern (SSTORE-then-SLOAD,
+				// mint-then-balance-check) was misclassified as a
+				// cross-tx conflict, failing validation MaxRetries times
+				// and forcing the sequential fallback every batch.
+				if readVersion.TxIndex == txIdx {
+					selfWrite, wrote := finalWrites[addr][key]
+					if !wrote || selfWrite.TxIndex != txIdx {
+						// Recorded as a self-read but the transaction does
+						// not finally own the key: malformed/stale read
+						// set — fail closed.
+						pq.markForRetry(txIdx)
+						return false
+					}
+					continue
+				}
+
 				// Find the final write version for this key
 				finalWriteTx := pq.getFinalWriteVersion(addr, key, txIdx, finalWrites)
 
@@ -899,6 +922,20 @@ func (pq *ParallelQVM) applyStateChanges(changes *StateChanges) {
 
 	changes.mu.RLock()
 	defer changes.mu.RUnlock()
+
+	// FIX(run-02): consume SELFDESTRUCT flags. The parallel execution
+	// adapter (qvmStateAdapter.SelfDestruct) only records the flag, so
+	// destruction must be materialized here — mirroring the sequential
+	// qvmStateDBAdapter.SelfDestruct, which zeroes balance, nonce and code
+	// (the interpreter already transferred the remaining balance to the
+	// beneficiary via SetBalance before marking the flag). Applied BEFORE
+	// the merged writes below so a later transaction re-crediting the
+	// address in the same batch wins, matching serial order.
+	for addr := range changes.SelfDestructed {
+		pq.baseState.SetBalance(addr, big.NewInt(0))
+		pq.baseState.SetNonce(addr, 0)
+		pq.baseState.SetCode(addr, nil)
+	}
 
 	for addr, balance := range changes.Balances {
 		pq.baseState.SetBalance(addr, balance)

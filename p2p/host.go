@@ -5397,6 +5397,20 @@ func (h *Host) handleNeighbors(msg *Message) {
 		nodes = nodes[:maxNodesPerMessage]
 	}
 	for _, n := range nodes {
+		// Sibling-control parity with the UDP NEIGHBORS handler
+		// (p2p/discover/udp.go): pre-filter each advertised node with
+		// ValidateNodeID BEFORE touching the table. Table.addNodeInternal
+		// charges DecreaseReputation(n.ID(), 10) when ValidateNodeID fails,
+		// so feeding it attacker-fabricated (ID, unroutable-IP) pairs lets a
+		// connected peer poison the discovery reputation of arbitrary honest
+		// node IDs and block their table admission until the reputation
+		// decay cycle restores them. Dropping invalid nodes here keeps the
+		// misattributed penalty out of the table entirely.
+		if err := discover.ValidateNodeID(n); err != nil {
+			hostLog.Debug("handleNeighbors: dropping invalid node from Neighbors response",
+				map[string]any{"err": err.Error()})
+			continue
+		}
 		peerID := h.enodeIDToPeerID(n.ID())
 		if h.config.WhitelistOnly && !h.trustedPeers[peerID] {
 			continue

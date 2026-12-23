@@ -42,8 +42,28 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 	slotInEpoch := slot % SlotsPerEpoch
 
 	q.mu.Lock()
+	// Freshness re-validation under the write lock: a concurrent
+	// AddStakingValidator / RemoveStakingValidator mutates the set in place
+	// (pointer unchanged, ValidatorCount changed) and clears the caches, and
+	// updateValidatorSet swaps the set — any of these can land between our
+	// RLock snapshot above and this Lock. Recomputing with the stale n and
+	// storing unconditionally would re-pollute shuffleCache with a
+	// permutation of the old length for the rest of the epoch. Re-derive the
+	// snapshot here so the shuffle below is always computed for (and cached
+	// against) the live set.
+	if cur := q.validators; cur == nil {
+		q.mu.Unlock()
+		return nil, ErrNotInCommittee
+	} else if cur != vs || cur.ValidatorCount() != n {
+		vs = cur
+		n = cur.ValidatorCount()
+		if n == 0 {
+			q.mu.Unlock()
+			return nil, ErrNotInCommittee
+		}
+	}
 	shuffled := q.shuffleCache[epoch]
-	if shuffled == nil {
+	if shuffled == nil || len(shuffled) != n {
 		var coldStart bool
 		shuffled, coldStart = q.computeDeterministicShuffleForEpoch(epoch, n)
 		q.shuffleCache[epoch] = shuffled
@@ -104,7 +124,12 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 	// cache after the swap, causing GetCommitteeForSlot to return stale
 	// membership on subsequent calls until the slot is evicted by TTL.
 	// Mirrors the pointer-equality guard in qpos_proposer.go:225-237.
-	if q.validators == vs {
+	// Freshness fix: pointer equality alone cannot see an in-place
+	// AddStakingValidator append (same pointer, changed count) whose cache
+	// clear landed between the write-lock block above and here, so also
+	// require the count to match the snapshot the committee was computed
+	// from.
+	if cur := q.validators; cur == vs && cur.ValidatorCount() == n {
 		q.committeeCache[slot] = committee
 		q.evictStaleCommitteeCacheLocked()
 	}
@@ -294,7 +319,7 @@ func (q *QPOS) getCommitteeForSlotLocked(slot uint64) ([]*Validator, error) {
 	slotInEpoch := slot % SlotsPerEpoch
 
 	shuffled := q.shuffleCache[epoch]
-	if shuffled == nil {
+	if shuffled == nil || len(shuffled) != n {
 		var coldStart bool
 		shuffled, coldStart = q.computeDeterministicShuffleForEpoch(epoch, n)
 		q.shuffleCache[epoch] = shuffled

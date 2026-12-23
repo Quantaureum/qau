@@ -859,6 +859,20 @@ func (gs *GossipSub) HandleRPC(from PeerID, data []byte) error {
 // Together these give the scorer the missing negative signals: invalid
 // messages strongly decrement the score, duplicates weakly decrement it.
 func (gs *GossipSub) deliverMessage(msg *Message) {
+	// Identity-binding fix: the wire-declared msg.ID is attacker-controlled.
+	// Dedup, IWANT-promise bookkeeping, mesh-delivery tracking, the IHAVE
+	// cache and mesh re-propagation all key on it, so an unverified declared
+	// ID lets a malicious peer announce a legitimate message's identity while
+	// delivering substitute content — suppressing the real message as a
+	// "duplicate" when it arrives and fulfilling its pending IWANT promise
+	// with junk. Honest senders always stamp ComputeMessageID(topic, data)
+	// (see Publish), so re-derive the identity here and overwrite the
+	// declared value BEFORE any dedup or promise bookkeeping. A frame that
+	// declared a different ID is processed under its true identity, which
+	// also makes forwardMessage/cacheMessage re-propagate and cache the
+	// computed ID network-wide.
+	msg.ID = ComputeMessageID(msg.Topic, msg.Data)
+
 	// SECURITY (audit 2026-06-24, M-3): Reject topics not in the whitelist.
 	if !isAllowedTopic(msg.Topic) {
 		return

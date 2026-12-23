@@ -167,7 +167,14 @@ type RateLimiter struct {
 	globalTokens     float64
 	globalLastUpdate time.Time
 
-	// Per-method rate limiting
+	// Per-method rate limiting.
+	// audit run-02 (shared-method-bucket-cross-client-denial) FIX: buckets are
+	// keyed by "clientIP\x00method" so every client gets its own budget per
+	// method. The previous single node-wide bucket keyed by method name alone
+	// let one unauthenticated client drain e.g. the eth_call budget and deny
+	// that method to every other client. The node-wide GlobalRateLimit
+	// (checked earlier in Allow) remains the backstop against aggregate
+	// flooding.
 	methodLimits map[string]*rateLimitEntry
 
 	// Running state
@@ -325,13 +332,13 @@ func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 		return ErrRateLimitExceeded
 	}
 
-	// Check per-method rate limit
+	// Check per-method rate limit (per client: see checkMethodLimit)
 	rl.mu.RLock()
 	limit, hasMethodLimit := rl.config.PerMethodRateLimit[method]
 	rl.mu.RUnlock()
 	if hasMethodLimit {
 		rl.mu.Lock()
-		methodOK := rl.checkMethodLimit(method, limit)
+		methodOK := rl.checkMethodLimit(clientIP, method, limit)
 		rl.mu.Unlock()
 		if !methodOK {
 			return ErrRateLimitExceeded
@@ -459,17 +466,39 @@ func (rl *RateLimiter) cleanupStaleIPEntriesInShardLocked(shardIdx uint8, now ti
 	rl.ipShards[shardIdx] = cleaned
 }
 
-// checkMethodLimit checks and updates per-method rate limit
-func (rl *RateLimiter) checkMethodLimit(method string, limit int) bool {
+// checkMethodLimit checks and updates the per-client per-method rate limit.
+// audit run-02 (shared-method-bucket-cross-client-denial) FIX: the bucket is
+// keyed by (clientIP, method) instead of the method name alone, so a client
+// can only exhaust its OWN share of a method's budget — one client draining
+// its bucket no longer denies the method to every other client. The
+// node-wide GlobalRateLimit (checked earlier in Allow) stays as the backstop
+// against aggregate flooding.
+//
+// Memory is bounded like the per-IP map: at most MaxTrackedIPs buckets are
+// tracked. When the map is full, entries idle for more than a minute are
+// dropped first (their tokens would have fully replenished anyway, so
+// dropping them cannot grant any client extra throughput); if the map is
+// still full of fresh buckets the request is rejected fail-closed rather
+// than growing the map without bound (L9-017 parity with the per-IP map).
+//
+// Caller must hold rl.mu.
+func (rl *RateLimiter) checkMethodLimit(clientIP, method string, limit int) bool {
 	now := time.Now()
 
-	entry, exists := rl.methodLimits[method]
+	key := clientIP + "\x00" + method
+	entry, exists := rl.methodLimits[key]
 	if !exists {
+		if maxBuckets := rl.config.MaxTrackedIPs; maxBuckets > 0 && len(rl.methodLimits) >= maxBuckets {
+			rl.cleanupStaleMethodEntriesLocked(now)
+			if len(rl.methodLimits) >= maxBuckets {
+				return false
+			}
+		}
 		entry = &rateLimitEntry{
 			tokens:     float64(rl.config.BurstSize),
 			lastUpdate: now,
 		}
-		rl.methodLimits[method] = entry
+		rl.methodLimits[key] = entry
 	}
 
 	// Add tokens based on elapsed time
@@ -490,6 +519,20 @@ func (rl *RateLimiter) checkMethodLimit(method string, limit int) bool {
 	return true
 }
 
+// cleanupStaleMethodEntriesLocked drops per-client per-method buckets idle
+// for more than a minute. Caller must hold rl.mu. Mirrors
+// cleanupStaleIPEntriesInShardLocked's 1-minute staleness window; the
+// background cleanup() uses the longer DefaultCleanupCutoffAge for the
+// steady state.
+func (rl *RateLimiter) cleanupStaleMethodEntriesLocked(now time.Time) {
+	cutoff := now.Add(-time.Minute)
+	for key, entry := range rl.methodLimits {
+		if entry.lastUpdate.Before(cutoff) {
+			delete(rl.methodLimits, key)
+		}
+	}
+}
+
 // GetStats returns rate limiter statistics.
 // L10-017 FIX: Returns a value copy (not a pointer) to prevent callers from
 // aliasing internal state and to avoid potential race conditions.
@@ -500,6 +543,8 @@ func (rl *RateLimiter) GetStats() RateLimitStats {
 	// which needs rl.mu.Lock() (write lock).
 	rl.mu.RLock()
 	globalTokens := rl.globalTokens
+	// audit run-02: counts per-client per-method buckets, not distinct
+	// method names (buckets are keyed by "clientIP\x00method").
 	trackedMethods := len(rl.methodLimits)
 	rl.mu.RUnlock()
 
@@ -772,10 +817,10 @@ func (rl *RateLimiter) cleanup() {
 		rl.ipShardsMu[i].Unlock()
 	}
 
-	// Clean up method entries
-	for method, entry := range rl.methodLimits {
+	// Clean up per-client per-method bucket entries
+	for key, entry := range rl.methodLimits {
 		if entry.lastUpdate.Before(cutoff) {
-			delete(rl.methodLimits, method)
+			delete(rl.methodLimits, key)
 		}
 	}
 }

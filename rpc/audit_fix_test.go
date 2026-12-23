@@ -67,18 +67,31 @@ func TestValidateBatchRequest_FailedHMACDoesNotChargeKey(t *testing.T) {
 // Fresh nonces must never be evicted to make room in the replay cache; only
 // entries older than the replay window are eligible.
 func TestEvictExpiredNoncesKeepsFreshEntries(t *testing.T) {
-	am := &AuthManager{seenNonces: make(map[string]time.Time)}
+	// audit run-02: the replay cache is scoped per API key
+	// (apiKeyHash -> nonce -> expiry).
+	am := &AuthManager{seenNonces: make(map[string]map[string]time.Time)}
 	now := time.Now()
-	am.seenNonces["fresh-victim"] = now
-	am.seenNonces["expired"] = now.Add(-NonceMaxAge - time.Minute)
+	am.seenNonces["key-a"] = map[string]time.Time{
+		"fresh-victim": now,
+		"expired":      now.Add(-NonceMaxAge - time.Minute),
+	}
 
 	am.evictExpiredNoncesLocked(now)
 
-	if _, ok := am.seenNonces["fresh-victim"]; !ok {
+	share := am.seenNonces["key-a"]
+	if _, ok := share["fresh-victim"]; !ok {
 		t.Fatal("fresh nonce was evicted")
 	}
-	if _, ok := am.seenNonces["expired"]; ok {
+	if _, ok := share["expired"]; ok {
 		t.Fatal("expired nonce was not evicted")
+	}
+	// An emptied per-key share must be garbage-collected.
+	am.seenNonces["key-b"] = map[string]time.Time{
+		"gone": now.Add(-NonceMaxAge - time.Minute),
+	}
+	am.evictExpiredNoncesLocked(now)
+	if _, ok := am.seenNonces["key-b"]; ok {
+		t.Fatal("empty per-key share was not deleted")
 	}
 }
 

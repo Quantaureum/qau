@@ -50,6 +50,16 @@ type Scheduler struct {
 	validCh  chan int
 	doneCh   chan struct{}
 	doneOnce sync.Once
+
+	// onAbort, when set, is invoked for every aborted (txIndex, incarnation)
+	// pair just before the incarnation is incremented — for the direct abort
+	// target and for every cascade-aborted dependent alike. The executor
+	// registers a hook that deletes the aborted incarnation's writes from
+	// MVMemory (Block-STM invariant: an aborted task removes its own writes
+	// from multi-version memory), so stale (txIndex, oldIncarnation) entries
+	// cannot validate dependents' reads after a retry that rewrites control
+	// flow differently.
+	onAbort func(txIdx, incarnation int)
 }
 
 // NewScheduler creates a new scheduler for n transactions.
@@ -198,6 +208,15 @@ func (s *Scheduler) AbortTransaction(txIdx int) {
 		}
 
 		// Increment incarnation
+		// FIX(run-02): before bumping, let the executor purge the aborted
+		// incarnation's writes from MVMemory. Without this, entries written
+		// by the aborted incarnation persist under (txIndex, oldIncarnation)
+		// and can satisfy a dependent's re-validation even though the retry
+		// never rewrites the key — making committed state a function of
+		// goroutine scheduling.
+		if s.onAbort != nil {
+			s.onAbort(current, int(atomic.LoadInt32(&state.Incarnation)))
+		}
 		atomic.AddInt32(&state.Incarnation, 1)
 
 		// Clear read/write sets
@@ -255,6 +274,14 @@ func (s *Scheduler) AbortTransaction(txIdx int) {
 			}
 		}
 	}
+}
+
+// SetAbortHook registers a callback invoked for every aborted
+// (txIndex, incarnation) pair (direct abort target and cascade-aborted
+// dependents) just before the incarnation is incremented. Pass nil to
+// remove a previously registered hook.
+func (s *Scheduler) SetAbortHook(fn func(txIdx, incarnation int)) {
+	s.onAbort = fn
 }
 
 // AddDependency records that txIdx depends on depIdx.
