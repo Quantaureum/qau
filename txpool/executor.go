@@ -303,6 +303,15 @@ func (e *TxExecutor) SetUnstakeLedgerActivationHeight(height uint64) {
 	e.unstakeLedgerActivationHeight = height
 }
 
+// SetQVMRefundFixActivationHeight sets the first block height at which the
+// QVM transaction-level SSTORE refund accounting fix (GHSA-qxc5-mcj7-wpwv) is
+// active. Height 0 preserves the historical accounting for replay.
+func (e *TxExecutor) SetQVMRefundFixActivationHeight(height uint64) {
+	if e.qvmExec != nil {
+		e.qvmExec.SetRefundFixActivationHeight(height)
+	}
+}
+
 // SetUnstakeLedgerPermanentSlashLookup installs the permanently-slashed
 // predicate consulted before a withdraw-unstake claim (R123-GHSA-m3h2).
 func (e *TxExecutor) SetUnstakeLedgerPermanentSlashLookup(fn func(types.Address, uint64) bool) {

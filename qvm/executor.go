@@ -164,6 +164,28 @@ func (e *Executor) SetDevnetValidation(devnet bool) {
 	}
 }
 
+// SetRefundFixActivationHeight sets the first block height at which the
+// GHSA-qxc5 SSTORE refund accounting fix is enforced. Height 0 leaves the
+// historical behavior untouched for replay compatibility.
+func (e *Executor) SetRefundFixActivationHeight(height uint64) {
+	if e.interpreter != nil {
+		e.interpreter.SetRefundFixActivationHeight(height)
+	}
+}
+
+// resultGasUsedOnFailure returns the gross gas a rejected deployment consumed.
+// In refund-fix mode a post-init CREATE failure reverts the constructor state,
+// so its SSTORE refunds must not discount the failure gas.
+func (e *Executor) resultGasUsedOnFailure(ctx *ExecutionContext, result *ExecutionResult) uint64 {
+	if result == nil {
+		return 0
+	}
+	if e.interpreter != nil && e.interpreter.refundFixActive(ctx) && result.GasUsedGross > result.GasUsed {
+		return result.GasUsedGross
+	}
+	return result.GasUsed
+}
+
 // enableJITForTesting bypasses the env-var guard for unit tests.
 // QVFIX: This method is intentionally unexported — only tests in
 // the qvm package can call it. Production code must use EnableJIT().
@@ -251,6 +273,12 @@ func (e *Executor) Execute(ctx *ExecutionContext, stateDB StateDB) *ExecutionRes
 	}
 
 	if e.jitEnabled && e.jitCompiler != nil && len(ctx.Code) > 0 {
+		// The JIT path does not implement the GHSA-qxc5 transaction-level
+		// refund accounting; run the interpreter when the fix is active so
+		// both engines cannot diverge on gas accounting.
+		if e.interpreter != nil && e.interpreter.refundFixActive(ctx) {
+			return e.interpreter.Execute(ctx, stateDB)
+		}
 		// P3-QVM-SELFDESTRUCT FIX (R30, 2026-07-27): QVM-R15-CRIT-001
 		// defense-in-depth — hard production guard at the Execute() dispatch
 		// point. R31-HIGH-1 FIX (2026-09-06): the guard now uses
@@ -591,6 +619,10 @@ func (e *Executor) ExecuteWithRollback(ctx *ExecutionContext, stateDB StateDB) *
 		if !result.Reverted {
 			// Non-revert failures consume all remaining gas
 			result.GasUsed = ctx.Gas
+			if e.interpreter != nil && e.interpreter.refundFixActive(ctx) {
+				result.GasUsedGross = ctx.Gas
+				result.GasRefund = 0
+			}
 		}
 		// For REVERT, preserve the actual gas used from execution
 	} else {
@@ -952,6 +984,10 @@ func (e *Executor) CallWithRollback(
 		stateDB.RevertToSnapshot(snapshot)
 		if !result.Reverted {
 			result.GasUsed = gas // All gas is consumed on non-revert failures
+			if e.interpreter != nil && e.interpreter.refundFixActive(ctx) {
+				result.GasUsedGross = gas
+				result.GasRefund = 0
+			}
 		}
 	} else {
 		// R4-08: release the completed frame entry (see executeWithJIT).
@@ -1351,7 +1387,7 @@ func (e *Executor) Create(
 			stateDB.RevertToSnapshot(snapshot)
 			return &ExecutionResult{
 				Err:     fmt.Errorf("evm runtime translation failed (deployment rejected, fail-closed): %w", err),
-				GasUsed: result.GasUsed,
+				GasUsed: e.resultGasUsedOnFailure(ctx, result),
 			}, Address{}
 		}
 		deployedCode = translated
@@ -1360,7 +1396,7 @@ func (e *Executor) Create(
 		stateDB.RevertToSnapshot(snapshot)
 		return &ExecutionResult{
 			Err:     ErrMaxCodeSizeExceeded,
-			GasUsed: result.GasUsed,
+			GasUsed: e.resultGasUsedOnFailure(ctx, result),
 		}, Address{}
 	}
 
@@ -1384,7 +1420,7 @@ func (e *Executor) Create(
 		}
 		return &ExecutionResult{
 			Err:     deployErr,
-			GasUsed: result.GasUsed,
+			GasUsed: e.resultGasUsedOnFailure(ctx, result),
 		}, Address{}
 	}
 
@@ -1412,6 +1448,11 @@ func (e *Executor) Create(
 			}, Address{}
 		}
 		result.GasUsed = newGasUsed
+		if result.GasUsedGross > 0 {
+			if gross, gerr := SafeAddGas(result.GasUsedGross, codeStorageCost); gerr == nil {
+				result.GasUsedGross = gross
+			}
+		}
 		// Verify total gas used does not exceed allocation
 		if result.GasUsed > gas {
 			stateDB.RevertToSnapshot(snapshot)
@@ -1610,7 +1651,7 @@ func (e *Executor) Create2(
 			stateDB.RevertToSnapshot(snapshot)
 			return &ExecutionResult{
 				Err:     fmt.Errorf("evm runtime translation failed (deployment rejected, fail-closed): %w", err),
-				GasUsed: result.GasUsed,
+				GasUsed: e.resultGasUsedOnFailure(ctx, result),
 			}, Address{}
 		}
 		deployedCode = translated
@@ -1619,7 +1660,7 @@ func (e *Executor) Create2(
 		stateDB.RevertToSnapshot(snapshot)
 		return &ExecutionResult{
 			Err:     ErrMaxCodeSizeExceeded,
-			GasUsed: result.GasUsed,
+			GasUsed: e.resultGasUsedOnFailure(ctx, result),
 		}, Address{}
 	}
 
@@ -1634,7 +1675,7 @@ func (e *Executor) Create2(
 		}
 		return &ExecutionResult{
 			Err:     deployErr,
-			GasUsed: result.GasUsed,
+			GasUsed: e.resultGasUsedOnFailure(ctx, result),
 		}, Address{}
 	}
 
@@ -1669,6 +1710,11 @@ func (e *Executor) Create2(
 			}, Address{}
 		}
 		result.GasUsed = newGasUsed
+		if result.GasUsedGross > 0 {
+			if gross, gerr := SafeAddGas(result.GasUsedGross, codeStorageCost); gerr == nil {
+				result.GasUsedGross = gross
+			}
+		}
 		if result.GasUsed > gas {
 			stateDB.RevertToSnapshot(snapshot)
 			return &ExecutionResult{

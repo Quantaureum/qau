@@ -10,16 +10,12 @@ namespace quantaureum {
 namespace crypto {
 
 /**
- * @brief BIP-32 Hierarchical Deterministic (HD) wallet implementation
+ * @brief BIP-32 Hierarchical Deterministic (HD) wallet API (fail-closed)
  *
- * Implements Bitcoin Improvement Proposal 32 for deriving child keys
- * from a master seed.
- *
- * Features:
- * - Master key derivation from seed
- * - Child key derivation (normal and hardened)
- * - Path parsing (e.g., "m/44'/60'/0'/0/0")
- * - Extended key serialization (xprv/xpub)
+ * Quantaureum requires Dilithium3 keys, not secp256k1/BIP-32 keys. Every key
+ * derivation and key-extraction entry point below throws std::runtime_error
+ * with a static message pointing at the canonical Go SDK / Dilithium3-capable
+ * signer. Path parsing remains available as a pure helper.
  *
  * Reference: https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki
  */
@@ -44,68 +40,53 @@ public:
     };
 
     /**
-     * @brief Derive master key from seed
-     * @param seed 64-byte seed (typically from BIP-39)
-     * @return Master extended private key
-     * @throws std::runtime_error if derivation fails
+     * @brief Fail-closed: BIP-32 secp256k1 key derivation is not supported
+     * @param seed Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static ExtendedKey deriveMasterKey(const std::array<uint8_t, 64>& seed);
 
     /**
-     * @brief Derive child key from parent
-     * @param parent Parent extended key
-     * @param index Child index (use 0x80000000 + i for hardened)
-     * @return Child extended key
-     * @throws std::runtime_error if derivation fails
-     *
-     * Hardened derivation: index >= 0x80000000 (2^31)
-     * Normal derivation: index < 0x80000000
+     * @brief Fail-closed: BIP-32 secp256k1 key derivation is not supported
+     * @param parent Accepted for API compatibility; not used
+     * @param index Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static ExtendedKey deriveChild(const ExtendedKey& parent, uint32_t index);
 
     /**
-     * @brief Derive key from path
-     * @param master Master extended key
-     * @param path Derivation path (e.g., "m/44'/60'/0'/0/0")
-     * @return Derived extended key
-     * @throws std::invalid_argument if path is invalid
-     *
-     * Path format:
-     * - "m" = master key
-     * - Numbers = child indices
-     * - "'" or "h" suffix = hardened derivation
-     * - Example: "m/44'/60'/0'/0/0" (Ethereum default)
+     * @brief Fail-closed: BIP-32 secp256k1 key derivation is not supported
+     * @param master Accepted for API compatibility; not used
+     * @param path Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static ExtendedKey derivePath(const ExtendedKey& master, const std::string& path);
 
     /**
-     * @brief Get public key from extended key
-     * @param extKey Extended key (private or public)
-     * @return 64-byte uncompressed public key
-     * @throws std::runtime_error if key is invalid
+     * @brief Fail-closed: secp256k1 key extraction is not supported
+     * @param extKey Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static std::array<uint8_t, 64> getPublicKey(const ExtendedKey& extKey);
 
     /**
-     * @brief Get private key from extended key
-     * @param extKey Extended private key
-     * @return 32-byte private key
-     * @throws std::runtime_error if key is not private
+     * @brief Fail-closed: secp256k1 key extraction is not supported
+     * @param extKey Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static std::array<uint8_t, 32> getPrivateKey(const ExtendedKey& extKey);
 
     /**
-     * @brief Serialize extended key to base58 (xprv/xpub format)
-     * @param extKey Extended key
-     * @return Base58-encoded extended key string
+     * @brief Fail-closed: secp256k1 extended-key serialization is not supported
+     * @param extKey Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static std::string serializeKey(const ExtendedKey& extKey);
 
     /**
-     * @brief Deserialize extended key from base58
-     * @param serialized Base58-encoded extended key string
-     * @return Extended key
-     * @throws std::invalid_argument if format is invalid
+     * @brief Fail-closed: secp256k1 extended-key deserialization is not supported
+     * @param serialized Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      */
     static ExtendedKey deserializeKey(const std::string& serialized);
 

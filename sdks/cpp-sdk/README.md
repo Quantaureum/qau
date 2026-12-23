@@ -79,6 +79,11 @@ Use the canonical Go SDK (`sdks/go-sdk`) or another Dilithium3-capable
 signer to create keys and sign. Mnemonic derivation uses HKDF-SHA256 over
 the raw mnemonic at `m/44'/1668'/0'/0/0`.
 
+The legacy secp256k1 BIP-39/BIP-32 helpers also fail closed:
+`BIP39::mnemonicToSeed(...)` and the `BIP32` derivation/key-extraction
+methods throw `std::runtime_error`. Only BIP-39 phrase generation,
+validation, and entropy conversion remain available.
+
 ### Address
 
 ```cpp

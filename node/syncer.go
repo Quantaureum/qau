@@ -549,6 +549,10 @@ type Syncer struct {
 	// unstake ledger is active. Injected by the node so block execution during
 	// sync/validation matches block production.
 	unstakeWithdrawActivationHeight uint64
+	// GHSA-qxc5-mcj7-wpwv: first block height at which the QVM SSTORE refund
+	// accounting fix is active. Injected by the node so sync/validation matches
+	// block production.
+	qvmRefundFixActivationHeight uint64
 
 	// peerStatusReceived tracks whether we have received at least one
 	// valid StatusMessage from any peer. Used by waitForInitialSync to
@@ -741,6 +745,13 @@ func (s *Syncer) SetMultisigStore(store *multisig.MultisigStateStore) {
 // execution during sync/validation.
 func (s *Syncer) SetUnstakeWithdrawActivationHeight(height uint64) {
 	s.unstakeWithdrawActivationHeight = height
+}
+
+// SetQVMRefundFixActivationHeight sets the first block height at which the QVM
+// SSTORE refund accounting fix (GHSA-qxc5-mcj7-wpwv) is active during sync and
+// block validation.
+func (s *Syncer) SetQVMRefundFixActivationHeight(height uint64) {
+	s.qvmRefundFixActivationHeight = height
 }
 
 // SetCheckpointManager sets the checkpoint manager for fork recovery.
@@ -2794,6 +2805,9 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation height
 	// as block production.
 	executor.SetUnstakeLedgerActivationHeight(s.unstakeWithdrawActivationHeight)
+	// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as block
+	// production and node replay.
+	executor.SetQVMRefundFixActivationHeight(s.qvmRefundFixActivationHeight)
 	// R123-GHSA-m3h2: same permanently-slashed withdraw gate as block production.
 	if s.qpos != nil {
 		executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {

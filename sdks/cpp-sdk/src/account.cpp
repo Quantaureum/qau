@@ -123,29 +123,10 @@ std::optional<std::string> Account::getMnemonic() const {
 
 
 void Account::derivePublicKeyAndAddress() {
-    // audit-fix CPP-CRIT-3: Use real ECDSA public key derivation via
-    // crypto::ECDSA::derivePublicKey() instead of hashing the private key.
-    // The old code produced a fake "public key" by hashing the private key
-    // with Keccak256, which meant:
-    //   1. The public key was NOT the real secp256k1 public key
-    //   2. The address was NOT the real blockchain address
-    //   3. Signature verification could never succeed against any real node
-    auto privateKeyArray = privateKey_.toArray();
-    publicKey_ = crypto::ECDSA::derivePublicKey(privateKeyArray);
-
-    // Address is last 20 bytes of keccak256(uncompressed_public_key)
-    // The uncompressed key is 0x04 || x || y (65 bytes), but we store
-    // just the 64-byte x||y in publicKey_, so we prefix 0x04 before hashing.
-    std::vector<uint8_t> pubKeyWithPrefix;
-    pubKeyWithPrefix.reserve(65);
-    pubKeyWithPrefix.push_back(0x04);
-    pubKeyWithPrefix.insert(pubKeyWithPrefix.end(), publicKey_.begin(), publicKey_.end());
-
-    Hash addrHash = Keccak256::hash(pubKeyWithPrefix);
-    auto addrBytes = addrHash.toBytes();
-    std::array<uint8_t, 20> addressBytes;
-    std::copy(addrBytes.begin() + 12, addrBytes.end(), addressBytes.begin());
-    address_ = Address::fromBytes(addressBytes);
+    // Fail-closed: account creation/import is disabled, so this helper must
+    // never derive an Ethereum-style keccak256(secp256k1 pubkey) address that
+    // the node cannot spend from.
+    throw std::runtime_error(kSecp256k1NotSupported);
 }
 
 Signature Account::signMessage(const std::string& message) const {

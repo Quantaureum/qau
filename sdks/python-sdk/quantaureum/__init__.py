@@ -6,17 +6,18 @@ A Pythonic, type-safe SDK for interacting with the Quantaureum quantum-safe bloc
 
 This SDK provides:
 - Provider classes for connecting to Quantaureum nodes (sync and async)
-- Wallet management (mnemonic import is fail-closed; see Wallet.from_mnemonic)
-- Smart contract interaction with ABI encoding/decoding
-- Utility functions for formatting, hashing, and validation
+- Read-only JSON-RPC access, ABI encoding/decoding, and utility helpers
 - Full type hints for IDE autocompletion and type safety
 
+Quantaureum accounts require Dilithium3 keys, which this secp256k1-only SDK
+cannot create or sign with. Wallet creation and signing are fail-closed (see
+Wallet); use the canonical Go SDK for account management.
+
 Example:
-    >>> from quantaureum import JsonRpcProvider, Wallet
+    >>> from quantaureum import JsonRpcProvider, format_ether
     >>> provider = JsonRpcProvider("http://localhost:8545")
-    >>> wallet = Wallet.create_random()
-    >>> wallet = wallet.connect(provider)
-    >>> balance = provider.get_balance(wallet.address)
+    >>> balance = provider.get_balance("0x...")
+    >>> print(format_ether(balance))
 """
 
 # Exceptions

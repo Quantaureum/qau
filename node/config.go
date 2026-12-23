@@ -414,6 +414,13 @@ type Config struct {
 	// header-supplied finality epochs. 0/unset = legacy behavior. MUST be
 	// identical on every node.
 	FinalityHeaderEvidenceActivationEpoch uint64 `json:"finalityHeaderEvidenceActivationEpoch,omitempty"`
+	// GHSA-qxc5-mcj7-wpwv: first block height at which QVM transaction-level
+	// SSTORE refund accounting is enforced (refunds settled once for surviving
+	// work, rolled back on failure/revert, and never paid as spendable sub-call
+	// gas). 0/unset = legacy accounting for every height so historical replay
+	// is unchanged. MUST be identical on every node — a divergent value changes
+	// gasUsed and state roots at the boundary and forks the chain.
+	QVMRefundFixActivationHeight uint64 `json:"qvmRefundFixActivationHeight,omitempty"`
 	// VDFSeedTimeSteps is the VDF sequential length T. 0 = the calibrated
 	// default (16,384). Governance pins this before activation; changing it
 	// after activation is a protocol change (same upgrade path).

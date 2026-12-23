@@ -601,9 +601,7 @@ func (i *Interpreter) opCall(env *Environment) error {
 	// pushed to the stack.
 
 	// audit-fix R3-F11: return unused gas from sub-call to parent.
-	if result.GasUsed < callGas {
-		env.gas.Return(callGas - result.GasUsed)
-	}
+	returnCallGas(env, callGas, result)
 
 	// Handle result
 	//
@@ -671,6 +669,33 @@ func (i *Interpreter) opCall(env *Environment) error {
 		return env.stack.PushUint64(0)
 	}
 	return env.stack.PushUint64(1)
+}
+
+// returnCallGas credits the parent frame with only the gas genuinely unused by
+// a completed sub-call. In refund-fix mode sub-call results report gross gas
+// consumed (refunds live on the shared transaction tracker and are capped once
+// at the top level), and an exceptional halt (error without revert) consumes
+// the entire allocation. Legacy mode preserves the historical calculation.
+func returnCallGas(env *Environment, callGas uint64, result *ExecutionResult) {
+	if result == nil {
+		return
+	}
+	if env.refundFix {
+		gross := result.GasUsedGross
+		if result.GasUsed > gross {
+			gross = result.GasUsed
+		}
+		if result.Err != nil && !result.Reverted {
+			gross = callGas
+		}
+		if gross < callGas {
+			env.gas.Return(callGas - gross)
+		}
+		return
+	}
+	if result.GasUsed < callGas {
+		env.gas.Return(callGas - result.GasUsed)
+	}
 }
 
 // rejectZeroAddrCall implements the gas-aware zero-address rejection shared
@@ -1013,9 +1038,7 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 	// No explicit PopActiveAddress needed - defer restores to savedActiveLen
 
 	// audit-fix R3-F11: return unused gas from sub-call to parent.
-	if result.GasUsed < callGas {
-		env.gas.Return(callGas - result.GasUsed)
-	}
+	returnCallGas(env, callGas, result)
 
 	// R4-08 (2026-10-21 audit): STATICCALL never rewinds state on a failed
 	// sub-call (the static guarantee is supposed to make writes impossible), so
@@ -1340,9 +1363,7 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 	}
 
 	// audit-fix R3-F11: return unused gas from sub-call to parent.
-	if result.GasUsed < callGas {
-		env.gas.Return(callGas - result.GasUsed)
-	}
+	returnCallGas(env, callGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {

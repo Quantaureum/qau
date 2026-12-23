@@ -124,12 +124,13 @@ type ExecutionContext struct {
 
 // ExecutionResult contains the result of contract execution.
 type ExecutionResult struct {
-	ReturnData []byte // Return data
-	GasUsed    uint64 // Gas consumed
-	GasRefund  uint64 // Gas refund
-	Logs       []*Log // Event logs
-	Err        error  // Execution error (nil = success)
-	Reverted   bool   // Was execution reverted
+	ReturnData   []byte // Return data
+	GasUsed      uint64 // Gas consumed after refunds (top-level result)
+	GasUsedGross uint64 // Gross gas consumed before EIP-3529 refunds (set by the refund-fix path)
+	GasRefund    uint64 // Gas refund
+	Logs         []*Log // Event logs
+	Err          error  // Execution error (nil = success)
+	Reverted     bool   // Was execution reverted
 }
 
 // StateDB interface for state access during execution.
@@ -239,6 +240,11 @@ type Interpreter struct {
 	// directly and expect "unknown opcodes allowed" should call
 	// SetDevnetValidation(true) explicitly.
 	devnetValidation bool
+
+	// refundFixActivationHeight gates the GHSA-qxc5 SSTORE refund accounting
+	// fix. Zero leaves the historical behavior unchanged so replaying blocks
+	// below the activation height reproduces the original gas accounting.
+	refundFixActivationHeight uint64
 }
 
 // NewInterpreter creates a new QVM interpreter.
@@ -269,6 +275,26 @@ func NewInterpreter() *Interpreter {
 // supported (and is a sign of a wiring bug rather than a real use case).
 func (i *Interpreter) SetDevnetValidation(devnet bool) {
 	i.devnetValidation = devnet
+}
+
+// SetRefundFixActivationHeight sets the first block height at which the
+// transaction-level SSTORE refund fix is active. Height 0 disables the fix
+// (historical replay behavior).
+func (i *Interpreter) SetRefundFixActivationHeight(height uint64) {
+	i.refundFixActivationHeight = height
+}
+
+// refundFixActive reports whether the refund fix is active for ctx. Sub-calls
+// inherit the top-level frame's decision so an entire transaction executes
+// under one accounting regime.
+func (i *Interpreter) refundFixActive(ctx *ExecutionContext) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.ParentEnv != nil {
+		return ctx.ParentEnv.refundFix
+	}
+	return i.refundFixActivationHeight > 0 && ctx.BlockNumber >= i.refundFixActivationHeight
 }
 
 // EnableECDSAAuth enables the secp256k1 ECDSA AUTH authorization path.
@@ -306,6 +332,14 @@ func (i *Interpreter) Execute(ctx *ExecutionContext, stateDB StateDB) *Execution
 		// For top-level tx execution, ctx.ParentEnv is nil (correct — chain starts here).
 		// For sub-call execution, ctx.ParentEnv points to the calling environment.
 		parentEnv: ctx.ParentEnv,
+		refundFix: i.refundFixActive(ctx),
+	}
+	if env.refundFix {
+		if ctx.ParentEnv != nil && ctx.ParentEnv.txRefund != nil {
+			env.txRefund = ctx.ParentEnv.txRefund
+		} else {
+			env.txRefund = newTxRefundTracker()
+		}
 	}
 
 	// FIX: EIP-1153 transient storage is per-transaction, shared across all calls.
@@ -373,8 +407,19 @@ func (i *Interpreter) Execute(ctx *ExecutionContext, stateDB StateDB) *Execution
 		}
 	}
 
+	var refundSnapshot txRefundSnapshot
+	if env.txRefund != nil {
+		refundSnapshot = env.txRefund.snapshot()
+	}
+
 	// Execute bytecode
 	result := i.run(env)
+
+	// A failed or reverted frame's SSTORE refunds do not survive: roll the
+	// shared transaction refund tracker back to the frame entry state.
+	if env.txRefund != nil && (result.Err != nil || result.Reverted) {
+		env.txRefund.restore(refundSnapshot)
+	}
 
 	if env.tracer != nil {
 		env.tracer.CaptureEnd(result.ReturnData, result.GasUsed, result.Err)

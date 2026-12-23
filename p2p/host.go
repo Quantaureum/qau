@@ -486,6 +486,14 @@ type Host struct {
 	// UDP discovery transport (separate from TCP data channel)
 	udpTransport *discover.UDPTransport
 
+	// pendingFindNode records when this host sent a FindNode request to a TCP
+	// peer. Neighbors responses are accepted only from a peer with an
+	// outstanding, unexpired request, mirroring the UDP transport's
+	// request/response correlation and preventing unsolicited discovery-table
+	// injection.
+	pendingFindNodeMu sync.Mutex
+	pendingFindNode   map[PeerID]time.Time
+
 	// Peer scoring system for multi-dimensional reputation tracking
 	peerScorer *PeerScorer
 
@@ -865,22 +873,23 @@ func NewHost(cfg *Config) (*Host, error) {
 	})
 
 	h := &Host{
-		config:       cfg,
-		id:           peerID,
-		nodeKeyPair:  nodeKeyPair,
-		powNonce:     powNonce,
-		peers:        make(map[PeerID]*Peer),
-		handshakeSem: make(chan struct{}, 32),                             // AUDIT (2026) HIGH-15: cap concurrent inbound handshakes
-		perIPLimiter: newPerIPHandshakeLimiter(defaultMaxPerIPHandshakes), // R4-P2P-02: per-IP admission before handshake
-		blockCh:      make(chan []byte, 2000),
-		blockReqCh:   make(chan PeerMessage, 100),
-		txCh:         make(chan []byte, 4096),
-		txBatchCh:    make(chan []byte, 4096),
-		voteCh:       make(chan []byte, 100),
-		statusCh:     make(chan PeerMessage, 1000),
-		expertCh:     make(chan []byte, 100),
-		snapCh:       make(chan []byte, 100),
-		snapReqCh:    make(chan PeerMessage, 100),
+		config:          cfg,
+		id:              peerID,
+		nodeKeyPair:     nodeKeyPair,
+		powNonce:        powNonce,
+		peers:           make(map[PeerID]*Peer),
+		pendingFindNode: make(map[PeerID]time.Time),
+		handshakeSem:    make(chan struct{}, 32),                             // AUDIT (2026) HIGH-15: cap concurrent inbound handshakes
+		perIPLimiter:    newPerIPHandshakeLimiter(defaultMaxPerIPHandshakes), // R4-P2P-02: per-IP admission before handshake
+		blockCh:         make(chan []byte, 2000),
+		blockReqCh:      make(chan PeerMessage, 100),
+		txCh:            make(chan []byte, 4096),
+		txBatchCh:       make(chan []byte, 4096),
+		voteCh:          make(chan []byte, 100),
+		statusCh:        make(chan PeerMessage, 1000),
+		expertCh:        make(chan []byte, 100),
+		snapCh:          make(chan []byte, 100),
+		snapReqCh:       make(chan PeerMessage, 100),
 		// ETHEREUM-PARITY SYNC (2026-08-13)
 		syncRespCh:   make(chan PeerMessage, 256),
 		checkpointCh: make(chan []byte, 50),
@@ -2003,9 +2012,13 @@ func (h *Host) performRandomLookup() {
 			return nil, err
 		}
 
+		// Record the outstanding request before sending so a fast Neighbors
+		// reply can be correlated with it.
+		h.recordPendingFindNode(peerID)
 		select {
 		case peer.sendCh <- findNodeMsg:
 		default:
+			h.clearPendingFindNode(peerID)
 			return nil, errors.New("send channel full")
 		}
 
@@ -2014,6 +2027,51 @@ func (h *Host) performRandomLookup() {
 
 	lookup := discover.NewLookup(lookupCtx, h.discoverTable, target, queryFn)
 	lookup.Run()
+}
+
+// pendingFindNodeTTL bounds how long a FindNode request remains eligible to
+// correlate a Neighbors response. It matches the lookup context timeout.
+const pendingFindNodeTTL = 30 * time.Second
+
+// recordPendingFindNode registers an outgoing FindNode request for peerID and
+// prunes expired entries.
+func (h *Host) recordPendingFindNode(peerID PeerID) {
+	now := time.Now()
+	h.pendingFindNodeMu.Lock()
+	defer h.pendingFindNodeMu.Unlock()
+	if h.pendingFindNode == nil {
+		h.pendingFindNode = make(map[PeerID]time.Time)
+	}
+	for id, sent := range h.pendingFindNode {
+		if now.Sub(sent) > pendingFindNodeTTL {
+			delete(h.pendingFindNode, id)
+		}
+	}
+	h.pendingFindNode[peerID] = now
+}
+
+// clearPendingFindNode removes a request registration after a failed send.
+func (h *Host) clearPendingFindNode(peerID PeerID) {
+	h.pendingFindNodeMu.Lock()
+	delete(h.pendingFindNode, peerID)
+	h.pendingFindNodeMu.Unlock()
+}
+
+// consumePendingFindNode returns true when peerID has an unexpired outstanding
+// FindNode request, consuming that request so one response is accepted per
+// request. Unsolicited or late Neighbors messages return false.
+func (h *Host) consumePendingFindNode(peerID PeerID) bool {
+	h.pendingFindNodeMu.Lock()
+	defer h.pendingFindNodeMu.Unlock()
+	if h.pendingFindNode == nil {
+		return false
+	}
+	sent, ok := h.pendingFindNode[peerID]
+	if !ok {
+		return false
+	}
+	delete(h.pendingFindNode, peerID)
+	return time.Since(sent) <= pendingFindNodeTTL
 }
 
 func (h *Host) peerPingLoop() {
@@ -2403,11 +2461,16 @@ func (h *Host) disconnectPeer(peer *Peer) {
 // Conn.Close() are non-blocking from the caller's perspective (they signal
 // the peer goroutines to exit; the actual teardown happens asynchronously).
 // The reconnection is launched as a separate goroutine.
+type reconnectTarget struct {
+	addr string
+	id   PeerID
+}
+
 func (h *Host) disconnectAllPeersForCertRotation() {
 	// Save peer addresses BEFORE clearing the map so we can re-dial them.
 	h.peersMu.Lock()
 	disconnected := 0
-	var reconnectAddrs []string
+	var reconnectAddrs []reconnectTarget
 	for _, peer := range h.peers {
 		peer.stop()
 		if peer.Conn != nil {
@@ -2419,7 +2482,7 @@ func (h *Host) disconnectAllPeersForCertRotation() {
 		// peers (they're handled by reconnectLoop) and peers without a
 		// valid address.
 		if peer.Addr != "" && !h.isBootstrapAddr(peer.Addr) {
-			reconnectAddrs = append(reconnectAddrs, peer.Addr)
+			reconnectAddrs = append(reconnectAddrs, reconnectTarget{addr: peer.Addr, id: peer.ID})
 		}
 	}
 	// Clear the peer map. Reconnection will populate it as peers re-handshake.
@@ -2447,12 +2510,12 @@ func (h *Host) disconnectAllPeersForCertRotation() {
 //     during reconnection cannot permanently silence this goroutine.
 //   - Replace blocking time.Sleep with a select on h.ctx.Done() so Stop()
 //     cancels the delay and the goroutine exits promptly.
-func (h *Host) reconnectAfterCertRotation(addrs []string) {
+func (h *Host) reconnectAfterCertRotation(targets []reconnectTarget) {
 	defer func() {
 		if r := recover(); r != nil {
 			logging.Global().Error("P2P-R16-L01: reconnectAfterCertRotation panic recovered", map[string]any{
 				"panic":      fmt.Sprintf("%v", r),
-				"addr_count": len(addrs),
+				"addr_count": len(targets),
 			})
 		}
 	}()
@@ -2467,12 +2530,12 @@ func (h *Host) reconnectAfterCertRotation(addrs []string) {
 	}
 
 	reconnected := 0
-	for _, addr := range addrs {
+	for _, target := range targets {
 		// Skip if already reconnected (remote peer may have re-dialed first).
 		h.peersMu.RLock()
 		alreadyConnected := false
 		for _, peer := range h.peers {
-			if peer.Addr == addr {
+			if peer.Addr == target.addr {
 				alreadyConnected = true
 				break
 			}
@@ -2489,9 +2552,9 @@ func (h *Host) reconnectAfterCertRotation(addrs []string) {
 		}
 
 		ctx, cancel := context.WithTimeout(h.ctx, 10*time.Second)
-		if err := h.Connect(ctx, addr); err != nil {
+		if err := h.connectWithExpectedID(ctx, target.addr, target.id); err != nil {
 			logging.Global().Debug("P2P-R15-MED-4: reconnect after cert rotation failed", map[string]any{
-				"address": addr,
+				"address": target.addr,
 				"error":   err.Error(),
 			})
 		} else {
@@ -2500,7 +2563,7 @@ func (h *Host) reconnectAfterCertRotation(addrs []string) {
 		cancel()
 	}
 	logging.Global().Info("P2P-R15-MED-4: cert rotation reconnection complete", map[string]any{
-		"attempted":   len(addrs),
+		"attempted":   len(targets),
 		"reconnected": reconnected,
 	})
 }
@@ -4708,6 +4771,19 @@ func (h *Host) handleBaseProtocol(msg *Message) error {
 				logging.Global().Warn("handleBaseProtocol: blockData size out of range from BlockResp", map[string]any{"from": msg.From, "size": len(blockData)})
 				continue
 			}
+			// BlockResp is not a directly-signed message type (MsgTypeBlockResp
+			// maps to KindOther), so verify each contained block before it can
+			// reach blockCh. Without this, an arbitrary peer can inject
+			// unsigned fake blocks that drive the node's sync gate.
+			if h.messageValidator != nil {
+				if err := h.messageValidator.VerifyBlockPayload(blockData); err != nil {
+					logging.Global().Debug("handleBaseProtocol: dropping unsigned/invalid block from BlockResp", map[string]any{
+						"from": msg.From,
+						"err":  err.Error(),
+					})
+					continue
+				}
+			}
 			select {
 			case h.blockCh <- blockData:
 				writtenCount++
@@ -5302,6 +5378,13 @@ func (h *Host) handleNeighbors(msg *Message) {
 	if len(msg.Payload) > MaxNeighborsMessageSize {
 		logging.Global().Warn("handleNeighbors: payload exceeds MaxNeighborsMessageSize",
 			map[string]any{"size": len(msg.Payload), "max": MaxNeighborsMessageSize})
+		return
+	}
+	// Only accept a Neighbors response that answers a FindNode request this
+	// host recently sent to that peer. Unsolicited responses are dropped.
+	if !h.consumePendingFindNode(msg.From) {
+		logging.Global().Debug("handleNeighbors: ignoring unsolicited Neighbors message",
+			map[string]any{"from": msg.From})
 		return
 	}
 	nodes := decodeNeighbors(msg.Payload)

@@ -46,22 +46,17 @@ std::array<uint8_t, 64> BIP39::mnemonicToSeed(
     const std::string& mnemonic,
     const std::string& passphrase
 ) {
-    // Validate mnemonic
-    if (!validateMnemonic(mnemonic)) {
-        throw std::invalid_argument("Invalid mnemonic phrase");
-    }
-
-    // PBKDF2-HMAC-SHA512 with 2048 iterations
-    // Salt: "mnemonic" + passphrase
-    std::string saltStr = "mnemonic" + passphrase;
-    std::vector<uint8_t> salt(saltStr.begin(), saltStr.end());
-
-    // Use PBKDF2 to derive 64-byte seed
-    auto seedVec = utils::KeyDerivation::pbkdf2(mnemonic, salt, 2048, 64);
-
-    std::array<uint8_t, 64> seed;
-    std::memcpy(seed.data(), seedVec.data(), 64);
-    return seed;
+    (void)mnemonic;
+    (void)passphrase;
+    // Fail-closed: Quantaureum derives Dilithium3 keys from the mnemonic via
+    // HKDF-SHA256 at m/44'/1668'/0'/0/0, not a BIP-39/BIP-32 secp256k1 seed.
+    // Returning a seed here would feed the retired key-derivation path.
+    throw std::runtime_error(
+        "BIP-39 mnemonic-to-seed derivation is not supported: Quantaureum "
+        "requires Dilithium3 keys, not secp256k1/BIP-32 keys; the canonical "
+        "derivation is Dilithium3-based (HKDF-SHA256 over the raw mnemonic at "
+        "m/44'/1668'/0'/0/0), which this SDK cannot reproduce. Derive the key "
+        "with the canonical Go SDK or the node's mnemonic2key tool");
 }
 
 std::vector<uint8_t> BIP39::mnemonicToEntropy(const std::string& mnemonic) {

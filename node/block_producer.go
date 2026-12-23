@@ -3364,6 +3364,9 @@ func (bp *BlockProducer) buildBlock(
 		// GHSA-75m6-p68m-v953: run the unstake ledger at the same activation
 		// height as sync/validation paths.
 		executor.SetUnstakeLedgerActivationHeight(bp.node.unstakeWithdrawActivationHeight())
+		// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as
+		// sync/validation and node replay.
+		executor.SetQVMRefundFixActivationHeight(bp.node.config.QVMRefundFixActivationHeight)
 		// R123-GHSA-m3h2: block withdraw-unstake claims from permanently
 		// slashed accounts (slashing only reduces in-memory validator stake).
 		if bp.qpos != nil {

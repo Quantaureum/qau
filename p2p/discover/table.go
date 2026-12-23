@@ -276,6 +276,22 @@ func (t *Table) AddTrustedNode(n *enode.Node) error {
 	return nil
 }
 
+// nodeEndpointEqual reports whether two nodes advertise the same network
+// endpoint (IP and TCP/UDP ports).
+func nodeEndpointEqual(a, b *enode.Node) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.TCP() != b.TCP() || a.UDP() != b.UDP() {
+		return false
+	}
+	aIP, bIP := a.IP(), b.IP()
+	if aIP == nil || bIP == nil {
+		return aIP == nil && bIP == nil
+	}
+	return aIP.Equal(bIP)
+}
+
 // addNode adds a node without locking (internal use). ENR-less nodes are
 // quarantined in the unverified candidate pool until endpoint proof arrives.
 func (t *Table) addNode(n *enode.Node) error {
@@ -375,9 +391,20 @@ func (t *Table) addNodeInternal(n *enode.Node, endpointVerified bool) error {
 
 	// Deduplicate before charging IP quota so repeated refreshes of an
 	// already-known node cannot drain the per-IP connection budget.
+	//
+	// Endpoint ownership: an existing entry's IP/port may only be repointed by
+	// a node carrying a signed ENR whose ID was derived from and verified
+	// against that record (ValidateNodeID above). Bare discv4 candidates (P2P
+	// Neighbors messages) and endpoint-verified candidates are unauthenticated
+	// with respect to the node ID — accepting their address for an already
+	// known ID would let one peer or endpoint repoint honest entries and poison
+	// the routing table and nodedb. Same-endpoint refreshes remain allowed.
 	for i, entry := range b.entries {
 		if entry.ID() == n.ID() {
-			if !entry.IP().Equal(n.IP()) {
+			if !nodeEndpointEqual(entry, n) {
+				if !n.HasENR() && !t.skipIDValidation {
+					return nil
+				}
 				if err := t.swapNodeIP(entry, n); err != nil {
 					return err
 				}
@@ -393,7 +420,10 @@ func (t *Table) addNodeInternal(n *enode.Node, endpointVerified bool) error {
 	}
 	for i, entry := range b.replacements {
 		if entry.ID() == n.ID() {
-			if !entry.IP().Equal(n.IP()) {
+			if !nodeEndpointEqual(entry, n) {
+				if !n.HasENR() && !t.skipIDValidation {
+					return nil
+				}
 				if err := t.swapNodeIP(entry, n); err != nil {
 					return err
 				}

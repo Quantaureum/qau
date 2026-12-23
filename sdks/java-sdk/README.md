@@ -62,43 +62,15 @@ String mnemonic = Account.generateMnemonic();
 // always throw UnsupportedOperationException.
 ```
 
-### Send a Transaction
+### Send a Transaction / Sign a Message (Not Supported)
 
-```java
-import com.quantaureum.sdk.types.*;
-
-// Build transaction
-TransactionRequest tx = TransactionRequest.builder()
-    .to(Address.fromHex("0x..."))
-    .value(Convert.etherToWei("1.0"))
-    .gas(21000)
-    .gasPrice(client.getGasPrice())
-    .nonce(client.getNonce(account.getAddress()))
-    .build();
-
-// Sign and send
-SignedTransaction signedTx = account.signTransaction(tx, client.getChainId());
-Hash txHash = client.sendTransaction(signedTx);
-System.out.println("Transaction hash: " + txHash);
-
-// Wait for receipt
-TransactionReceipt receipt = client.getTransactionReceipt(txHash).orElseThrow();
-System.out.println("Status: " + (receipt.isSuccess() ? "Success" : "Failed"));
-```
-
-### Sign a Message
-
-```java
-import com.quantaureum.sdk.accounts.Signature;
-
-// Sign a message
-byte[] message = "Hello, Quantaureum!".getBytes();
-Signature signature = account.signMessage(message);
-
-// Recover signer
-Address signer = signature.recover(message);
-assert signer.equals(account.getAddress());
-```
+The Java SDK is read-only for chain interaction because it cannot create a
+spendable Quantaureum account. `Account.create()`, `fromPrivateKey(...)`,
+`fromPrivateKeyHex(...)`, and `fromMnemonic(...)` always throw
+`UnsupportedOperationException`; no `Account` instance can be constructed, so
+transaction/message signing is unreachable. Build and sign transactions with
+the canonical Go SDK (`sdks/go-sdk`) or another Dilithium3-capable signer, then
+submit the raw signed transaction through `QuantaureumClient`.
 
 ### Utility Functions
 
@@ -147,9 +119,9 @@ boolean valid = Address.isValid("0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00");
 | `fromPrivateKeyHex(hex)` | Not supported: always throws `UnsupportedOperationException` |
 | `fromMnemonic(phrase)` | Not supported: always throws `UnsupportedOperationException` (canonical derivation is Dilithium3-based) |
 | `generateMnemonic()` | Generate new mnemonic |
-| `getAddress()` | Get account address |
-| `signMessage(message)` | Sign a message |
-| `signTransaction(tx, chainId)` | Sign a transaction |
+| `getAddress()` | Unreachable: no `Account` instance can be constructed |
+| `signMessage(message)` | Unreachable: no `Account` instance can be constructed (secp256k1 signing unsupported) |
+| `signTransaction(tx, chainId)` | Unreachable: no `Account` instance can be constructed (secp256k1 signing unsupported) |
 
 ### Types
 

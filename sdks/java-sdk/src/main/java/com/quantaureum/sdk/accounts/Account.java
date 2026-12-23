@@ -17,14 +17,6 @@ import org.bouncycastle.crypto.signers.ECDSASigner;
 import org.bouncycastle.math.ec.ECPoint;
 import org.bouncycastle.math.ec.FixedPointCombMultiplier;
 
-// audit-fix JAVA-CRIT-2: Import Dilithium3 post-quantum signature support.
-// The old code used only ECDSA (secp256k1) for all signing operations, which
-// is vulnerable to quantum computer attacks via Shor's algorithm. Quantaureum
-// requires Dilithium3 for quantum-resistant signatures. ECDSA is retained as
-// a fallback for legacy/compatibility mode only.
-import com.quantaureum.sdk.crypto.Dilithium3;
-import com.quantaureum.sdk.crypto.Dilithium3Signature;
-
 import java.math.BigInteger;
 import java.security.SecureRandom;
 import java.util.Arrays;
@@ -298,49 +290,6 @@ public class Account {
         }
 
         return SignedTransaction.sign(tx, this, chainId);
-    }
-
-    /**
-     * Signs a hash using Dilithium3 post-quantum signature algorithm.
-     *
-     * <p>audit-fix JAVA-CRIT-2: Added Dilithium3 signing method for quantum-
-     * resistant signatures. ECDSA (secp256k1) is vulnerable to quantum attacks
-     * via Shor's algorithm. All new Quantaureum transactions should use
-     * Dilithium3 signatures for forward-looking quantum security.</p>
-     *
-     * @param hash the 32-byte hash to sign
-     * @return the Dilithium3 signature
-     * @throws SigningException if signing fails
-     */
-    public Dilithium3Signature signHashDilithium3(byte[] hash) {
-        if (hash == null || hash.length != 32) {
-            throw new IllegalArgumentException("Hash must be 32 bytes");
-        }
-        try {
-            return Dilithium3.sign(hash, this.privateKey);
-        } catch (Exception e) {
-            throw new SigningException("Failed to sign with Dilithium3", e);
-        }
-    }
-
-    /**
-     * Signs a message using Dilithium3 post-quantum signature algorithm.
-     *
-     * @param message the message to sign
-     * @return the Dilithium3 signature
-     * @throws SigningException if signing fails
-     */
-    public Dilithium3Signature signMessageDilithium3(byte[] message) {
-        if (message == null) {
-            throw new IllegalArgumentException("Message cannot be null");
-        }
-        byte[] prefix = ("\u0019Quantaureum Signed Message:\n" + message.length).getBytes();
-        byte[] prefixedMessage = new byte[prefix.length + message.length];
-        System.arraycopy(prefix, 0, prefixedMessage, 0, prefix.length);
-        System.arraycopy(message, 0, prefixedMessage, prefix.length, message.length);
-
-        byte[] hash = Keccak256.hash(prefixedMessage);
-        return signHashDilithium3(hash);
     }
 
     private static Address deriveAddress(byte[] privateKey) {

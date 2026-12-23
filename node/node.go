@@ -4518,6 +4518,9 @@ func (n *Node) initSyncer() error {
 	// GHSA-75m6-p68m-v953: withdraw_unstake execution during sync/validation
 	// uses the same unstake ledger activation height as block production.
 	n.syncer.SetUnstakeWithdrawActivationHeight(n.unstakeWithdrawActivationHeight())
+	// GHSA-qxc5-mcj7-wpwv: sync/validation uses the same QVM SSTORE refund
+	// activation height as block production.
+	n.syncer.SetQVMRefundFixActivationHeight(n.config.QVMRefundFixActivationHeight)
 	// TSS: Set validator address for auto-discovery (peers auto-register Address→PeerID mapping)
 	if n.blockProducer != nil {
 		n.syncer.SetValidatorAddress(n.blockProducer.ValidatorAddr())
@@ -6169,6 +6172,9 @@ func (n *Node) replayBlocksToRestoreState() error {
 	// height as live execution so historical blocks keep their original state
 	// root and post-activation withdraws execute identically on restart.
 	executor.SetUnstakeLedgerActivationHeight(n.unstakeWithdrawActivationHeight())
+	// GHSA-qxc5-mcj7-wpwv: replay applies the same QVM SSTORE refund
+	// activation height as live execution.
+	executor.SetQVMRefundFixActivationHeight(n.config.QVMRefundFixActivationHeight)
 	// R123-GHSA-m3h2: replay applies the same permanently-slashed withdraw gate
 	// as live execution, rebuilt from the persisted slashing records.
 	var replayPermanentSlashed map[types.Address]uint64
@@ -9095,6 +9101,30 @@ func (n *Node) EventBus() *event.TypeMux {
 	return n.eventBus
 }
 
+// validateIncomingP2PBlock performs the ingress checks required before a
+// network-supplied block may influence sync state. In particular,
+// NotifyIncomingBlock sets highestKnown and the syncing flag that gates block
+// production, so an unsigned fake BlockResp entry must never reach it.
+// Non-genesis blocks require the configured chain ID and a valid proposer
+// signature.
+func (n *Node) validateIncomingP2PBlock(blk *encoding.Block) bool {
+	if blk == nil || blk.Header == nil || blk.Header.ProposerAddr == (types.Address{}) {
+		return false
+	}
+	if blk.Header.ChainID != 0 && blk.Header.ChainID != n.chainID {
+		return false
+	}
+	if blk.Header.Height > 0 {
+		if blk.Header.ChainID == 0 || blk.Header.ChainID != n.chainID {
+			return false
+		}
+		if n.blockValidator == nil || n.blockValidator.ValidateSignature(blk.Header) != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // blockProcessingLoop processes incoming blocks
 func (n *Node) blockProcessingLoop() {
 	defer n.wg.Done()
@@ -9132,10 +9162,7 @@ func (n *Node) blockProcessingLoop() {
 			if err != nil {
 				continue
 			}
-			if blk.Header == nil || blk.Header.ProposerAddr == (types.Address{}) {
-				continue
-			}
-			if blk.Header.ChainID != 0 && blk.Header.ChainID != n.chainID {
+			if !n.validateIncomingP2PBlock(blk) {
 				continue
 			}
 			n.syncBufMu.Lock()

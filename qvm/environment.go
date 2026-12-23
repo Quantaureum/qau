@@ -17,6 +17,14 @@ type Environment struct {
 	memory   *Memory
 	gas      *GasMeter
 	gasTable *GasTable
+
+	// refundFix enables the GHSA-qxc5 transaction-level SSTORE refund rules.
+	// When false the pre-fix gas accounting byte-for-byte historical replay
+	// behavior is retained.
+	refundFix bool
+	// txRefund is the transaction-wide raw SSTORE-clear refund tracker shared
+	// by every frame in the transaction (nil when refundFix is false).
+	txRefund *txRefundTracker
 	// precompiled holds the registry of precompiled contracts, used by
 	// CALL/STATICCALL/DELEGATECALL/CALLCODE to detect and execute
 	// precompiled contract logic directly instead of trying to run
@@ -420,12 +428,13 @@ func (i *Interpreter) run(env *Environment) (result *ExecutionResult) {
 			// re-parenting) would silently diverge the two panic paths
 			// again. ctx.Gas is the single source of truth.
 			result = &ExecutionResult{
-				ReturnData: nil,
-				GasUsed:    env.ctx.Gas,
-				GasRefund:  0,
-				Logs:       env.logs,
-				Err:        fmt.Errorf("%w: %v", ErrPanicRecovery, r),
-				Reverted:   true,
+				ReturnData:   nil,
+				GasUsed:      env.ctx.Gas,
+				GasUsedGross: env.ctx.Gas,
+				GasRefund:    0,
+				Logs:         env.logs,
+				Err:          fmt.Errorf("%w: %v", ErrPanicRecovery, r),
+				Reverted:     true,
 			}
 			// R31-P2 FIX (P2-7, 2026-07-28): Sync env state with the result.
 			// Previously, only `result` was updated but env.reverted/env.err
@@ -546,6 +555,37 @@ func (i *Interpreter) run(env *Environment) (result *ExecutionResult) {
 	env.pqcKeyRegions = nil
 
 	// Build result
+	if env.refundFix {
+		// GHSA-qxc5: apply refunds only to surviving work, cap once at the
+		// transaction boundary, and report gross consumption to callers that
+		// manage parent/child gas so refunds are never credited as spendable
+		// gas inside a sub-call.
+		gross := env.gas.Used()
+		if env.err != nil && !env.reverted {
+			// Exceptional halt consumes the full frame gas allocation.
+			gross = env.ctx.Gas
+		}
+		var refund uint64
+		if env.err == nil && !env.reverted && env.txRefund != nil && gross > 0 {
+			raw := env.txRefund.rawRefund()
+			maxRefund := gross / 5
+			if raw > maxRefund {
+				refund = maxRefund
+			} else {
+				refund = raw
+			}
+		}
+		result = &ExecutionResult{
+			ReturnData:   env.returnData,
+			GasUsed:      gross - refund,
+			GasUsedGross: gross,
+			GasRefund:    refund,
+			Logs:         env.logs,
+			Err:          env.err,
+			Reverted:     env.reverted,
+		}
+		return result
+	}
 	result = &ExecutionResult{
 		ReturnData: env.returnData,
 		// R30-QVFIX: Use FinalUsed() to report net gas after EIP-3529 refunds.

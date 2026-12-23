@@ -917,9 +917,7 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	}
 
 	// Return unused gas from sub-call to parent.
-	if result.GasUsed < callGas {
-		env.gas.Return(callGas - result.GasUsed)
-	}
+	returnCallGas(env, callGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {

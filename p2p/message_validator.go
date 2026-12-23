@@ -511,6 +511,21 @@ func (v *MessageValidator) RegisterValidator(msgType uint8, validator MessageTyp
 // and rejects messages whose signature does not verify.
 // Pass nil to disable (restores backward-compatible fail-open behavior).
 // Safe to call concurrently with ValidateMessage.
+// VerifyBlockPayload runs the configured payload-level block signature
+// verifier on a serialized block that arrived outside a directly-signed
+// MsgTypeBlock frame (for example an entry inside MsgTypeBlockResp). A nil
+// verifier preserves backward compatibility for isolated tests; production
+// nodes always wire the Dilithium3 verifier before starting P2P.
+func (v *MessageValidator) VerifyBlockPayload(payload []byte) error {
+	v.payloadVerifierMu.RLock()
+	verifier := v.payloadVerifier
+	v.payloadVerifierMu.RUnlock()
+	if verifier == nil {
+		return nil
+	}
+	return verifier.VerifyPayload(KindBlock, payload)
+}
+
 func (v *MessageValidator) SetPayloadSignatureVerifier(verifier PayloadSignatureVerifier) {
 	v.payloadVerifierMu.Lock()
 	defer v.payloadVerifierMu.Unlock()
@@ -1035,10 +1050,21 @@ func (v *BlockRequestValidator) Validate(payload []byte) error {
 type BlockResponseValidator struct{}
 
 func (v *BlockResponseValidator) MaxSize() uint64 { return MaxBlockResponseSize }
-func (v *BlockResponseValidator) MinSize() uint64 { return 0 } // Can be empty (no blocks found)
+func (v *BlockResponseValidator) MinSize() uint64 { return 4 } // 4-byte block count; zero blocks is valid
 
 func (v *BlockResponseValidator) Validate(payload []byte) error {
-	// Block response can be empty if no blocks found
+	resp, err := DecodeBlockResponse(payload)
+	if err != nil {
+		return fmt.Errorf("%w: malformed block response: %v", ErrInvalidMessageFormat, err)
+	}
+	// Enforce the per-block bounds the consumer applies before enqueueing, so
+	// malformed responses are rejected at validation time instead of reaching
+	// blockCh.
+	for _, blockData := range resp.Blocks {
+		if len(blockData) < 32 || len(blockData) > 10*1024*1024 {
+			return fmt.Errorf("%w: block response entry size %d out of range", ErrInvalidMessageFormat, len(blockData))
+		}
+	}
 	return nil
 }
 

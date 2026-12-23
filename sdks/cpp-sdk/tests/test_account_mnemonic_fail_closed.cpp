@@ -18,6 +18,8 @@
 //    use the standalone build until the legacy tests land.
 
 #include "quantaureum/account.hpp"
+#include "quantaureum/crypto/bip32.hpp"
+#include "quantaureum/crypto/bip39.hpp"
 #include "quantaureum/crypto/ecdsa.hpp"
 
 #include <array>
@@ -28,6 +30,8 @@
 using quantaureum::Account;
 using quantaureum::Hash;
 using quantaureum::Signature;
+using quantaureum::crypto::BIP32;
+using quantaureum::crypto::BIP39;
 using quantaureum::crypto::ECDSA;
 
 namespace {
@@ -181,6 +185,26 @@ TEST(AccountSecp256k1FailClosed, EcdsaSignAlwaysThrows) {
               "");
 }
 
+TEST(AccountSecp256k1FailClosed, Bip39MnemonicToSeedAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  BIP39::mnemonicToSeed(kTestMnemonic);
+              }),
+              "");
+}
+
+TEST(AccountSecp256k1FailClosed, Bip32DerivationAlwaysThrows) {
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  std::array<uint8_t, 64> seed{};
+                  BIP32::deriveMasterKey(seed);
+              }),
+              "");
+    EXPECT_EQ(exerciseSecp256k1FailClosed([] {
+                  BIP32::ExtendedKey master;
+                  BIP32::derivePath(master, kCanonicalPath);
+              }),
+              "");
+}
+
 #else  // QUANTAUREUM_MNEMONIC_TEST_STANDALONE
 
 #include <cstdio>
@@ -225,8 +249,31 @@ int main() {
             ++failures;
         }
     }
+    const std::function<void()> derivationCases[] = {
+        [] { BIP39::mnemonicToSeed(kTestMnemonic); },
+        [] {
+            std::array<uint8_t, 64> seed{};
+            BIP32::deriveMasterKey(seed);
+        },
+        [] {
+            BIP32::ExtendedKey master;
+            BIP32::derivePath(master, kCanonicalPath);
+        },
+    };
+    for (const auto& call : derivationCases) {
+        const std::string err = exerciseSecp256k1FailClosed(call);
+        if (err.empty()) {
+            std::printf("[  PASSED  ] derivation_fail_closed\n");
+        } else {
+            std::printf("[  FAILED  ] derivation_fail_closed: %s\n", err.c_str());
+            ++failures;
+        }
+    }
     std::printf("%d test(s), %d failure(s)\n",
-                static_cast<int>(sizeof(cases) / sizeof(cases[0])), failures);
+                static_cast<int>(sizeof(cases) / sizeof(cases[0])) +
+                    static_cast<int>(sizeof(derivationCases) /
+                                     sizeof(derivationCases[0])),
+                failures);
     return failures == 0 ? 0 : 1;
 }
 

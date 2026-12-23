@@ -103,7 +103,7 @@ mnemonic-based key derivation at all (fail closed).
 | Python | removed | fail-closed: `Wallet.from_mnemonic` always raises `ValidationError` (`sdks/python-sdk/quantaureum/signers/wallet.py`) |
 | Rust | removed | fail-closed: `accounts::mnemonic::from_mnemonic` always returns `Error::MnemonicNotSupported` (`sdks/rust-sdk/src/accounts/mnemonic.rs`, `src/error.rs`) |
 | Java | removed | fail-closed: `Account.fromMnemonic(...)` and `MnemonicUtils.derivePrivateKey(...)` always throw `UnsupportedOperationException` (`sdks/java-sdk/src/main/java/com/quantaureum/sdk/accounts/`) |
-| C++ | removed | fail-closed: `Account::fromMnemonic(...)` always throws `std::runtime_error` (`sdks/cpp-sdk/src/account.cpp`) |
+| C++ | removed | fail-closed: `Account::fromMnemonic(...)`, `BIP39::mnemonicToSeed(...)`, and all `BIP32` key-derivation/extraction entry points always throw `std::runtime_error` (`sdks/cpp-sdk/src/account.cpp`, `src/crypto/bip39.cpp`, `src/crypto/bip32.cpp`); BIP-39 phrase generation/validation remains available |
 
 The fail-closed methods exist purely for API compatibility: they accept their
 old parameters and always fail with a static message that names the canonical
@@ -122,7 +122,7 @@ creation and signing entry point, not just mnemonic derivation:
 | Rust | `Account::new`, `from_private_key`, `from_private_key_hex`, `from_mnemonic`, `sign_transaction`, `sign_message`, `sign_hash` return `Error::MnemonicNotSupported` / `Error::Secp256k1NotSupported` (`sdks/rust-sdk/src/accounts/`) |
 | Python | `Wallet(...)`, `Wallet.create_random`, `Wallet.from_private_key`, `Wallet.from_mnemonic`, `sign_message`, `sign_transaction` raise `ValidationError` / `SignerError` (`sdks/python-sdk/quantaureum/signers/wallet.py`) |
 | C++ | `Account::create`, `fromPrivateKey`, `fromPrivateKeyHex`, `fromMnemonic`, `signTransaction`, `signMessage`, `signHash`, `recoverAddress`, `recoverAddressFromHash`, and `ECDSA::sign` throw `std::runtime_error` (`sdks/cpp-sdk/src/account.cpp`, `src/crypto/ecdsa.cpp`) |
-| Java | `Account.create`, `fromPrivateKey`, `fromPrivateKeyHex`, `fromMnemonic` throw `UnsupportedOperationException`; no `Account` instance can be constructed, so instance signing is unreachable (`sdks/java-sdk/src/main/java/com/quantaureum/sdk/accounts/Account.java`) |
+| Java | `Account.create`, `fromPrivateKey`, `fromPrivateKeyHex`, `fromMnemonic` throw `UnsupportedOperationException`; no `Account` instance can be constructed, so instance signing is unreachable; the uncompilable dead `Dilithium3` imports/methods were removed (`sdks/java-sdk/src/main/java/com/quantaureum/sdk/accounts/Account.java`) |
 
 Read-only helpers (hashing, hex, ABI encoding, address formatting, key
 generation of BIP-39 phrases, ECDSA verification/validation) remain available.

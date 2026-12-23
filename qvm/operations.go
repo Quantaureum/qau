@@ -614,7 +614,9 @@ func (i *Interpreter) opSStore(env *Environment) error {
 		// Issue SSTORE_CLEAR refund only when the net effect is a genuine
 		// clear (original != 0 and new value == 0). The 0 -> X -> 0 cycle
 		// (original == 0) is explicitly excluded by EIP-3529.
-		if original != (Hash{}) && value == (Hash{}) {
+		// In refund-fix mode the credit is applied after Consume/SetState via
+		// the transaction-level tracker instead of the legacy frame counter.
+		if !env.refundFix && original != (Hash{}) && value == (Hash{}) {
 			env.gas.Refund(env.gasTable.SStoreClear)
 		}
 	} else if current == (Hash{}) {
@@ -629,7 +631,7 @@ func (i *Interpreter) opSStore(env *Environment) error {
 		// QVM- When committed value is unknown (StateDB does not
 		// implement committedStateReader), do NOT issue a refund — the
 		// fallback to `current` would refund same-tx 0 -> X -> 0 cycles.
-		if originalKnown && original != (Hash{}) {
+		if !env.refundFix && originalKnown && original != (Hash{}) {
 			env.gas.Refund(env.gasTable.SStoreClear)
 		}
 	} else {
@@ -642,6 +644,15 @@ func (i *Interpreter) opSStore(env *Environment) error {
 	}
 
 	env.stateDB.SetState(env.ctx.Address, key, value)
+	if env.refundFix && originalKnown {
+		// Track the per-slot net effect relative to the transaction-start
+		// (committed) value: a slot whose original value was non-zero earns
+		// exactly one clear refund while its current value is zero, and loses
+		// it if the slot is written non-zero again. This prevents repeated
+		// 0 -> X -> 0 cycles from re-crediting the same clear.
+		claimed := original != (Hash{}) && value == (Hash{})
+		env.txRefund.setClearClaim(sstoreSlotKey{addr: env.ctx.Address, slot: key}, claimed, env.gasTable.SStoreClear)
+	}
 	return nil
 }
 

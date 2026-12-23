@@ -10,16 +10,12 @@ namespace quantaureum {
 namespace crypto {
 
 /**
- * @brief BIP-39 mnemonic phrase implementation
+ * @brief BIP-39 mnemonic phrase generation and validation
  *
- * Implements Bitcoin Improvement Proposal 39 for generating deterministic
- * keys from mnemonic phrases.
- *
- * Features:
- * - Standard 2048-word English wordlist
- * - Support for 12, 15, 18, 21, and 24 word mnemonics
- * - Checksum validation
- * - PBKDF2-HMAC-SHA512 for seed derivation
+ * Phrase generation, validation and entropy conversion remain available.
+ * Seed derivation (mnemonicToSeed) fails closed: Quantaureum derives
+ * Dilithium3 keys from the mnemonic via HKDF-SHA256, not a BIP-39/BIP-32
+ * secp256k1 seed. Use the canonical Go SDK or the node's mnemonic2key tool.
  *
  * Reference: https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki
  */
@@ -44,14 +40,14 @@ public:
     static bool validateMnemonic(const std::string& mnemonic);
 
     /**
-     * @brief Convert mnemonic to seed using PBKDF2
-     * @param mnemonic Space-separated mnemonic phrase
-     * @param passphrase Optional passphrase (default: empty)
-     * @return 64-byte seed for BIP-32 derivation
-     * @throws std::invalid_argument if mnemonic is invalid
+     * @brief Fail-closed: BIP-39 mnemonic-to-seed derivation is not supported
+     * @param mnemonic Accepted for API compatibility; not used
+     * @param passphrase Accepted for API compatibility; not used
+     * @throws std::runtime_error always
      *
-     * Uses PBKDF2-HMAC-SHA512 with 2048 iterations.
-     * Salt: "mnemonic" + passphrase
+     * Quantaureum derives Dilithium3 keys via HKDF-SHA256 over the raw
+     * mnemonic at m/44'/1668'/0'/0/0, which this secp256k1 SDK cannot
+     * reproduce. Use the canonical Go SDK or the node's mnemonic2key tool.
      */
     static std::array<uint8_t, 64> mnemonicToSeed(
         const std::string& mnemonic,
