@@ -4089,6 +4089,12 @@ func readFull(conn net.Conn, buf []byte) (int, error) {
 	return total, nil
 }
 
+// maxHandshakeMessageSize bounds a single handshake frame and its decompressed
+// payload. Handshake messages are read before any PoW, QNR or challenge
+// verification, so a peer-declared length must not be allowed to claim the
+// general MaxMsgSize (10 MB) and allocate that much per handshake slot.
+const maxHandshakeMessageSize = 64 * 1024
+
 // readHandshakeMessage reads a complete P2P message during handshake using
 // readFull to prevent partial reads on TCP streams.
 // audit-fix R3-M6: replaces single conn.Read() calls that may return partial
@@ -4103,11 +4109,24 @@ func readHandshakeMessage(conn net.Conn) (*Message, error) {
 	if length > MaxMsgSize {
 		return nil, ErrMsgTooLarge
 	}
+	if length > maxHandshakeMessageSize {
+		return nil, fmt.Errorf("handshake message too large: %d bytes (max %d)", length, maxHandshakeMessageSize)
+	}
 
 	payload := make([]byte, length)
 	if length > 0 {
 		if _, err := readFull(conn, payload); err != nil {
 			return nil, fmt.Errorf("failed to read message payload: %w", err)
+		}
+	}
+
+	if header[0]&MsgFlagCompressed != 0 {
+		decodedLen, err := CompressedDecodedLen(payload)
+		if err != nil {
+			return nil, fmt.Errorf("handshake message: %w", err)
+		}
+		if decodedLen > maxHandshakeMessageSize {
+			return nil, fmt.Errorf("handshake message too large after decompression: %d bytes (max %d)", decodedLen, maxHandshakeMessageSize)
 		}
 	}
 

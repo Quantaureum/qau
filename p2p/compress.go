@@ -131,6 +131,21 @@ func (c *SnappyCompressor) Decompress(data []byte) ([]byte, error) {
 	return result, nil
 }
 
+// CompressedDecodedLen reports the uncompressed length a compressed payload
+// declares in its snappy header, without allocating the decoded buffer. A
+// caller that applies its own size bound (e.g. the handshake frame reader)
+// can reject an oversized frame before Decompress runs.
+func CompressedDecodedLen(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, ErrEmptyData
+	}
+	decodedLen, err := snappy.DecodedLen(data)
+	if err != nil {
+		return 0, ErrDecompressionFailed
+	}
+	return decodedLen, nil
+}
+
 // CompressMessage compresses a P2P message payload.
 // This is a convenience function that creates a temporary compressor.
 func CompressMessage(data []byte) ([]byte, error) {
