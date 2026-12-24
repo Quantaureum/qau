@@ -754,7 +754,7 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 				// their Data for calldata and are exempt (documented behavior change
 				// in docs/commit-reveal-v2-design.md).
 				if p.commitReveal != nil &&
-					tx.Type == encoding.TxTypeTransfer &&
+					isTransferLikeTx(tx, state) &&
 					p.commitReveal.RequiresCommitment(tx.Value) {
 					// Admission checks existence only (no consume, no delay
 					// check) — a too-early reveal is admitted and deferred by
@@ -1209,6 +1209,32 @@ func (p *TxPool) GetPendingNonce(addr types.Address) uint64 {
 // SelectTransactions selects transactions for block inclusion.
 // Implements Requirements 2.2: select by Gas price (descending) and nonce (ascending per account).
 // audit-fix HIGH-1: front-running protection via commit-reveal.
+// isTransferLikeTx reports whether tx moves value through the transfer path.
+// Contract and DynamicFee envelopes to an account with no code execute as
+// plain transfers, so they must be subject to the same commit-reveal gate as
+// TxTypeTransfer. Creation transactions and calls to deployed contracts are
+// not gated.
+func isTransferLikeTx(tx *encoding.Transaction, state StateReader) bool {
+	if tx.To == nil {
+		return false
+	}
+	switch tx.Type {
+	case encoding.TxTypeTransfer:
+		return true
+	case encoding.TxTypeContract, encoding.TxTypeDynamicFee:
+		if state == nil {
+			return true
+		}
+		if reader, ok := state.(interface {
+			GetCode(types.Address) []byte
+		}); ok {
+			return len(reader.GetCode(*tx.To)) == 0
+		}
+		return true
+	}
+	return false
+}
+
 func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 	if p.IsStopped() {
 		return nil
@@ -1297,7 +1323,7 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 			// ConsumeReveal once MinRevealBlocks has elapsed; until then they
 			// are deferred (waiting for reveal delay).
 			if p.commitReveal != nil && p.commitReveal.RequiresCommitment(sel.tx.Value) &&
-				sel.tx.Type == encoding.TxTypeTransfer {
+				isTransferLikeTx(sel.tx, p.state) {
 				if !p.commitReveal.IsTxRevealed(sel.tx.Hash()) {
 					// Consume the commitment once the reveal delay has been
 					// satisfied; defer until then.

@@ -374,8 +374,18 @@ func PriceBump(oldPrice *big.Int, bumpPercent int64) *big.Int {
 // Returning big.NewInt(0) places such malformed transactions at the bottom of
 // the fee-ordered heap instead of crashing the node.
 func effectiveGasPriceForSorting(tx *encoding.Transaction) *big.Int {
-	if tx.Type == encoding.TxTypeDynamicFee && tx.MaxPriorityFeePerGas != nil {
-		return tx.MaxPriorityFeePerGas
+	if tx.Type == encoding.TxTypeDynamicFee {
+		tip := tx.MaxPriorityFeePerGas
+		if tip == nil {
+			tip = tx.GasPrice
+		}
+		if tip != nil {
+			// Never let the priority key exceed the executed fee cap.
+			if tx.MaxFeePerGas != nil && tip.Cmp(tx.MaxFeePerGas) > 0 {
+				return tx.MaxFeePerGas
+			}
+			return tip
+		}
 	}
 	if tx.GasPrice != nil {
 		return tx.GasPrice

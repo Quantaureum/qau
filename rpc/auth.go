@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -697,6 +698,9 @@ func (am *AuthManager) evictExpiredNoncesLocked(now time.Time) {
 //
 // Caller must NOT hold am.nonceMu.
 func (am *AuthManager) checkNonceReplayAndCapacity(apiKeyHash, nonce string) error {
+	if len(nonce) > authNonceMaxLen {
+		return NewError(ErrCodeUnauthorized, fmt.Sprintf("nonce is too long (max %d bytes)", authNonceMaxLen))
+	}
 	am.nonceMu.Lock()
 	defer am.nonceMu.Unlock()
 	if _, seen := am.seenNonces[apiKeyHash][nonce]; seen {
