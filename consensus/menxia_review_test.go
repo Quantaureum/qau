@@ -437,3 +437,47 @@ func TestReviewTimeoutRecountsBeforeTimingOut(t *testing.T) {
 		t.Fatalf("CheckTimeout verdict = %s, want Approved after root arrives", verdict)
 	}
 }
+
+// TestReviewVerdictSnapshotResistsLiveStakeTopUp verifies the run-09 fix for
+// the live-stake inflation defect: a validator that attests before a mid-epoch
+// stake top-up must keep the stake snapshotted when the slot result was
+// created. Previously recountPendingResultLocked read the live ValidatorSet
+// stake while CommitteeTotalStake stayed frozen, so one topped-up validator
+// could satisfy the 2/3 threshold alone.
+func TestReviewVerdictSnapshotResistsLiveStakeTopUp(t *testing.T) {
+	declareNetworkForTest(t, 1668)
+	qpos, keys := setupQPOSWithKeys(9)
+	review := NewReviewChamber(qpos)
+
+	slot := uint64(1)
+	blockRoot := types.Hash{0x53}
+	qpos.SetEpochBlockRoot(SlotToEpoch(slot), blockRoot)
+	qpos.SetSlotBlockRoot(slot, blockRoot)
+
+	attIdx := findValidatorIndex(qpos, keys[0].Public.Address())
+	if attIdx < 0 {
+		t.Fatal("validator key 0 not found in validator set")
+	}
+	att := qpos.CreateAttestation(slot, blockRoot, attIdx)
+	if att == nil {
+		t.Fatal("CreateAttestation returned nil")
+	}
+	if err := qpos.SignAttestation(att, keys[0].Private); err != nil {
+		t.Fatalf("SignAttestation failed: %v", err)
+	}
+	if err := review.ProcessReviewAttestation(att); err != nil {
+		t.Fatalf("ProcessReviewAttestation failed: %v", err)
+	}
+	if verdict := review.GetSlotVerdict(slot); verdict != VerdictPending {
+		t.Fatalf("single pre-topup attestation verdict = %s, want Pending", verdict)
+	}
+
+	// Simulate a mid-epoch stake top-up that pushes one validator above 2/3 of
+	// the frozen CommitteeTotalStake (9 * 32e18).
+	inflated := new(big.Int).Mul(big.NewInt(1000), new(big.Int).Mul(big.NewInt(32), big.NewInt(1e18)))
+	qpos.validators.AddValidator(keys[0].Public.Address(), inflated)
+
+	if verdict := review.GetSlotVerdict(slot); verdict != VerdictPending {
+		t.Fatalf("verdict after single-validator stake top-up = %s, want Pending (live stake must not inflate a snapshot-attested vote)", verdict)
+	}
+}
