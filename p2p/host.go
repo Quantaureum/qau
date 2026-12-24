@@ -420,7 +420,7 @@ type Host struct {
 	// allowing a malicious peer to inject arbitrary cell data matched
 	// to the wrong request, or to starve a specific sampler by
 	// pre-empting its response.
-	dasPending   map[uint64]chan PeerMessage
+	dasPending   map[uint64]dasPendingRequest
 	dasPendingMu sync.Mutex
 
 	// P1-1 (2026-07-14): Shard protocol channels
@@ -900,7 +900,7 @@ func NewHost(cfg *Config) (*Host, error) {
 		tssCh:                make(chan PeerMessage, 4096),
 		qtdSealCh:            make(chan PeerMessage, 4096),
 		dasReqCh:             make(chan PeerMessage, 100),
-		dasPending:           make(map[uint64]chan PeerMessage),
+		dasPending:           make(map[uint64]dasPendingRequest),
 		shardBlockCh:         make(chan []byte, 200),
 		shardBlockReqCh:      make(chan PeerMessage, 50),
 		shardBlockRespCh:     make(chan PeerMessage, 50),
@@ -5152,7 +5152,7 @@ func (h *Host) handleDASProtocol(msg *Message) error {
 		// to the per-request pending channel registered by SendSampleRequest.
 		requestID := binary.BigEndian.Uint64(msg.Payload[0:8])
 		h.dasPendingMu.Lock()
-		ch, ok := h.dasPending[requestID]
+		pending, ok := h.dasPending[requestID]
 		h.dasPendingMu.Unlock()
 		if !ok {
 			// No pending channel for this RequestID. Common causes:
@@ -5164,8 +5164,16 @@ func (h *Host) handleDASProtocol(msg *Message) error {
 				map[string]any{"from": msg.From, "requestID": requestID})
 			return nil
 		}
+		// Only the peer the request was addressed to may fill the pending
+		// channel. Checking this before the enqueue prevents a forged frame
+		// from occupying the cap-1 channel and dropping the real response.
+		if msg.From != pending.expectedPeer {
+			logging.Global().Debug("handleDASProtocol: DASSampleResp from unexpected peer",
+				map[string]any{"from": msg.From, "expected": pending.expectedPeer, "requestID": requestID})
+			return nil
+		}
 		select {
-		case ch <- PeerMessage{From: msg.From, Type: msg.Type, Payload: msg.Payload}:
+		case pending.ch <- PeerMessage{From: msg.From, Type: msg.Type, Payload: msg.Payload}:
 		default:
 			logging.Global().Warn("handleDASProtocol: pending channel full, dropping sample response",
 				map[string]any{"from": msg.From, "requestID": requestID})
@@ -6164,8 +6172,15 @@ func (h *Host) SubscribeDASRequests() <-chan PeerMessage {
 	return h.dasReqCh
 }
 
+// dasPendingRequest binds a pending DAS response channel to the peer that
+// was asked for the sample.
+type dasPendingRequest struct {
+	ch           chan PeerMessage
+	expectedPeer PeerID
+}
+
 // RegisterDASResponseChannel registers a pending channel for a DAS sample
-// response with the given RequestID.
+// response with the given RequestID and expected responder.
 // P1-12 (RPC-H1, 2026-07-19): Replaces the deprecated shared
 // SubscribeDASResponses() channel. SendSampleRequest calls this before
 // sending the request so that handleDASProtocol can route the response
@@ -6180,10 +6195,10 @@ func (h *Host) SubscribeDASRequests() <-chan PeerMessage {
 // given uint64 space), the existing channel is overwritten — the prior
 // caller will simply time out and unregister. This is acceptable for
 // an error path that should never occur in practice.
-func (h *Host) RegisterDASResponseChannel(requestID uint64) chan PeerMessage {
+func (h *Host) RegisterDASResponseChannel(requestID uint64, expectedPeer PeerID) chan PeerMessage {
 	ch := make(chan PeerMessage, 1)
 	h.dasPendingMu.Lock()
-	h.dasPending[requestID] = ch
+	h.dasPending[requestID] = dasPendingRequest{ch: ch, expectedPeer: expectedPeer}
 	h.dasPendingMu.Unlock()
 	return ch
 }

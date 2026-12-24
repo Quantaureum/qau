@@ -96,6 +96,12 @@ func DefaultCommitRevealConfig() *CommitRevealConfig {
 	}
 }
 
+// commitKey scopes a commitment to the signer that registered it.
+type commitKey struct {
+	hash   types.Hash
+	sender types.Address
+}
+
 // Commitment represents an on-chain commitment registered from a TxTypeCommit tx.
 type Commitment struct {
 	// CommitHash = SHA3(recipient ‖ value ‖ salt). Equals the commit tx's Data.
@@ -117,8 +123,9 @@ type Commitment struct {
 type CommitRevealManager struct {
 	mu sync.RWMutex
 
-	// Live commitments indexed by commit hash.
-	commits map[types.Hash]*Commitment
+	// Live commitments indexed by (commit hash, sender) so a copied commit
+	// hash submitted by another sender cannot squat the owner's entry.
+	commits map[commitKey]*Commitment
 
 	// Commitments by sender for per-sender caps and lookup.
 	commitsBySender map[types.Address][]*Commitment
@@ -147,7 +154,7 @@ func NewCommitRevealManager(config *CommitRevealConfig) *CommitRevealManager {
 		config = DefaultCommitRevealConfig()
 	}
 	m := &CommitRevealManager{
-		commits:          make(map[types.Hash]*Commitment),
+		commits:          make(map[commitKey]*Commitment),
 		commitsBySender:  make(map[types.Address][]*Commitment),
 		revealedTxHashes: make(map[types.Hash]bool),
 		config:           config,
@@ -202,7 +209,8 @@ func (m *CommitRevealManager) RegisterCommitment(commitHash types.Hash, sender t
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, exists := m.commits[commitHash]; exists {
+	key := commitKey{hash: commitHash, sender: sender}
+	if _, exists := m.commits[key]; exists {
 		// Duplicate registration (same tx re-propagated) — idempotent.
 		return nil
 	}
@@ -228,7 +236,7 @@ func (m *CommitRevealManager) RegisterCommitment(commitHash types.Hash, sender t
 		CreatedAt:   time.Now(),
 		BlockHeight: m.currentBlockHeight + 1,
 	}
-	m.commits[commitHash] = commit
+	m.commits[key] = commit
 	m.commitsBySender[sender] = append(m.commitsBySender[sender], commit)
 
 	return nil
@@ -263,7 +271,8 @@ func (m *CommitRevealManager) CheckReveal(tx *encoding.Transaction) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	commit, exists := m.commits[commitHash]
+	key := commitKey{hash: commitHash, sender: tx.From}
+	commit, exists := m.commits[key]
 	if !exists {
 		return ErrCommitmentRequired
 	}
@@ -275,7 +284,7 @@ func (m *CommitRevealManager) CheckReveal(tx *encoding.Transaction) error {
 		return ErrCommitAlreadyUsed
 	}
 	if m.expiredLocked(commit) {
-		delete(m.commits, commitHash)
+		delete(m.commits, key)
 		return ErrCommitExpired
 	}
 	return nil
@@ -297,12 +306,13 @@ func (m *CommitRevealManager) ConsumeReveal(tx *encoding.Transaction) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	commit, exists := m.commits[commitHash]
+	key := commitKey{hash: commitHash, sender: tx.From}
+	commit, exists := m.commits[key]
 	if !exists || commit.Consumed || commit.Sender != tx.From {
 		return false
 	}
 	if m.expiredLocked(commit) {
-		delete(m.commits, commitHash)
+		delete(m.commits, key)
 		return false
 	}
 	// Fail-closed when height unavailable (R26-052).
@@ -334,7 +344,7 @@ func (m *CommitRevealManager) HasCommitmentFor(tx *encoding.Transaction) bool {
 	commitHash := ComputeCommitHash(*tx.To, tx.Value, tx.Data)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	commit, exists := m.commits[commitHash]
+	commit, exists := m.commits[commitKey{hash: commitHash, sender: tx.From}]
 	return exists && !commit.Consumed && commit.Sender == tx.From && !m.expiredLocked(commit)
 }
 
@@ -365,9 +375,9 @@ func (m *CommitRevealManager) CleanupExpired() int {
 	defer m.mu.Unlock()
 
 	count := 0
-	for hash, commit := range m.commits {
+	for key, commit := range m.commits {
 		if m.expiredLocked(commit) {
-			delete(m.commits, hash)
+			delete(m.commits, key)
 			count++
 		}
 	}
@@ -425,7 +435,7 @@ func (m *CommitRevealManager) cleanupExpiredCommitsLocked(sender types.Address) 
 		if !m.expiredLocked(commit) {
 			active = append(active, commit)
 		} else {
-			delete(m.commits, commit.CommitHash)
+			delete(m.commits, commitKey{hash: commit.CommitHash, sender: commit.Sender})
 		}
 	}
 	if len(active) == 0 {

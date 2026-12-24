@@ -134,7 +134,7 @@ func (p *DASProtocol) SendSampleRequest(peerID string, msgType uint8, data []byt
 	// return a response before we registered, and handleDASProtocol would
 	// drop it (no pending channel found). Register-then-send guarantees
 	// the channel exists when the response arrives.
-	respCh := p.host.RegisterDASResponseChannel(requestID)
+	respCh := p.host.RegisterDASResponseChannel(requestID, PeerID(peerID))
 	defer p.host.UnregisterDASResponseChannel(requestID)
 
 	// Send the request to the peer.
