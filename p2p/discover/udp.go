@@ -161,6 +161,12 @@ type UDPTransport struct {
 	// goroutines are currently in flight. Guarded by rateLimiterMu.
 	verificationInFlight map[string]int
 
+	// verificationInFlightTotal is the process-wide count of in-flight
+	// verification PINGs, bounded by maxConcurrentVerificationPINGs so a
+	// many-source PING flood cannot fill the shared pending table.
+	// Guarded by rateLimiterMu.
+	verificationInFlightTotal int
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -487,9 +493,16 @@ func (t *UDPTransport) handlePong(from *net.UDPAddr, payload []byte) {
 
 	// AUDIT N-19 (ported from node 8245a07): when wire authentication is
 	// active the echo may carry the address cookie, which is remembered for
-	// later FINDNODE frames. When the gate is inactive this returns the echo
-	// unchanged.
-	echo := t.capturePongCookie(from, payload[4:])
+	// later FINDNODE frames. Only a PONG that matches an outstanding request
+	// and comes from the address that request was sent to may populate the
+	// cache; unsolicited PONGs are trimmed but never cached, so an off-path
+	// attacker cannot poison or flush the cache with forged replies.
+	var echo []byte
+	if exists && req.expectedAddr != nil && sameUDPAddr(req.expectedAddr, from) {
+		echo = t.capturePongCookie(from, payload[4:])
+	} else {
+		echo = t.stripPongCookie(payload[4:])
+	}
 
 	if exists && req.callback != nil {
 		safeCallback(req.callback, echo, nil)
@@ -709,9 +722,14 @@ func (t *UDPTransport) sendVerificationPing(node *enode.Node, ip string) {
 	addr := &net.UDPAddr{IP: node.IP(), Port: node.UDP()}
 	packet := t.buildRequestFrame(1, pingPayload, addr)
 
-	t.registerPending(reqID, func(any, error) {
+	// Verification requests are low priority: when the shared pending table is
+	// full they are dropped instead of evicting legitimate discovery requests.
+	if !t.tryRegisterPending(reqID, func(any, error) {
 		t.releaseVerificationSlot(ip)
-	}, addr, node)
+	}, addr, node) {
+		t.releaseVerificationSlot(ip)
+		return
+	}
 
 	if err := t.conn.SetWriteDeadline(time.Now().Add(udpWriteTimeout)); err != nil {
 		// Leave the pending entry in place so cleanupPending releases the
@@ -740,7 +758,15 @@ func (t *UDPTransport) tryAcquireVerificationSlot(ip string) bool {
 	if t.verificationInFlight[ip] >= maxConcurrentVerificationPINGsPerIP {
 		return false
 	}
+	// Loopback is exempt (matching the inbound connection limiter): local
+	// test networks share loopback and must not starve each other.
+	if parsed := net.ParseIP(ip); parsed == nil || !parsed.IsLoopback() {
+		if t.verificationInFlightTotal >= maxConcurrentVerificationPINGs {
+			return false
+		}
+	}
 	t.verificationInFlight[ip]++
+	t.verificationInFlightTotal++
 	return true
 }
 
@@ -753,6 +779,9 @@ func (t *UDPTransport) releaseVerificationSlot(ip string) {
 		delete(t.verificationInFlight, ip)
 	} else {
 		t.verificationInFlight[ip] = n - 1
+	}
+	if t.verificationInFlightTotal > 0 {
+		t.verificationInFlightTotal--
 	}
 }
 
@@ -1056,10 +1085,26 @@ func (t *UDPTransport) nextReqID() uint32 {
 }
 
 func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node) {
+	t.registerPendingEvicting(reqID, callback, addr, node, true)
+}
+
+// tryRegisterPending registers a pending request only when the table has
+// room. It is used for unauthenticated verification requests so a flood of
+// them can never evict legitimate discovery requests. Returns false if the
+// table was full and nothing was registered.
+func (t *UDPTransport) tryRegisterPending(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node) bool {
+	return t.registerPendingEvicting(reqID, callback, addr, node, false)
+}
+
+func (t *UDPTransport) registerPendingEvicting(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node, evictIfFull bool) bool {
 	t.pendingMu.Lock()
 
 	// CRITICAL: Enforce pending limit to prevent DoS via pending map exhaustion
 	const maxPending = 1000
+	if len(t.pending) >= maxPending && !evictIfFull {
+		t.pendingMu.Unlock()
+		return false
+	}
 	var evicted func(any, error)
 	if len(t.pending) >= maxPending {
 		// Evict oldest entry
@@ -1088,6 +1133,7 @@ func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), 
 	if evicted != nil {
 		safeCallback(evicted, nil, errUDPTimeout)
 	}
+	return true
 }
 
 func (t *UDPTransport) cleanupPending() {

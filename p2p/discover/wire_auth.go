@@ -316,23 +316,40 @@ func (t *UDPTransport) wireAuthCookieFor(addr *net.UDPAddr) *wireAuthCookie {
 	return cookie
 }
 
+// splitPongCookie separates a PONG echo from its optional cookie trailer.
+// Only our own PING echo, which is exactly the 32-byte local node ID, can
+// carry a cookie; anything else is returned untouched (legacy peer). It is a
+// no-op when wire authentication is inactive.
+func (t *UDPTransport) splitPongCookie(echo []byte) ([]byte, *wireAuthCookie) {
+	if !t.wireAuthOn {
+		return echo, nil
+	}
+	if len(echo) != wireAuthPongEchoSize+wireAuthTrailerSize {
+		return echo, nil
+	}
+	cookie, err := decodeWireAuthCookie(echo[wireAuthPongEchoSize:])
+	if err != nil {
+		return echo, nil
+	}
+	return echo[:wireAuthPongEchoSize], cookie
+}
+
 // capturePongCookie extracts the cookie from a PONG echo, stores it for the
 // peer address and returns the legacy echo (without trailer) so existing
 // callers see exactly the pre-N-19 payload. It is a no-op when wire
 // authentication is inactive.
 func (t *UDPTransport) capturePongCookie(from *net.UDPAddr, echo []byte) []byte {
-	if !t.wireAuthOn {
-		return echo
+	trimmed, cookie := t.splitPongCookie(echo)
+	if cookie != nil {
+		t.rememberWireAuthCookie(from, cookie)
 	}
-	// Only our own PING echo, which is exactly the 32-byte local node ID, can
-	// carry a cookie; anything else is left untouched (legacy peer).
-	if len(echo) != wireAuthPongEchoSize+wireAuthTrailerSize {
-		return echo
-	}
-	cookie, err := decodeWireAuthCookie(echo[wireAuthPongEchoSize:])
-	if err != nil {
-		return echo
-	}
-	t.rememberWireAuthCookie(from, cookie)
-	return echo[:wireAuthPongEchoSize]
+	return trimmed
+}
+
+// stripPongCookie removes a cookie trailer from a PONG echo without caching
+// it. Used for PONGs that do not match an outstanding request from the source
+// address, so unsolicited forgeries cannot poison or flush the cookie cache.
+func (t *UDPTransport) stripPongCookie(echo []byte) []byte {
+	trimmed, _ := t.splitPongCookie(echo)
+	return trimmed
 }

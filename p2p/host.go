@@ -94,6 +94,12 @@ const (
 	// handshakes should use distinct IPs.
 	defaultMaxPerIPHandshakes = 3
 
+	// defaultMaxPerPrefixHandshakes caps concurrent inbound PQ handshakes
+	// per source prefix (/24 for IPv4, /64 for IPv6). Without it an attacker
+	// controlling several addresses in one routine /64 can bypass the
+	// per-IP limit and occupy every handshakeSem slot.
+	defaultMaxPerPrefixHandshakes = 8
+
 	// defaultMaxPerIPMessages caps the number of post-handshake messages
 	// a single remote IP may send per second. P2P-R12-M02 (2026-07-20):
 	// the existing rateLimiter is per-PeerID (500 msg/sec). Combined with
@@ -189,39 +195,62 @@ const (
 // could hold all 32 slots for the full handshake timeout. This limiter
 // provides the missing pre-handshake per-IP admission control.
 type perIPHandshakeLimiter struct {
-	mu       sync.Mutex
-	counts   map[string]int
-	maxPerIP int
+	mu           sync.Mutex
+	counts       map[string]int
+	prefixCounts map[string]int
+	maxPerIP     int
+	maxPerPrefix int
 }
 
 func newPerIPHandshakeLimiter(maxPerIP int) *perIPHandshakeLimiter {
+	maxPerPrefix := defaultMaxPerPrefixHandshakes
+	if maxPerPrefix < maxPerIP {
+		maxPerPrefix = maxPerIP
+	}
 	return &perIPHandshakeLimiter{
-		counts:   make(map[string]int),
-		maxPerIP: maxPerIP,
+		counts:       make(map[string]int),
+		prefixCounts: make(map[string]int),
+		maxPerIP:     maxPerIP,
+		maxPerPrefix: maxPerPrefix,
 	}
 }
 
-// acquire returns true if the IP is below the per-IP cap and increments
-// the in-flight count. Returns false if the IP is already at the cap.
+// acquire returns true if the IP and its source prefix are below their caps
+// and increments the in-flight counts. Returns false if either is at the cap.
 func (l *perIPHandshakeLimiter) acquire(ip string) bool {
+	prefix := subnetKeyFromIP(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.counts[ip] >= l.maxPerIP {
 		return false
 	}
+	if prefix != "" && l.prefixCounts[prefix] >= l.maxPerPrefix {
+		return false
+	}
 	l.counts[ip]++
+	if prefix != "" {
+		l.prefixCounts[prefix]++
+	}
 	return true
 }
 
-// release decrements the in-flight count for the IP. Safe to call even if
-// the count is already zero (defensive — the caller uses defer).
+// release decrements the in-flight counts for the IP and its prefix. Safe to
+// call even if the count is already zero (defensive — the caller uses defer).
 func (l *perIPHandshakeLimiter) release(ip string) {
+	prefix := subnetKeyFromIP(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.counts[ip] > 0 {
 		l.counts[ip]--
 		if l.counts[ip] == 0 {
 			delete(l.counts, ip)
+		}
+	}
+	if prefix != "" {
+		if l.prefixCounts[prefix] > 1 {
+			l.prefixCounts[prefix]--
+		} else {
+			delete(l.prefixCounts, prefix)
 		}
 	}
 }
@@ -2710,9 +2739,12 @@ func (h *Host) acceptLoop() {
 						metrics.Global().AddHandshakeFailure()
 						return
 					}
+					// Configures per-IP and per-prefix admission before any
+					// handshake slot is taken, so one IPv6 /64 cannot occupy
+					// the entire handshakeSem pool.
 					if !h.perIPLimiter.acquire(ip) {
 						rawConn.Close()
-						logging.Global().Warn("Inbound handshake rejected: per-IP limit exceeded (pre-handshake DoS protection)", map[string]any{
+						logging.Global().Warn("Inbound handshake rejected: per-IP/per-prefix limit exceeded (pre-handshake DoS protection)", map[string]any{
 							"addr": rawConn.RemoteAddr().String(),
 							"ip":   ip,
 						})
