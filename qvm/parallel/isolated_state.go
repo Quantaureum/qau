@@ -76,6 +76,13 @@ func (w *isolatedStateWrapper) recordRead(addr types.Address, key types.Hash, ve
 	if w.readSet[addr] == nil {
 		w.readSet[addr] = make(map[types.Hash]Version)
 	}
+	// A self-read (after this tx's own write) must not overwrite an earlier
+	// read of the same key: the earlier read records the cross-transaction
+	// dependency this tx's result was computed from. Dropping it would let
+	// the tx validate as a trivial self-read despite a stale base read.
+	if existing, ok := w.readSet[addr][key]; ok && version.TxIndex == w.txIndex && existing.TxIndex != w.txIndex {
+		return
+	}
 	version.Value = value // CRIT-2 FIX: Store value for conflict detection
 	w.readSet[addr][key] = version
 }

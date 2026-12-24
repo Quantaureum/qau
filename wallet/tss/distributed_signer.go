@@ -184,6 +184,14 @@ func (ds *DistributedSigner) InitiateSession(message []byte, participantIDs []in
 	var sessionID [32]byte
 	copy(sessionID[:], h.Sum(nil))
 
+	// The randomized session ID is shared with participants through
+	// SessionInit; deriving the W/Z/H rotation from it keeps the role
+	// assignment unpredictable before the session starts.
+	if err := qtdSession.SetRoleAssignmentFromSessionID(sessionID[:]); err != nil &&
+		!errors.Is(err, qtd.ErrInsufficientParticipantsForRoles) {
+		return [32]byte{}, fmt.Errorf("set role assignment: %w", err)
+	}
+
 	session := &DistributedSession{
 		SessionID:         sessionID,
 		Message:           append([]byte(nil), message...),
@@ -378,6 +386,13 @@ func (ds *DistributedSigner) InitiateParticipantSession(sessionID [32]byte, mess
 
 	if qtdSession == nil {
 		return fmt.Errorf("failed to get QTD session for participant %d", myParticipantID)
+	}
+
+	// Derive the same rotation the initiator installed from the randomized
+	// session ID carried in SessionInit.
+	if err := qtdSession.SetRoleAssignmentFromSessionID(sessionID[:]); err != nil &&
+		!errors.Is(err, qtd.ErrInsufficientParticipantsForRoles) {
+		return fmt.Errorf("set role assignment: %w", err)
 	}
 
 	ds.manager.CleanSession(sessionKey)

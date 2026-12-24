@@ -287,30 +287,15 @@ func NewQTDSession(message []byte, participants []int, threshold int, shares map
 	// distinct participants for 3 distinct roles), so we leave it off
 	// with documented residual risk.
 	//
-	// TSS-M4 (R8 2026-07-19 FIX): Previously this block called
-	// DeriveRoleAssignment(nil, participants), passing a NIL sessionID.
-	// DeriveRoleAssignment uses sessionID as the HMAC key, so a nil key
-	// made the role assignment a fixed deterministic function of the
-	// participant set alone — every session for the same participants
-	// got the SAME W/Z/H assignment, defeating the per-session rotation
-	// that is the entire point of TSS-. An attacker who observed
-	// one session's assignment could predict all future sessions'
-	// assignments and continuously target the W-agg node.
-	//
-	// Fix: derive a real sessionID from the message + participants via
-	// GenerateSessionID (same derivation used by DH masking), so each
-	// signing session gets a fresh, message-bound role rotation. An
-	// attacker who cannot control the message cannot predict the
-	// assignment for a future session.
+	// TSS-M4 (R8 2026-07-19 FIX), superseded by run-07: the earlier fix
+	// derived the W/Z/H assignment from GenerateSessionID(message,
+	// participants). Both inputs are public, so the rotation stayed a
+	// deterministic public schedule that an observer could precompute and
+	// target. Enforcement remains on by default for n >= 3, but the actual
+	// assignment must come from an unpredictable per-session ID supplied
+	// through SetRoleAssignmentFromSessionID.
 	if n >= 3 {
-		sessionID := GenerateSessionID(message, participants)
-		roles, err := DeriveRoleAssignment(sessionID, participants)
-		if err == nil {
-			sess.roleAssignment = roles
-			sess.roleSeparationEnforced = true
-		}
-		// If DeriveRoleAssignment fails (shouldn't for n>=3), leave
-		// role separation off — operator must explicitly configure.
+		sess.roleSeparationEnforced = true
 	}
 
 	return sess, nil
@@ -356,17 +341,10 @@ func NewGMQTDSession(message []byte, participants []int, threshold int, shares m
 	}
 
 	// TSS-C2 (R8 2026-07-19 FIX): Same auto-role-separation as NewQTDSession.
-	// TSS-M4 (R8 2026-07-19 FIX): Derive a real sessionID from the message +
-	// participants instead of passing nil. See NewQTDSession for the full
-	// rationale — nil sessionID made role assignment a fixed function of
-	// the participant set, defeating per-session rotation.
+	// See NewQTDSession for why the role assignment itself is not derived
+	// from the public message and participant list here.
 	if n >= 3 {
-		sessionID := GenerateSessionID(message, participants)
-		roles, err := DeriveRoleAssignment(sessionID, participants)
-		if err == nil {
-			sess.roleAssignment = roles
-			sess.roleSeparationEnforced = true
-		}
+		sess.roleSeparationEnforced = true
 	}
 
 	return sess, nil
