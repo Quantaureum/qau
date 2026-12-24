@@ -319,6 +319,12 @@ func (m *CommitRevealManager) ConsumeReveal(tx *encoding.Transaction) bool {
 	if m.currentBlockHeight == 0 || commit.BlockHeight == 0 {
 		return false
 	}
+	// Fail-closed when the manager is still below the stamped commit height
+	// (registration stamps currentBlockHeight+1). Without this guard the
+	// uint64 subtraction wraps and bypasses MinRevealBlocks (run-10 audit).
+	if m.currentBlockHeight < commit.BlockHeight {
+		return false
+	}
 	if m.currentBlockHeight-commit.BlockHeight < m.config.MinRevealBlocks {
 		return false // too early — defer
 	}
