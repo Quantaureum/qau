@@ -1184,6 +1184,7 @@ func (e *Executor) Create(
 		}, Address{}
 	}
 	gas -= createDataCost
+	gasAlloc := gas + createDataCost
 
 	// R32-P1-10 FIX (2026-07-28): EIP-150 63/64 gas rule defense-in-depth.
 	// opCreateGeneric already applies the 63/64 rule via
@@ -1313,6 +1314,20 @@ func (e *Executor) Create(
 	// Execute init code
 	result := e.Execute(ctx, stateDB)
 
+	// Audit run-10: the EIP-3860 create-data charge was deducted before the
+	// init frame but never added back to the reported GasUsed, so callers
+	// refunded it. Charge it unconditionally once the init frame has run.
+	if result != nil {
+		if used, aerr := SafeAddGas(result.GasUsed, createDataCost); aerr == nil {
+			result.GasUsed = used
+		}
+		if result.GasUsedGross > 0 {
+			if gross, gerr := SafeAddGas(result.GasUsedGross, createDataCost); gerr == nil {
+				result.GasUsedGross = gross
+			}
+		}
+	}
+
 	if result.Err != nil {
 		stateDB.RevertToSnapshot(snapshot)
 		return result, Address{}
@@ -1395,7 +1410,7 @@ func (e *Executor) Create(
 			}
 		}
 		// Verify total gas used does not exceed allocation
-		if result.GasUsed > gas {
+		if result.GasUsed > gasAlloc {
 			stateDB.RevertToSnapshot(snapshot)
 			return &ExecutionResult{
 				Err:     ErrOutOfGas,
@@ -1462,6 +1477,7 @@ func (e *Executor) Create2(
 		}, Address{}
 	}
 	gas -= createDataCost
+	gasAlloc := gas + createDataCost
 
 	// R32-P1-10 FIX (2026-07-28): EIP-150 63/64 gas rule defense-in-depth
 	// for CREATE2. Mirrors the check in Executor.Create. See Create() for
@@ -1572,6 +1588,20 @@ func (e *Executor) Create2(
 	// Execute init code
 	result := e.Execute(ctx, stateDB)
 
+	// Audit run-10: the EIP-3860 create-data charge was deducted before the
+	// init frame but never added back to the reported GasUsed, so callers
+	// refunded it. Charge it unconditionally once the init frame has run.
+	if result != nil {
+		if used, aerr := SafeAddGas(result.GasUsed, createDataCost); aerr == nil {
+			result.GasUsed = used
+		}
+		if result.GasUsedGross > 0 {
+			if gross, gerr := SafeAddGas(result.GasUsedGross, createDataCost); gerr == nil {
+				result.GasUsedGross = gross
+			}
+		}
+	}
+
 	if result.Err != nil {
 		stateDB.RevertToSnapshot(snapshot)
 		return result, Address{}
@@ -1647,7 +1677,7 @@ func (e *Executor) Create2(
 				result.GasUsedGross = gross
 			}
 		}
-		if result.GasUsed > gas {
+		if result.GasUsed > gasAlloc {
 			stateDB.RevertToSnapshot(snapshot)
 			return &ExecutionResult{
 				Err:     ErrOutOfGas,
