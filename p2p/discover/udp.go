@@ -819,23 +819,35 @@ func (t *UDPTransport) handleNeighbors(from *net.UDPAddr, payload []byte) {
 	t.pendingMu.Unlock()
 
 	nodes := decodeUDPNeighbors(payload[4:])
-	if exists && req.callback != nil {
-		safeCallback(req.callback, nodes, nil)
+
+	// SECURITY FIX H-4: Only process neighbors responses that correspond to a
+	// pending findNode request AND originate from the expected address.
+	if !exists {
+		return
+	}
+	if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
+		// Response from unexpected address — reject to prevent injection.
+		return
 	}
 
-	// SECURITY FIX H-4: Only add nodes from neighbors responses that
-	// correspond to a pending findNode request AND originate from the expected
-	// address. Previously, any unsolicited neighbors packet could inject
-	// arbitrary nodes into the routing table, enabling eclipse attacks.
-	// This is the P2P equivalent of "ping signature verification": we verify
-	// the response is for a request we actually sent to this peer.
-	if t.table != nil && exists {
-		// Verify the response comes from the address we sent the request to.
-		if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
-			// Response from unexpected address — reject to prevent injection.
-			return
+	// R32-P1-07 FIX (2026-07-28): Pre-filter each node with ValidateNodeID
+	// (ENR signature when present, zero-ID, IP routability) before the lookup
+	// callback consumes it or it enters the routing table.
+	valid := make([]*enode.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if err := ValidateNodeID(n); err != nil {
+			udpLog.Debug("handleNeighbors: dropping invalid node from NEIGHBORS response",
+				map[string]any{"err": err.Error()})
+			continue
 		}
+		valid = append(valid, n)
+	}
 
+	if req.callback != nil {
+		safeCallback(req.callback, valid, nil)
+	}
+
+	if t.table != nil {
 		// R32-P1-07 FIX (2026-07-28): Defense against Eclipse attacks via
 		// malicious NEIGHBORS responses. Two layers of validation:
 		//
@@ -859,16 +871,9 @@ func (t *UDPTransport) handleNeighbors(from *net.UDPAddr, payload []byte) {
 		//    multi-subnet diversity. The cap of 4 matches Ethereum's
 		//    discv4 implementation heuristic.
 		const maxNeighborsPerSubnet = 4
-		subnetCounts := make(map[string]int, len(nodes))
+		subnetCounts := make(map[string]int, len(valid))
 		added := 0
-		for _, n := range nodes {
-			// Layer 1: ENR signature + IP routability pre-validation.
-			if err := ValidateNodeID(n); err != nil {
-				udpLog.Debug("handleNeighbors: dropping invalid node from NEIGHBORS response",
-					map[string]any{"err": err.Error()})
-				continue
-			}
-
+		for _, n := range valid {
 			// Layer 2: per-/24-subnet diversity cap.
 			if n.IP() != nil {
 				subnet := ipToSubnet(n.IP().String())

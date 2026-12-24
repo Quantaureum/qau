@@ -1057,6 +1057,7 @@ func NewHost(cfg *Config) (*Host, error) {
 
 	// Phase 2: Initialize GossipSub router for topic-based message propagation
 	h.gossipSubRouter = gossipsub.NewGossipSub(nil, h)
+	h.gossipSubRouter.SetMessageValidator(h)
 
 	return h, nil
 }
@@ -1361,6 +1362,36 @@ const crlRateLimitInterval = 5 * time.Minute
 // unbounded memory growth from sybil peers. R15-CRIT-001.
 const crlRateLimitMaxEntries = 10000
 
+// maxCRLSnapshotSize caps the CRL snapshot payload size to prevent OOM from a
+// malicious peer sending a huge snapshot.
+const maxCRLSnapshotSize = 1 << 20 // 1MB
+
+// ValidateMessage implements gossipsub.TopicMessageValidator. It rejects
+// CRL-topic messages that fail the same issuer authentication enforced by
+// handleCRLMessage so they are never delivered or forwarded to mesh peers.
+func (h *Host) ValidateMessage(msg *gossipsub.Message) error {
+	if msg == nil || msg.Topic != gossipsub.TopicCRL {
+		return nil
+	}
+	if h.certManager == nil {
+		return fmt.Errorf("crl: certificate manager unavailable")
+	}
+	if len(msg.Data) == 0 {
+		return fmt.Errorf("crl: empty snapshot")
+	}
+	if len(msg.Data) > maxCRLSnapshotSize {
+		return fmt.Errorf("crl: snapshot too large (%d bytes)", len(msg.Data))
+	}
+	var snap CRLSnapshot
+	if err := json.Unmarshal(msg.Data, &snap); err != nil {
+		return fmt.Errorf("crl: invalid snapshot encoding: %w", err)
+	}
+	if !h.crlAuthorizeIssuer(PeerID(msg.From), &snap) {
+		return fmt.Errorf("crl: issuer not authorized")
+	}
+	return nil
+}
+
 // handleCRLMessage is the GossipSub handler for incoming CRL snapshot
 // messages. It unmarshals the snapshot, enforces per-peer rate limiting,
 // authenticates the issuer (signature or trusted-peer authorization),
@@ -1388,10 +1419,7 @@ func (h *Host) handleCRLMessage(msg *gossipsub.Message) {
 		return
 	}
 	// Defense-in-depth: cap the snapshot size to prevent OOM from a
-	// malicious peer sending a huge snapshot. A CRL with 1M revoked
-	// serials would be ~50MB (each serial is ~20 chars + timestamp);
-	// 1MB is more than enough for any realistic CRL.
-	const maxCRLSnapshotSize = 1 << 20 // 1MB
+	// malicious peer sending a huge snapshot.
 	if len(msg.Data) > maxCRLSnapshotSize {
 		logging.Global().Warn("Dropping oversized CRL snapshot",
 			map[string]any{"size": len(msg.Data), "max": maxCRLSnapshotSize})

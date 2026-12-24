@@ -111,11 +111,17 @@ func (it *lookup) addNodes(nodes []*enode.Node) {
 
 	it.replyBuffer = it.replyBuffer[:0]
 	for _, n := range nodes {
-		if n != nil && !it.seen[n.ID()] {
-			it.seen[n.ID()] = true
-			it.result.push(n, bucketSize)
-			it.replyBuffer = append(it.replyBuffer, n)
+		if n == nil || it.seen[n.ID()] {
+			continue
 		}
+		// Reject entries that are not valid FINDNODE targets (zero ID,
+		// unroutable IP, forged ENR) before scheduling probes against them.
+		if err := ValidateNodeID(n); err != nil {
+			continue
+		}
+		it.seen[n.ID()] = true
+		it.result.push(n, bucketSize)
+		it.replyBuffer = append(it.replyBuffer, n)
 	}
 }
 
