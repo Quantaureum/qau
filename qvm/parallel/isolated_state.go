@@ -239,6 +239,36 @@ func copyWriteSet(src map[types.Address]map[types.Hash]any) map[types.Address]ma
 	return dst
 }
 
+// restoreReadSetInPlace replaces the contents of dst with a deep copy of src
+// while preserving dst's map identity.
+func restoreReadSetInPlace(dst, src map[types.Address]map[types.Hash]Version) {
+	for addr := range dst {
+		delete(dst, addr)
+	}
+	for addr, slots := range src {
+		slotsCopy := make(map[types.Hash]Version, len(slots))
+		for k, v := range slots {
+			slotsCopy[k] = v
+		}
+		dst[addr] = slotsCopy
+	}
+}
+
+// restoreWriteSetInPlace replaces the contents of dst with a deep copy of src
+// while preserving dst's map identity.
+func restoreWriteSetInPlace(dst, src map[types.Address]map[types.Hash]any) {
+	for addr := range dst {
+		delete(dst, addr)
+	}
+	for addr, slots := range src {
+		slotsCopy := make(map[types.Hash]any, len(slots))
+		for k, v := range slots {
+			slotsCopy[k] = v
+		}
+		dst[addr] = slotsCopy
+	}
+}
+
 // Snapshot creates a snapshot of the current state for nested call reversion.
 // Returns a unique snapshot ID that should be passed to RevertToSnapshot.
 // SECURITY FIX: Use atomic operations for snapshotID to prevent race conditions
@@ -308,8 +338,12 @@ func (w *isolatedStateWrapper) RevertToSnapshot(id int) {
 	// V21-015 FIX: Restore readSet and writeSet to snapshot state.
 	// This removes stale read/write entries from reverted nested calls,
 	// preventing false MVCC conflicts and incorrect write tracking.
-	w.readSet = snapshot.readSet
-	w.writeSet = snapshot.writeSet
+	// SECURITY FIX (run-05): restore the maps in place instead of
+	// reassigning w.readSet/w.writeSet. Those maps are shared with
+	// ContractExecutionResult.ReadSet/WriteSet; reassigning detached them,
+	// so every post-revert read/write escaped validateResults.
+	restoreReadSetInPlace(w.readSet, snapshot.readSet)
+	restoreWriteSetInPlace(w.writeSet, snapshot.writeSet)
 	restoredWriteSet := snapshot.writeSet
 	delete(w.snapshots, int32(id)) // #nosec G115 -- safe conversion: value range verified or bit-shift extraction
 

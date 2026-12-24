@@ -377,9 +377,16 @@ func (pe *ParallelExecutor) worker(txs []*encoding.Transaction, blockCtx *BlockC
 			// error receipt is in place, and any retry that overwrites it
 			// does so legitimately (with a newer incarnation result).
 			func(idx int) {
+				incarnation := pe.scheduler.GetIncarnation(idx)
 				defer func() {
 					if r := recover(); r != nil {
 						log.Printf("Parallel executor: panic during executeAndRecord for tx %d: %v", idx, r)
+						// SECURITY FIX (run-05): purge any partial writes this
+						// incarnation already made to MVMemory before the panic
+						// (e.g. upfront gas/nonce writes). Without this, higher
+						// transactions could read the aborted write and commit
+						// derived state diverging from serial execution.
+						pe.mvMemory.DeleteVersion(idx, incarnation)
 						// R14-MED: Store error receipt FIRST, before
 						// FinishExecution, to close the race window.
 						pe.resultsMu.Lock()

@@ -116,7 +116,8 @@ type RollupEngine struct {
 	// every non-sequencer node would take over after SequencerTimeout ticks
 	// even when the current sequencer is healthy, producing dual sequencers
 	// and conflicting batches (P1-ROLLUP-02).
-	// Zero means "never observed" — failover is allowed after the timeout.
+	// Zero means "never observed" — failover is denied (fail-closed) until
+	// positive silence evidence exists.
 	// P1-ROLLUP-02 FIX (2026-07-30)
 	lastObservedBatchTime time.Time
 
