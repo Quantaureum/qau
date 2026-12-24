@@ -434,9 +434,15 @@ func (t *Table) addNodeInternal(n *enode.Node, endpointVerified bool) error {
 		}
 	}
 
-	// Quarantine ENR-less nodes until endpoint ownership is proven via
-	// PING/PONG; skipIDValidation is only used by scale tests.
-	if !n.HasENR() && !t.skipIDValidation && !endpointVerified {
+	// Admission requires a proof-of-work-bearing signed ENR (which authenticates
+	// the node ID) AND a proven endpoint. Endpoint proof authenticates only the
+	// (IP, port), never an ENR-less node ID, so an endpoint-verified ENR-less
+	// node must never enter a bucket. skipIDValidation is used only by scale
+	// tests on the plain AddNode path.
+	if !t.skipIDValidation && (!n.HasENR() || !endpointVerified) {
+		return t.addUnverified(n)
+	}
+	if endpointVerified && !n.HasENR() {
 		return t.addUnverified(n)
 	}
 

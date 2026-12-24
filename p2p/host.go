@@ -5143,10 +5143,15 @@ func (h *Host) handleDASProtocol(msg *Message) error {
 				map[string]any{"from": msg.From, "requestID": requestID})
 		}
 	case MsgTypeDASAttestation, MsgTypeDASAggregateAttest:
-		// Attestations are bounded at 10KB (well under MaxMsgSize)
-		if len(msg.Payload) > 10*1024 {
+		// Type 52 is bounded at 10KB. Type 53 shares the validator's derived
+		// envelope bound so honest transition-mode aggregates are not dropped.
+		maxSize := 10 * 1024
+		if msg.Type == MsgTypeDASAggregateAttest {
+			maxSize = int(dasAggregateAttestMaxSize)
+		}
+		if len(msg.Payload) > maxSize {
 			logging.Global().Warn("handleDASProtocol: attestation too large",
-				map[string]any{"from": msg.From, "size": len(msg.Payload)})
+				map[string]any{"from": msg.From, "size": len(msg.Payload), "max": maxSize})
 			return nil
 		}
 		select {
@@ -5366,6 +5371,10 @@ func (h *Host) handleFindNode(msg *Message) {
 	h.sendToPeer(msg.From, neighborsMsg)
 }
 
+// maxNeighborsPerSubnet caps how many nodes from one /24 subnet are accepted
+// per Neighbors response (matches p2p/discover/udp.go's UDP cap).
+const maxNeighborsPerSubnet = 4
+
 func (h *Host) handleNeighbors(msg *Message) {
 	if h.discoverTable == nil {
 		return
@@ -5396,6 +5405,9 @@ func (h *Host) handleNeighbors(msg *Message) {
 	if len(nodes) > maxNodesPerMessage {
 		nodes = nodes[:maxNodesPerMessage]
 	}
+	// Sibling-control parity with the UDP NEIGHBORS handler
+	// (p2p/discover/udp.go): cap accepted nodes per /24 subnet per response.
+	subnetCounts := make(map[string]int, len(nodes))
 	for _, n := range nodes {
 		// Sibling-control parity with the UDP NEIGHBORS handler
 		// (p2p/discover/udp.go): pre-filter each advertised node with
@@ -5410,6 +5422,15 @@ func (h *Host) handleNeighbors(msg *Message) {
 			hostLog.Debug("handleNeighbors: dropping invalid node from Neighbors response",
 				map[string]any{"err": err.Error()})
 			continue
+		}
+		if ip := n.IP(); ip != nil {
+			subnet := subnetKeyFromIP(ip.String())
+			if subnetCounts[subnet] >= maxNeighborsPerSubnet {
+				hostLog.Debug("handleNeighbors: subnet cap reached, dropping node",
+					map[string]any{"subnet": subnet})
+				continue
+			}
+			subnetCounts[subnet]++
 		}
 		peerID := h.enodeIDToPeerID(n.ID())
 		if h.config.WhitelistOnly && !h.trustedPeers[peerID] {

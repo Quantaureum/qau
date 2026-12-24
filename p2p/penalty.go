@@ -366,8 +366,15 @@ func (pm *PenaltyManager) decayAll() {
 	now := time.Now()
 
 	for peerID, entry := range pm.entries {
-		// banned nodes do not decay, preventing score dilution
-		if entry.currentLevel > PenaltyWarning {
+		// Permanent bans never decay.
+		if entry.currentLevel == PenaltyPermBan {
+			continue
+		}
+		// Temporary/long bans do not decay while the blacklist ban is still in
+		// force. Once the ban expires the entry resumes decaying and its level
+		// is recomputed below, preventing a one-way ratchet toward PermBan.
+		if entry.currentLevel > PenaltyWarning && pm.blacklist != nil &&
+			pm.blacklist.IsBlacklisted(peerID) {
 			continue
 		}
 
