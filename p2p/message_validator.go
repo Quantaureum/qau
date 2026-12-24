@@ -120,6 +120,46 @@ const (
 	MinBlockRequestSize = 20
 )
 
+// dasAggregateAttestMaxSize is the wire-size upper bound for
+// MsgTypeDASAggregateAttest (type 53) payloads. It is derived from the
+// encoder envelope DASAggregateAttestation.Encode (encoding/das.go) at its
+// legitimate maximum rather than hand-picked; a transition-mode (multi-sig)
+// aggregate is the largest honest payload:
+//
+//	   8  slot
+//	   4  blob-commitment count
+//	6*48  blob commitments (encoding.MaxBlobsPerBlock * len(KZGCommitment))
+//	   4  available count
+//	   4  total count
+//	   4  validator-bits length
+//	  64  validator bits (ceil(DAMaxAttestationsPerSlot=512 / 8))
+//	   4  signature count
+//	64*3297  transition signatures (DAMaxTransitionSignatures *
+//	         (4-byte length prefix + encoding.Dilithium3SignatureSize))
+//	   1  threshold-aggregated flag
+//	   4  committee size
+//	------
+//	211393 bytes
+//
+// The previous 10KB bound rejected honest transition-mode aggregates: the
+// QTD-failure fallback in DAAttestationCollector.BuildAggregateAttestation
+// (consensus/da_committee.go) emits up to 64 Dilithium3 signatures (~206KB),
+// and 4 signatures (13,172B) already exceed 10,240B. This matters because
+// ErrMessageTooLarge is not drop-only — readLoop charges the sender a
+// ViolationBadMessage penalty — so honest aggregate broadcasters would be
+// penalized once the (currently dormant, zero-production-caller) broadcast
+// path is wired. QTD threshold mode emits a single aggregated signature and
+// is strictly smaller, so the transition-mode envelope is the binding case.
+// The expression below auto-tracks the encoder if a protocol constant
+// changes; message_validator_das_test.go pins the numeric value.
+const dasAggregateAttestMaxSize uint64 = 8 + 4 +
+	uint64(encoding.MaxBlobsPerBlock)*uint64(len(encoding.KZGCommitment{})) +
+	4 + 4 + 4 +
+	(uint64(consensus.DAMaxAttestationsPerSlot)+7)/8 +
+	4 +
+	uint64(consensus.DAMaxTransitionSignatures)*(4+encoding.Dilithium3SignatureSize) +
+	1 + 4
+
 // Validation errors
 var (
 	ErrMessageTooLarge      = errors.New("message exceeds size limit")
@@ -479,12 +519,16 @@ func NewMessageValidator() *MessageValidator {
 	// field); attestations are variable but bounded at the handler's 10KB
 	// cap, with the decoder's minimum (61 fixed bytes + 4-byte signature
 	// length prefix = 65; aggregate decoder floor 20) as the lower bound.
+	// Type 53's upper bound is the derived honest aggregate envelope
+	// (dasAggregateAttestMaxSize) instead of the handler's 10KB cap: honest
+	// transition-mode aggregates reach ~206KB and an ErrMessageTooLarge
+	// rejection here is a penalized violation, not a silent drop.
 	// Malformed frames still fail here with ErrInvalidMessageFormat and are
 	// penalized as before — only the honest-type rejection is removed.
 	v.RegisterValidator(MsgTypeDASSampleReq, &sizeRangeValidator{minSize: encoding.DASSampleRequestSize, maxSize: encoding.DASSampleRequestSize})
 	v.RegisterValidator(MsgTypeDASSampleResp, &sizeRangeValidator{minSize: encoding.DASSampleResponseSize, maxSize: encoding.DASSampleResponseSize})
 	v.RegisterValidator(MsgTypeDASAttestation, &sizeRangeValidator{minSize: 65, maxSize: 10 * 1024})
-	v.RegisterValidator(MsgTypeDASAggregateAttest, &sizeRangeValidator{minSize: 20, maxSize: 10 * 1024})
+	v.RegisterValidator(MsgTypeDASAggregateAttest, &sizeRangeValidator{minSize: 20, maxSize: dasAggregateAttestMaxSize})
 
 	// L16-009 FIX: Start cleanup goroutine by default to prevent unbounded
 	// growth of seenMessages map. Uses context.Background() so the goroutine

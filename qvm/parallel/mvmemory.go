@@ -44,6 +44,26 @@ type sortedVersions struct {
 	versions []versionEntry
 }
 
+// mvStoreKind identifies which MVMemory store a write landed in. The same
+// key value (e.g. a types.Address) can be live in several stores at once
+// (balances, nonces, code), so the per-tx write index must record the store.
+type mvStoreKind uint8
+
+const (
+	mvStoreBalances mvStoreKind = iota
+	mvStoreNonces
+	mvStoreStorage
+	mvStoreCode
+)
+
+// writeRef identifies one written key: the store it lives in plus the key.
+// Both stored key forms (types.Address and storageKey) are comparable arrays
+// / structs, so writeRef is usable as a map key.
+type writeRef struct {
+	kind mvStoreKind
+	key  any
+}
+
 // versionEntry stores a version with its transaction index
 type versionEntry struct {
 	txIndex     int
@@ -78,6 +98,38 @@ type MVMemory struct {
 
 	// Code: address -> sorted versions
 	code sync.Map
+
+	// run-02 re-review residual fix: per-transaction write index so
+	// DeleteVersion can purge exactly the aborted incarnation's own keys
+	// (O(keys that tx wrote)) instead of Range-scanning all four stores
+	// (O(total distinct keys) per abort, repeated for every abort in
+	// conflict-heavy blocks). Each entry records the incarnation that last
+	// wrote the key; DeleteVersion only touches entries recorded for the
+	// aborted incarnation and leaves entries a newer in-flight incarnation
+	// has already re-written (their stored versions carry that newer
+	// incarnation, so H-3 would block the delete anyway). The index is
+	// bounded by the live version data itself: one entry per (tx, key)
+	// write, reset by Clear.
+	writesMu sync.Mutex
+	writes   map[int]map[writeRef]int
+}
+
+// recordWrite indexes a completed write so the abort path can delete it
+// without a full store scan. Called AFTER versions.add has landed, so a
+// version is never indexed before it exists in its store (the abort path may
+// run concurrently with in-flight writes).
+func (m *MVMemory) recordWrite(kind mvStoreKind, key any, txIndex, incarnation int) {
+	m.writesMu.Lock()
+	defer m.writesMu.Unlock()
+	if m.writes == nil {
+		m.writes = make(map[int]map[writeRef]int)
+	}
+	byKey, ok := m.writes[txIndex]
+	if !ok {
+		byKey = make(map[writeRef]int)
+		m.writes[txIndex] = byKey
+	}
+	byKey[writeRef{kind: kind, key: key}] = incarnation
 }
 
 // NewMVMemory creates a new multi-version memory.
@@ -145,6 +197,7 @@ func (s *sortedVersions) add(txIndex, incarnation int, value any, isEstimate boo
 func (m *MVMemory) WriteBalance(addr types.Address, txIndex, incarnation int, balance *big.Int) {
 	versions := m.getVersionMap(&m.balances, addr)
 	versions.add(txIndex, incarnation, new(big.Int).Set(balance), false)
+	m.recordWrite(mvStoreBalances, addr, txIndex, incarnation)
 }
 
 // find finds the latest version entry less than txIndex.
@@ -208,6 +261,7 @@ func (m *MVMemory) ReadBalance(addr types.Address, txIndex int) (*big.Int, Versi
 func (m *MVMemory) WriteNonce(addr types.Address, txIndex, incarnation int, nonce uint64) {
 	versions := m.getVersionMap(&m.nonces, addr)
 	versions.add(txIndex, incarnation, nonce, false)
+	m.recordWrite(mvStoreNonces, addr, txIndex, incarnation)
 }
 
 // ReadNonce reads the latest nonce visible to a transaction.
@@ -236,6 +290,7 @@ func (m *MVMemory) WriteStorage(addr types.Address, key types.Hash, txIndex, inc
 	sk := storageKey{addr: addr, key: key}
 	versions := m.getVersionMap(&m.storage, sk)
 	versions.add(txIndex, incarnation, value, false)
+	m.recordWrite(mvStoreStorage, sk, txIndex, incarnation)
 }
 
 // ReadStorage reads the latest storage value visible to a transaction.
@@ -266,6 +321,7 @@ func (m *MVMemory) WriteCode(addr types.Address, txIndex, incarnation int, code 
 	codeCopy := make([]byte, len(code))
 	copy(codeCopy, code)
 	versions.add(txIndex, incarnation, codeCopy, false)
+	m.recordWrite(mvStoreCode, addr, txIndex, incarnation)
 }
 
 // ReadCode reads the latest code visible to a transaction.
@@ -322,19 +378,51 @@ func (s *sortedVersions) deleteVersion(txIndex, incarnation int) {
 
 // DeleteVersion deletes all writes from a transaction.
 // H-3 FIX: Added incarnation parameter to verify version before deletion.
+// run-02 re-review residual fix: the abort path used to Range-scan all four
+// stores (O(total distinct keys) per abort). Writes are now indexed per
+// transaction at write time (recordWrite), so the cleanup only visits the
+// keys the aborted incarnation actually wrote. Semantics are unchanged:
+// only versions whose stored incarnation matches are removed (H-3), a retry
+// that already re-wrote a key with a newer incarnation is never clobbered,
+// and aborted values can never validate into results.
 func (m *MVMemory) DeleteVersion(txIndex, incarnation int) {
-	deleteVersion := func(store *sync.Map) {
-		store.Range(func(key, value any) bool {
-			versions := value.(*sortedVersions)
-			versions.deleteVersion(txIndex, incarnation)
-			return true
-		})
+	// Take the keys recorded for THIS aborted incarnation out of the index.
+	// Keys recorded for a newer incarnation (an in-flight retry that already
+	// re-wrote them) stay indexed so a later abort of that incarnation can
+	// still find them; H-3 would block this pass from deleting them anyway.
+	m.writesMu.Lock()
+	var refs []writeRef
+	if byKey, ok := m.writes[txIndex]; ok {
+		for ref, inc := range byKey {
+			if inc == incarnation {
+				refs = append(refs, ref)
+				delete(byKey, ref)
+			}
+		}
+		if len(byKey) == 0 {
+			delete(m.writes, txIndex)
+		}
 	}
+	m.writesMu.Unlock()
 
-	deleteVersion(&m.balances)
-	deleteVersion(&m.nonces)
-	deleteVersion(&m.storage)
-	deleteVersion(&m.code)
+	for _, ref := range refs {
+		var store *sync.Map
+		switch ref.kind {
+		case mvStoreBalances:
+			store = &m.balances
+		case mvStoreNonces:
+			store = &m.nonces
+		case mvStoreStorage:
+			store = &m.storage
+		case mvStoreCode:
+			store = &m.code
+		default:
+			continue
+		}
+		if versions, ok := store.Load(ref.key); ok {
+			versions.(*sortedVersions).deleteVersion(txIndex, incarnation)
+		}
+	}
 }
 
 // Clear clears all multi-version memory.
@@ -343,4 +431,8 @@ func (m *MVMemory) Clear() {
 	m.nonces = sync.Map{}
 	m.storage = sync.Map{}
 	m.code = sync.Map{}
+
+	m.writesMu.Lock()
+	m.writes = nil
+	m.writesMu.Unlock()
 }

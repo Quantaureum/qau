@@ -464,3 +464,94 @@ func TestRun02_Fix4_ApplyStateChanges_SelfDestructApplied(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------------
+// run-02 re-review residual: per-abort DeleteVersion scoped to the aborted
+// tx's own write set
+// ---------------------------------------------------------------------------
+
+// TestRun02_Residual_DeleteVersionScopedToOwnWrites pins the semantics of the
+// per-tx write index added to MVMemory. Pre-fix, every abort hook call
+// Range-scanned ALL four stores (O(total distinct keys) per abort, repeated
+// for every abort in conflict-heavy blocks). Post-fix, DeleteVersion visits
+// only the keys the aborted incarnation actually wrote. The behavioral
+// contract must be unchanged: the aborted incarnation's writes disappear from
+// every store, unrelated transactions' writes are untouched, and the index
+// does not leak entries.
+func TestRun02_Residual_DeleteVersionScopedToOwnWrites(t *testing.T) {
+	mvm := NewMVMemory()
+	victim := types.Address{0x0A}
+	other := types.Address{0x0B}
+	skey := types.Hash{0x01}
+
+	// tx 1 (inc 0) writes all four stores; tx 0 writes unrelated keys.
+	mvm.WriteBalance(victim, 1, 0, big.NewInt(1))
+	mvm.WriteNonce(victim, 1, 0, 7)
+	mvm.WriteStorage(victim, skey, 1, 0, types.Hash{0xAA})
+	mvm.WriteCode(victim, 1, 0, []byte{0xDE, 0xAD})
+	mvm.WriteBalance(other, 0, 0, big.NewInt(2))
+	mvm.WriteStorage(other, skey, 0, 0, types.Hash{0xBB})
+
+	mvm.DeleteVersion(1, 0)
+
+	if _, _, ok := mvm.ReadBalance(victim, 2); ok {
+		t.Fatal("aborted incarnation's balance write survived DeleteVersion")
+	}
+	if _, _, ok := mvm.ReadNonce(victim, 2); ok {
+		t.Fatal("aborted incarnation's nonce write survived DeleteVersion")
+	}
+	if _, _, ok := mvm.ReadStorage(victim, skey, 2); ok {
+		t.Fatal("aborted incarnation's storage write survived DeleteVersion")
+	}
+	if _, _, ok := mvm.ReadCode(victim, 2); ok {
+		t.Fatal("aborted incarnation's code write survived DeleteVersion")
+	}
+
+	// Unrelated transactions' writes must be untouched.
+	if v, _, ok := mvm.ReadBalance(other, 2); !ok || v.Int64() != 2 {
+		t.Fatalf("unrelated balance write disturbed: v=%v ok=%v", v, ok)
+	}
+	if v, _, ok := mvm.ReadStorage(other, skey, 2); !ok || v != (types.Hash{0xBB}) {
+		t.Fatalf("unrelated storage write disturbed: v=%v ok=%v", v, ok)
+	}
+
+	// The aborted tx's index entries must be gone; the other tx's must remain
+	// (balance + storage) so ITS aborts can still be scoped.
+	mvm.writesMu.Lock()
+	if _, ok := mvm.writes[1]; ok {
+		t.Error("write index retained entries for the deleted tx (index leak)")
+	}
+	if got := len(mvm.writes[0]); got != 2 {
+		t.Errorf("other tx's index entries = %d, want 2", got)
+	}
+	mvm.writesMu.Unlock()
+}
+
+// TestRun02_Residual_DeleteVersionKeepsNewerIncarnationIndexed pins the
+// double-abort corner interaction: a key re-written by an in-flight newer
+// incarnation keeps its write-index entry after an abort pass for the older
+// incarnation (H-3 makes that pass a no-op on the store), so a LATER abort of
+// the newer incarnation still purges it. Losing the entry here would let a
+// stale write survive into validation — the exact hole the abort hook exists
+// to close.
+func TestRun02_Residual_DeleteVersionKeepsNewerIncarnationIndexed(t *testing.T) {
+	mvm := NewMVMemory()
+	addr := types.Address{0x0C}
+
+	// inc 0 writes the key, then an in-flight retry (inc 1) re-writes it
+	// before the abort pass for inc 0 runs (add replaces the stored version).
+	mvm.WriteBalance(addr, 1, 0, big.NewInt(1))
+	mvm.WriteBalance(addr, 1, 1, big.NewInt(2))
+
+	mvm.DeleteVersion(1, 0)
+	if v, ver, ok := mvm.ReadBalance(addr, 2); !ok || v.Int64() != 2 || ver.Incarnation != 1 {
+		t.Fatalf("newer incarnation's rewrite clobbered by older-incarnation delete: v=%v ver=%+v ok=%v", v, ver, ok)
+	}
+
+	// The later abort of the newer incarnation must still find the key in
+	// the write index and purge it.
+	mvm.DeleteVersion(1, 1)
+	if _, _, ok := mvm.ReadBalance(addr, 2); ok {
+		t.Fatal("newer incarnation's write survived its own abort (index entry lost)")
+	}
+}

@@ -89,19 +89,33 @@ func (q *QPOS) GetRANDAO() types.Hash {
 }
 
 func (q *QPOS) ShuffleValidators(epoch uint64) []int {
-	if q.validators == nil {
+	// Freshness guard, same stale-n TOCTOU class closed in GetCommitteeForSlot
+	// / GetProposerForSlot (run-02 re-review residual). Previously the
+	// validator-set pointer and its size were read BEFORE q.mu was acquired
+	// (updateValidatorSet swaps q.validators under q.mu), so n could be stale
+	// by lock time, and the exists-only cache guard both returned a
+	// stale-LENGTH entry as-is and stored a stale-n permutation, re-polluting
+	// the cache even after a concurrent mutation path had cleared it. The
+	// whole function now runs under the write lock — the same lock discipline
+	// every mutation path (updateValidatorSet / AddStakingValidator /
+	// RemoveStakingValidator) uses, so the snapshot cannot go stale between
+	// the read and the store — and a cache hit is accepted only when its
+	// length matches the live set: stale entries are recomputed and replaced,
+	// matching the getters' self-healing semantics.
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	validators := q.validators
+	if validators == nil {
 		return nil
 	}
 
-	n := q.validators.Size()
+	n := validators.ValidatorCount()
 	if n == 0 {
 		return nil
 	}
 
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if cached, exists := q.shuffleCache[epoch]; exists {
+	if cached, exists := q.shuffleCache[epoch]; exists && len(cached) == n {
 		return cached
 	}
 

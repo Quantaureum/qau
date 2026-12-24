@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/quantaureum/qau/consensus"
 	"github.com/quantaureum/qau/encoding"
 )
 
@@ -67,5 +68,91 @@ func TestDASTypesRegistered_MalformedFramesStillRejected(t *testing.T) {
 	// the 10KB handler cap).
 	if err := v.ValidateMessage(&Message{Type: MsgTypeDASAttestation, Payload: make([]byte, 11*1024)}); err == nil {
 		t.Fatal("oversized DASAttestation passed ValidateMessage")
+	}
+}
+
+// TestDASAggregateAttest_BoundTracksEncoderEnvelope pins the type-53
+// (MsgTypeDASAggregateAttest) size bound against the honest aggregate
+// envelope produced by encoding.DASAggregateAttestation.Encode. The previous
+// 10KB cap rejected honest transition-mode multi-sig aggregates (up to 64
+// Dilithium3 signatures ≈ 206KB from the QTD-failure fallback in
+// DAAttestationCollector.BuildAggregateAttestation); because
+// ErrMessageTooLarge is a penalized ViolationBadMessage — not a silent drop —
+// an undersized bound would charge honest broadcasters once the (currently
+// dormant) aggregate broadcast path is wired.
+func TestDASAggregateAttest_BoundTracksEncoderEnvelope(t *testing.T) {
+	v := NewMessageValidator()
+
+	// Pin the numeric value: if this fires, a protocol constant feeding the
+	// derivation changed — re-derive the bound from the encoder envelope (see
+	// dasAggregateAttestMaxSize) instead of silently widening it.
+	// 33 fixed bytes + 6*48 commitments + 64 validator bits + 64*(4+3293)
+	// transition signatures = 211393.
+	const wantBound = 211393
+	if dasAggregateAttestMaxSize != wantBound {
+		t.Fatalf("dasAggregateAttestMaxSize drifted: got %d, want %d — re-derive from the encoding.DASAggregateAttestation.Encode envelope",
+			dasAggregateAttestMaxSize, wantBound)
+	}
+
+	// Types 50/51/52 keep their exact pre-existing bounds; only type 53 is
+	// widened. Sample req/resp are exact-size, attestation stays at 10KB.
+	bounds := []struct {
+		name             string
+		typ              uint8
+		wantMin, wantMax uint64
+	}{
+		{"DASSampleReq", MsgTypeDASSampleReq, uint64(encoding.DASSampleRequestSize), uint64(encoding.DASSampleRequestSize)},
+		{"DASSampleResp", MsgTypeDASSampleResp, uint64(encoding.DASSampleResponseSize), uint64(encoding.DASSampleResponseSize)},
+		{"DASAttestation", MsgTypeDASAttestation, 65, 10 * 1024},
+		{"DASAggregateAttest", MsgTypeDASAggregateAttest, 20, dasAggregateAttestMaxSize},
+	}
+	for _, tc := range bounds {
+		rv, ok := v.validators[tc.typ]
+		if !ok {
+			t.Fatalf("%s: no validator registered", tc.name)
+		}
+		sr, ok := rv.(*sizeRangeValidator)
+		if !ok {
+			t.Fatalf("%s: registered validator is %T, want *sizeRangeValidator", tc.name, rv)
+		}
+		if sr.minSize != tc.wantMin || sr.maxSize != tc.wantMax {
+			t.Errorf("%s: bounds drifted: got [%d, %d], want [%d, %d]", tc.name, sr.minSize, sr.maxSize, tc.wantMin, tc.wantMax)
+		}
+	}
+
+	// End-to-end: the largest honest transition-mode aggregate — 6 blob
+	// commitments, 64-attestation validator bits, 64 Dilithium3-sized
+	// signatures — must pass payload-level validation (and its encoded frame
+	// must pass ValidateRawMessage).
+	agg := &encoding.DASAggregateAttestation{
+		Slot:            1,
+		BlobCommitments: make([]encoding.KZGCommitment, encoding.MaxBlobsPerBlock),
+		AvailableCount:  43,
+		TotalCount:      64,
+		ValidatorBits:   make([]byte, (64+7)/8),
+		Signatures:      make([][]byte, consensus.DAMaxTransitionSignatures),
+		CommitteeSize:   64,
+	}
+	for i := range agg.Signatures {
+		agg.Signatures[i] = make([]byte, encoding.Dilithium3SignatureSize)
+	}
+	payload := agg.Encode()
+	if uint64(len(payload)) > dasAggregateAttestMaxSize {
+		t.Fatalf("encoder produced %d bytes, exceeds derived bound %d", len(payload), dasAggregateAttestMaxSize)
+	}
+	if err := v.ValidateMessage(&Message{Type: MsgTypeDASAggregateAttest, Payload: payload}); err != nil {
+		t.Fatalf("honest max-envelope DASAggregateAttest rejected (readLoop would charge the sender a ViolationBadMessage): %v", err)
+	}
+	frame, err := EncodeMessage(MsgTypeDASAggregateAttest, payload)
+	if err != nil {
+		t.Fatalf("EncodeMessage: %v", err)
+	}
+	if err := v.ValidateRawMessage(frame); err != nil {
+		t.Fatalf("honest max-envelope DASAggregateAttest frame rejected: %v", err)
+	}
+
+	// One byte over the derived envelope must still fail the size gate.
+	if err := v.ValidateMessage(&Message{Type: MsgTypeDASAggregateAttest, Payload: make([]byte, dasAggregateAttestMaxSize+1)}); err == nil {
+		t.Fatal("oversized DASAggregateAttest passed ValidateMessage")
 	}
 }

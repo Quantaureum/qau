@@ -185,3 +185,121 @@ func TestShuffleCacheFreshness_ConcurrentMutationStorm(t *testing.T) {
 		t.Fatalf("unexpected final validator count %d, want %d", finalN, n0+mutations)
 	}
 }
+
+// TestShuffleCacheFreshness_ShuffleValidators_StaleLengthEntryReplaced pins
+// the ShuffleValidators-path invariant: a shuffleCache entry whose length
+// does not match the live validator count must be treated as a miss and
+// replaced with a permutation of the live count, and the RETURNED slice must
+// cover the live set. Pre-fix, ShuffleValidators (a) read the set pointer and
+// its size before acquiring q.mu (racing updateValidatorSet's swap) and (b)
+// used an exists-only cache guard, so it consumed a stale-LENGTH entry as-is
+// and re-stored it, re-polluting the cache after a concurrent clear.
+func TestShuffleCacheFreshness_ShuffleValidators_StaleLengthEntryReplaced(t *testing.T) {
+	const n = 40
+	pinGenesisTimeForCacheTest(t)
+	qpos, err := NewQPOS(createTestValidatorSet(t, n))
+	if err != nil {
+		t.Fatalf("NewQPOS failed: %v", err)
+	}
+	qpos.InitChambers()
+
+	const epoch = uint64(0)
+
+	stale := make([]int, n-1)
+	for i := range stale {
+		stale[i] = i
+	}
+	qpos.mu.Lock()
+	qpos.shuffleCache[epoch] = stale
+	qpos.mu.Unlock()
+
+	got := qpos.ShuffleValidators(epoch)
+	if len(got) != n {
+		t.Fatalf("ShuffleValidators returned a stale-length shuffle: len=%d, want %d", len(got), n)
+	}
+	seen := make(map[int]bool, n)
+	for _, idx := range got {
+		if idx < 0 || idx >= n {
+			t.Fatalf("ShuffleValidators returned out-of-range index %d for set size %d", idx, n)
+		}
+		if seen[idx] {
+			t.Fatalf("ShuffleValidators returned duplicate index %d (not a permutation)", idx)
+		}
+		seen[idx] = true
+	}
+
+	qpos.mu.RLock()
+	entry := qpos.shuffleCache[epoch]
+	qpos.mu.RUnlock()
+	if len(entry) != n {
+		t.Fatalf("stale-length shuffleCache entry was not replaced: len=%d, want %d", len(entry), n)
+	}
+}
+
+// TestShuffleCacheFreshness_ShuffleValidators_ConcurrentMutationStorm gives
+// ShuffleValidators the same storm coverage as the getter paths: readers
+// hammer ShuffleValidators while AddStakingValidator mutates the set in place
+// and clears the caches. Any entry surviving the storm must have been stored
+// AFTER the last mutation and thus be a permutation of exactly the FINAL
+// validator count — the write-locked snapshot makes the stale-n store
+// impossible under ANY interleaving, so the post-condition is deterministic.
+// Pre-fix, ShuffleValidators dereferenced q.validators without q.mu (data
+// race with updateValidatorSet's pointer swap) and could re-store a stale-n
+// shuffle after the clear.
+func TestShuffleCacheFreshness_ShuffleValidators_ConcurrentMutationStorm(t *testing.T) {
+	const n0 = 40
+	pinGenesisTimeForCacheTest(t)
+	qpos, err := NewQPOS(createTestValidatorSet(t, n0))
+	if err != nil {
+		t.Fatalf("NewQPOS failed: %v", err)
+	}
+	qpos.InitChambers()
+
+	const mutations = 60
+	const readers = 8
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = qpos.ShuffleValidators(0)
+			}
+		}()
+	}
+
+	// In-place appends with addresses disjoint from the base set (the helper
+	// uses addr[0]=byte(i+1) for i in [0,40), so 0x80+ is safe).
+	for i := 0; i < mutations; i++ {
+		var addr types.Address
+		addr[0] = byte(0x80 + i) // #nosec G115 -- i < 60, no overflow
+		if !qpos.AddStakingValidator(addr, big.NewInt(1000)) {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("AddStakingValidator(%d) returned false", i)
+		}
+		time.Sleep(2 * time.Millisecond) // widen the snapshot-vs-store windows
+	}
+
+	close(stop)
+	wg.Wait()
+
+	qpos.mu.RLock()
+	finalN := qpos.validators.ValidatorCount()
+	for e, entry := range qpos.shuffleCache {
+		if len(entry) != finalN {
+			t.Errorf("epoch %d: shuffleCache entry len=%d, want %d (stale-n store survived)", e, len(entry), finalN)
+		}
+	}
+	qpos.mu.RUnlock()
+	if finalN != n0+mutations {
+		t.Fatalf("unexpected final validator count %d, want %d", finalN, n0+mutations)
+	}
+}
