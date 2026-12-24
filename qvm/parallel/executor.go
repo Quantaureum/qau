@@ -5,6 +5,7 @@
 package parallel
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log"
@@ -531,7 +532,8 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 				break
 			}
 			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
+				currentVersion.Incarnation != read.Version.Incarnation ||
+				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
 				valid = false
 				break
 			}
@@ -542,7 +544,8 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 				break
 			}
 			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
+				currentVersion.Incarnation != read.Version.Incarnation ||
+				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
 				valid = false
 				break
 			}
@@ -553,7 +556,8 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 				break
 			}
 			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
+				currentVersion.Incarnation != read.Version.Incarnation ||
+				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
 				valid = false
 				break
 			}
@@ -571,7 +575,8 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 				break
 			}
 			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
+				currentVersion.Incarnation != read.Version.Incarnation ||
+				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
 				valid = false
 				break
 			}
@@ -583,6 +588,33 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 	}
 
 	pe.scheduler.FinishValidation(txIdx, valid)
+}
+
+// versionValuesEqual compares the value captured in a read version against the
+// value currently stored for the same MVMemory version. Matching TxIndex and
+// Incarnation alone is insufficient: an in-flight writer replaces its MVMemory
+// entry in place under the same (txIndex, incarnation) on every subsequent
+// write (e.g. upfront gas debit, then transfer, then unused-gas refund), so a
+// read of an intermediate value must be rejected at validation.
+func versionValuesEqual(recorded, current any) bool {
+	if recorded == nil || current == nil {
+		return recorded == nil && current == nil
+	}
+	switch rv := recorded.(type) {
+	case *big.Int:
+		cv, ok := current.(*big.Int)
+		return ok && rv.Cmp(cv) == 0
+	case uint64:
+		cv, ok := current.(uint64)
+		return ok && rv == cv
+	case types.Hash:
+		cv, ok := current.(types.Hash)
+		return ok && rv == cv
+	case []byte:
+		cv, ok := current.([]byte)
+		return ok && bytes.Equal(rv, cv)
+	}
+	return false
 }
 
 // executeTransaction executes a single transaction.

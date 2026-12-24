@@ -259,7 +259,7 @@ func TestRun02_Fix2_ValidationFoundFalsePolicy(t *testing.T) {
 		st := pe.scheduler.GetState(2)
 		st.ReadSet = []ReadDescriptor{{
 			Key:     balanceKey{addr},
-			Version: Version{TxIndex: 1, Incarnation: 0},
+			Version: Version{TxIndex: 1, Incarnation: 0, Value: big.NewInt(500)},
 		}}
 		pe.validateTransaction(2)
 		if st := TxStatus(atomic.LoadInt32(&st.Status)); st != TxStatusValidated {

@@ -687,9 +687,15 @@ func (pq *ParallelQVM) executeCall(index int, call *ContractCall, state StateDB)
 	// — leading to consensus divergence with the sequential executor and
 	// potential inflation. The sequential executor (executor.go:515-527) does
 	// this transfer; the parallel path must match.
+	// Take the rollback snapshot before the value transfer so a reverted call
+	// also rolls back the caller/contract balance changes. Otherwise the
+	// snapshot would already contain the transfer and RevertToSnapshot would
+	// replay it back into MVMemory.
+	snapshotID := wrapper.Snapshot()
 	if call.Value > 0 {
 		transferGas, err := pq.executeTransfer(call, wrapper)
 		if err != nil {
+			wrapper.RevertToSnapshot(snapshotID)
 			result.Error = err
 			result.Success = false
 			result.GasUsed = transferGas
@@ -739,7 +745,6 @@ func (pq *ParallelQVM) executeCall(index int, call *ContractCall, state StateDB)
 	// CRIT-3 FIX: Add panic recovery for proper Block-STM snapshot isolation
 	// If QVM execution panics after WriteSet is applied to shared mvMemory,
 	// the state would be corrupted. We need to rollback on panic.
-	snapshotID := wrapper.Snapshot()
 	var execResult *qvm.ExecutionResult
 
 	func() {
