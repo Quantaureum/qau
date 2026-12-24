@@ -1904,6 +1904,17 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// of only receipt-status + contract-whitelist match. Each field is
 	// reproduced from BurnProof's struct so the request mirrors exactly
 	// what the caller of RefundFailedLockWithBurnProof attested to.
+	// Bind the burn to the lock being refunded: the verified on-chain
+	// beneficiary must be the lock's owner (the refund target). The value is
+	// derived from the lock, NOT from the caller-supplied proof, so a genuine
+	// burn of amount X belonging to user A cannot justify the refund of a
+	// different Failed lock of amount X owned by user B.
+	var burnBeneficiary types.Address
+	alm.mu.RLock()
+	if boundLock, ok := alm.locks[lockID]; ok && boundLock != nil {
+		burnBeneficiary = boundLock.Owner
+	}
+	alm.mu.RUnlock()
 	burnReq := &BurnVerificationRequest{
 		TxHash:        canonicalTxHash,
 		ChainID:       proof.ChainID,
@@ -1911,7 +1922,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		ValidatorAddr: proof.ValidatorAddr,
 		FundingEpoch:  proof.FundingEpoch,
 		Signature:     proof.Signature,
-		Beneficiary:   proof.Beneficiary,
+		Beneficiary:   burnBeneficiary,
 	}
 	verified, err := adapter.VerifyBurnTransaction(ctx, burnReq)
 	if err != nil {
@@ -1975,6 +1986,13 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	if lock.Amount == nil || proof.Amount.Cmp(lock.Amount) != 0 {
 		alm.mu.Unlock()
 		return fmt.Errorf("burn proof amount mismatch: proof=%s, lock.Amount=%s (BRIDGE-H06)", proof.Amount.String(), lock.Amount.String())
+	}
+	// The burned asset must have been the wrapped asset this lock minted: the
+	// adapter verified the burn beneficiary captured before the write lock
+	// was taken, so re-check it against the lock as it stands now.
+	if lock.Owner != burnReq.Beneficiary {
+		alm.mu.Unlock()
+		return fmt.Errorf("burn beneficiary %x does not match lock owner %x: burn proof is not bound to this lock (GHSA-25c4)", burnReq.Beneficiary[:8], lock.Owner[:8])
 	}
 	// Idempotent retry: if a burn proof is already attached, the new
 	// proof must match it EXACTLY. Any difference is rejected to prevent
