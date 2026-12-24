@@ -1450,12 +1450,11 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// the init code for execution, mirroring executor.go's pattern.
 	execInitCode := initCode
 	evmCompatible := false
+	// R124 fail-closed: EVM initcode is rejected regardless of translation
+	// success; translated semantics remain unverified.
 	if len(initCode) > 0 && IsEVMBytecode(initCode) {
-		translated, err := TranslateEVMBytecode(initCode)
-		if err == nil {
-			execInitCode = translated
-			evmCompatible = true
-		}
+		env.stateDB.RevertToSnapshot(snapshot)
+		return env.stack.Push(AddressToWord(Address{}))
 	}
 
 	// Create execution context for init code
@@ -1747,17 +1746,12 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	}
 
 	// Store the code
-	// V21-002 FIX: Translate deployed runtime code if it's EVM bytecode.
-	// R9-QV-003 FIX: If translation fails, revert instead of silently storing
-	// un-translatable EVM bytecode (which would be misinterpreted as QVM ops).
+	// R124 fail-closed: deployed EVM runtime code is rejected regardless of
+	// translation success; translated semantics remain unverified.
 	if len(deployedCode) > 0 && IsEVMBytecode(deployedCode) {
-		translatedRuntime, terr := TranslateEVMBytecode(deployedCode)
-		if terr != nil {
-			env.stateDB.RevertToSnapshot(snapshot)
-			restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
-			return env.stack.Push(AddressToWord(Address{}))
-		}
-		deployedCode = translatedRuntime
+		env.stateDB.RevertToSnapshot(snapshot)
+		restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
+		return env.stack.Push(AddressToWord(Address{}))
 	}
 	// R9-QV-002 FIX: Validate deployed code (EIP-3541: reject 0xEF prefix).
 	// The Executor-level Create calls BytecodeValidator.ValidateDeployedCode,

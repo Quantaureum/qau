@@ -46,7 +46,7 @@ Handling matrix when the deployment path meets EVM bytecode:
 | initcode detected as EVM, translation fails | `evm translation failed (deployment rejected, fail-closed)` — tx revert ||
 | initcode translates, runtime translation fails | `evm runtime translation failed (deployment rejected, fail-closed)` — **deployment reverts** (before R122: silent garbage deployment!) ||
 | parallel executor, same scenario | same fail-closed (`qvm/parallel/executor.go`; before R122 it logged then ran natively) ||
-| everything translates | execution proceeds, but **results remain untrustworthy** (the §2 operand defect persists) -> see §4 ||
+| everything translates | **deployment rejected** (R124 fail-closed gate, `qvm.ErrEVMTranslationUnverified`); translation success alone does not verify semantics -> see §4/§5 ||
 
 Code involved:
 - `qvm/executor.go` `Create()` / `Create2()` — both init and runtime
@@ -75,3 +75,10 @@ Rewrite evmcompat from "1:1 transliteration" to "semantics-preserving translatio
 5. Until everything passes, **stay fail-closed**; afterwards, enable per network parameter.
 
 **Before R124, no "successfully translated" EVM contract may be considered usable.**
+
+> Note (2026-12-24 audit re-verification): direct source review shows QVM
+> matches the EVM operand order for SUB/LT/GT/DIV/EXP; the confirmed remaining
+> gap is the missing differential-equivalence suite. The R124 fail-closed gate
+> is now enforced in every deployment path (`Create`, `Create2`, opcode-level
+> `CREATE`/`CREATE2`, JIT creation and the parallel executor): EVM bytecode is
+> rejected regardless of whether translation succeeds.

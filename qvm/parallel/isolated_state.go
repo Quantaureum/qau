@@ -563,10 +563,16 @@ func (a *qvmStateAdapter) RevertToSnapshot(id int) {
 	a.wrapper.RevertToSnapshot(id)
 }
 
-// SelfDestruct marks account for destruction.
+// SelfDestruct marks account for destruction and clears its balance, nonce
+// and code through the tracked wrapper so those writes join this call's
+// WriteSet and MVMemory versions and are visible to validateResults (matches
+// the sequential qvmStateDBAdapter.SelfDestruct).
 func (a *qvmStateAdapter) SelfDestruct(addr qvm.Address) {
 	var typesAddr types.Address
 	copy(typesAddr[:], addr[:])
+	a.wrapper.SetBalance(typesAddr, big.NewInt(0))
+	a.wrapper.SetNonce(typesAddr, 0)
+	a.wrapper.SetCode(typesAddr, nil)
 	a.wrapper.MarkSelfDestruct(typesAddr)
 }
 

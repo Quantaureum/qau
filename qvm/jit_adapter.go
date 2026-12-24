@@ -889,6 +889,11 @@ func (a *jitEnvAdapter) Create(caller jit.Address, input []byte, gas uint64, val
 		// R4-08: see the Call guard.
 		return nil, jit.Address{}, gas, fmt.Errorf("state journal depth exhausted")
 	}
+	// R124 fail-closed: reject EVM initcode regardless of translation success.
+	if len(input) > 0 && IsEVMBytecode(input) {
+		a.env.stateDB.RevertToSnapshot(snapshot)
+		return nil, jit.Address{}, gas, fmt.Errorf("evm translation failed (deployment rejected, fail-closed): %w", ErrEVMTranslationUnverified)
+	}
 	if value != nil && value.Sign() > 0 {
 		callerBalance := a.env.stateDB.GetBalance(qCaller)
 		if callerBalance.Cmp(value) < 0 {
@@ -1050,16 +1055,11 @@ func (a *jitEnvAdapter) Create(caller jit.Address, input []byte, gas uint64, val
 		}
 	}
 
-	// EVM→QVM bytecode translation (matches interpreter line 1624).
-	// If the deployed code is EVM bytecode, translate it to QVM ops so the
-	// QVM interpreter can execute it on subsequent calls.
+	// R124 fail-closed: reject deployed EVM runtime code regardless of
+	// translation success.
 	if len(deployedCode) > 0 && IsEVMBytecode(deployedCode) {
-		translatedRuntime, terr := TranslateEVMBytecode(deployedCode)
-		if terr != nil {
-			a.env.stateDB.RevertToSnapshot(snapshot)
-			return result.ReturnData, addrToJIT(contractAddr), result.GasUsed, fmt.Errorf("evm bytecode translation failed: %w", terr)
-		}
-		deployedCode = translatedRuntime
+		a.env.stateDB.RevertToSnapshot(snapshot)
+		return result.ReturnData, addrToJIT(contractAddr), result.GasUsed, fmt.Errorf("evm runtime translation failed (deployment rejected, fail-closed): %w", ErrEVMTranslationUnverified)
 	}
 
 	// EIP-3541: deployed code must not start with 0xEF (would be confused

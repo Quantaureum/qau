@@ -2,8 +2,16 @@
 package qvm
 
 import (
+	"errors"
 	"fmt"
 )
+
+// ErrEVMTranslationUnverified is returned on every EVM-bytecode deployment.
+// docs/EVM-COMPATIBILITY.md (R122/R124) requires EVM deployment to remain
+// fail-closed until a differential-equivalence suite proves that translated
+// bytecode has EVM semantics; a successful opcode translation is not evidence
+// of semantic equivalence, so translation success must not allow deployment.
+var ErrEVMTranslationUnverified = errors.New("translated EVM semantics are unverified (R124 differential-equivalence gate pending)")
 
 // EVMBytecodeTranslator translates EVM bytecode to QVM bytecode.
 // This is a standalone implementation within the qvm package to avoid

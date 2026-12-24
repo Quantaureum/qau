@@ -645,70 +645,18 @@ func (e *Executor) EstimateGasWithRange(ctx *ExecutionContext, stateDB StateDB, 
 
 // Call executes a contract call.
 
-// isEVMTranslatedCode detects if deployed code was translated from EVM bytecode.
-// EVM contracts compiled by Solidity start with PUSH1 0x80 PUSH1 0x40 MSTORE,
-// which translates to QVM: 0x10 0x80 0x10 0x40 0x51.
+// isEVMTranslatedCode reports whether deployed code executes with EVM
+// CALL-family stack-pop order.
 //
-// L19-011 FIX: Extended the prefix check from 5 bytes to 8 bytes when available,
-// matching the full Solidity preamble: PUSH1 0x80 PUSH1 0x40 MSTORE CALLVALUE
-// DUP1 ISZERO (QVM: 0x10 0x80 0x10 0x40 0x51 0x74 0x17 0x35).
-// QVM3-001 FIX: The 5-byte fallback has been removed (see QVM-002 FIX below).
-// Only the 8-byte prefix is checked; contracts shorter than 8 bytes are never
-// identified as EVM-translated.
-//
-// P3-QV-03 FIX (2026-08-03): **PRIMARY detection now uses the explicit
-// EVMTranslatedMarker prepended by TranslateEVMBytecode (see
-// evm_translate.go const EVMTranslatedMarker), giving ZERO false-positive
-// risk for contracts translated after this change. The 8-byte preamble
-// pattern check below is the LEGACY fallback path used only for contracts
-// deployed before this marker was introduced (in-process test contracts
-// committed without re-deploy, persisted bbolt-deployed code, and any
-// in-flight deployments from bridge or governance wrappers that cached
-// pre-marker translations). Audit recommendation was migrated to the
-// explicit marker, eliminating the 2^-64 false-positive concern raised
-// in the audit (a future QASM compiler could unintentionally emit the
-// same Solidity preamble pattern, causing stack-pop order to be
-// reversed on legitimate QVM-native contracts).
-//
-// Future hardening: once all deployment paths can be guaranteed to
-// re-route through TranslateEVMBytecode with the marker (e.g. once the
-// rollup Create / Create2 paths force-rewrite pre-marker deployments
-// during a protocol upgrade), the legacy 8-byte pattern check can be
-// removed. For now, defense-in-depth keeps both checks: marker first
-// (zero FP), pattern second (legacy compat).
-func isEVMTranslatedCode(code []byte) bool {
-	// P3-QV-03 PRIMARY: check the explicit translation marker first.
-	// The marker is byte-equal `EVMTranslatedMarker` (8 bytes) prepended
-	// exactly once by TranslateEVMBytecode. No QVM-native contract would
-	// legitimately begin with these specific 8 bytes (all are invalid
-	// QVM opcode prefixes — see the marker doc string for the rationale).
-	if len(code) >= len(EVMTranslatedMarker) &&
-		string(code[:len(EVMTranslatedMarker)]) == EVMTranslatedMarker {
-		return true
-	}
-	// P3-QV-03 LEGACY FALLBACK: 8-byte Solidity preamble sniff. Kept to
-	// preserve backward compatibility with contracts deployed before
-	// this change — the next protocol upgrade at which point Create /
-	// Create2 force-retranslation should remove this block. The risk
-	// profile of this fallback is the audit's original 2^-64 FP per
-	// the FIN-RA-008 mitigation writeup.
-	//
-	// QVFIX: Removed 5-byte fallback check to eliminate the ~2^-40
-	// false-positive risk. Only the 8-byte prefix is checked, which
-	// matches the full Solidity preamble and has a false-positive
-	// probability of ~2^-64. Contracts shorter than 8 bytes are never
-	// EVM-translated.
-	if len(code) >= 8 &&
-		code[0] == 0x10 && // PUSH1
-		code[1] == 0x80 && // 0x80
-		code[2] == 0x10 && // PUSH1
-		code[3] == 0x40 && // 0x40
-		code[4] == 0x51 && // MSTORE (QVM)
-		code[5] == 0x74 && // CALLVALUE (QVM)
-		code[6] == 0x17 && // DUP1 (QVM)
-		code[7] == 0x35 { // ISZERO (QVM)
-		return true
-	}
+// EVM contract deployment is fail-closed (ErrEVMTranslationUnverified), so no
+// EVM-translated code can be deployed and EVM-compatible call semantics are
+// never inferred from code content. The former marker check matched eight QVM
+// NOP bytes (0x05), which a QVM-native contract may legitimately start with;
+// both it and the legacy Solidity-preamble sniff misclassified QVM-native code
+// as EVM-compatible and executed CALL-family opcodes with reversed stack-pop
+// order. Callers that deliberately need EVM call order must set
+// ExecutionContext.EVMCompatible explicitly.
+func isEVMTranslatedCode([]byte) bool {
 	return false
 }
 
@@ -1322,17 +1270,14 @@ func (e *Executor) Create(
 	// - Input: original EVM bytecode (CALLDATA returns constructor args in ABI format)
 	// - OriginalCode: original EVM bytecode (CODECOPY/CALLDATACOPY in EVM mode
 	//   must return the original, not the translated bytecode)
+	// R124 fail-closed: EVM bytecode is rejected regardless of translation
+	// success — translated semantics remain unverified (docs/EVM-COMPATIBILITY.md).
 	if len(initCode) > 0 && IsEVMBytecode(initCode) {
-		translated, err := TranslateEVMBytecode(initCode)
-		if err != nil {
-			stateDB.RevertToSnapshot(snapshot)
-			return &ExecutionResult{
-				Err:     fmt.Errorf("evm translation failed: %w", err),
-				GasUsed: gas,
-			}, Address{}
-		}
-		initCode = translated
-		log.Printf("[EVM-COMPAT] Translated %d bytes EVM -> %d bytes QVM", len(originalInput), len(initCode))
+		stateDB.RevertToSnapshot(snapshot)
+		return &ExecutionResult{
+			Err:     fmt.Errorf("evm translation failed (deployment rejected, fail-closed): %w", ErrEVMTranslationUnverified),
+			GasUsed: gas,
+		}, Address{}
 	}
 
 	// Create execution context for init code
@@ -1382,15 +1327,11 @@ func (e *Executor) Create(
 	// bytecode that the QVM interpreter would misexecute (EVM/QVM differ in
 	// arithmetic operand order — see docs/EVM-COMPATIBILITY.md).
 	if len(deployedCode) > 0 && IsEVMBytecode(deployedCode) {
-		translated, err := TranslateEVMBytecode(deployedCode)
-		if err != nil {
-			stateDB.RevertToSnapshot(snapshot)
-			return &ExecutionResult{
-				Err:     fmt.Errorf("evm runtime translation failed (deployment rejected, fail-closed): %w", err),
-				GasUsed: e.resultGasUsedOnFailure(ctx, result),
-			}, Address{}
-		}
-		deployedCode = translated
+		stateDB.RevertToSnapshot(snapshot)
+		return &ExecutionResult{
+			Err:     fmt.Errorf("evm runtime translation failed (deployment rejected, fail-closed): %w", ErrEVMTranslationUnverified),
+			GasUsed: e.resultGasUsedOnFailure(ctx, result),
+		}, Address{}
 	}
 	if len(deployedCode) > MaxCodeSize {
 		stateDB.RevertToSnapshot(snapshot)
@@ -1590,17 +1531,13 @@ func (e *Executor) Create2(
 	// appended after the bytecode must NOT be translated, so we keep the original
 	// for Input/OriginalCode and only translate the executable portion.
 	originalInput := initCode
+	// R124 fail-closed: reject EVM initcode regardless of translation success.
 	if len(initCode) > 0 && IsEVMBytecode(initCode) {
-		translated, err := TranslateEVMBytecode(initCode)
-		if err != nil {
-			stateDB.RevertToSnapshot(snapshot)
-			return &ExecutionResult{
-				Err:     fmt.Errorf("evm translation failed: %w", err),
-				GasUsed: gas,
-			}, Address{}
-		}
-		initCode = translated
-		log.Printf("[EVM-COMPAT] Translated %d bytes EVM -> %d bytes QVM (CREATE2)", len(originalInput), len(initCode))
+		stateDB.RevertToSnapshot(snapshot)
+		return &ExecutionResult{
+			Err:     fmt.Errorf("evm translation failed (deployment rejected, fail-closed): %w", ErrEVMTranslationUnverified),
+			GasUsed: gas,
+		}, Address{}
 	}
 
 	// Create execution context for init code
@@ -1643,18 +1580,13 @@ func (e *Executor) Create2(
 	// Deploy the returned code
 	deployedCode := result.ReturnData
 
-	// V21-002 FIX: translate runtime code from EVM to QVM format (mirrors Create).
-	// R122-STEP6 fail-closed: see the identical block in Create().
+	// R124 fail-closed: reject EVM runtime code regardless of translation success.
 	if len(deployedCode) > 0 && IsEVMBytecode(deployedCode) {
-		translated, err := TranslateEVMBytecode(deployedCode)
-		if err != nil {
-			stateDB.RevertToSnapshot(snapshot)
-			return &ExecutionResult{
-				Err:     fmt.Errorf("evm runtime translation failed (deployment rejected, fail-closed): %w", err),
-				GasUsed: e.resultGasUsedOnFailure(ctx, result),
-			}, Address{}
-		}
-		deployedCode = translated
+		stateDB.RevertToSnapshot(snapshot)
+		return &ExecutionResult{
+			Err:     fmt.Errorf("evm runtime translation failed (deployment rejected, fail-closed): %w", ErrEVMTranslationUnverified),
+			GasUsed: e.resultGasUsedOnFailure(ctx, result),
+		}, Address{}
 	}
 	if len(deployedCode) > MaxCodeSize {
 		stateDB.RevertToSnapshot(snapshot)
