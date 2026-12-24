@@ -28,27 +28,30 @@ import (
 // and invalidates the signature. Verification uses ONLY the bound message at
 // or after the activation epoch (no legacy fallback, which would let an
 // attacker replay an unbound signature); before activation the legacy message
-// is unchanged. 0 (default) disables the binding for backward compatibility;
-// the value must be identical on every node and is configured via
-// node.Config.QTDSealerBindingActivationEpoch.
+// is unchanged. 0 (default) binds from epoch 0 so verification is fail-closed;
+// a non-zero value schedules the binding. The value must be identical on every
+// node and is configured via node.Config.QTDSealerBindingActivationEpoch.
 var qtdSealerBindingActivationEpoch atomic.Uint64
 
 // SetQTDSealerBindingActivation installs the first epoch at which QTD seal
-// signatures bind the sealer list into the signed message. 0 disables binding.
+// signatures bind the sealer list into the signed message. 0 (default) binds
+// from epoch 0.
 func SetQTDSealerBindingActivation(epoch uint64) {
 	qtdSealerBindingActivationEpoch.Store(epoch)
 }
 
 // QTDSealerBindingActivation returns the configured activation epoch (0 =
-// disabled).
+// bound from epoch 0).
 func QTDSealerBindingActivation() uint64 {
 	return qtdSealerBindingActivationEpoch.Load()
 }
 
 // qtdSealerBindingActive reports whether sealer-list binding applies to epoch.
+// An unset activation (0) is active from epoch 0 so the binding is
+// fail-closed by default.
 func qtdSealerBindingActive(epoch uint64) bool {
 	a := qtdSealerBindingActivationEpoch.Load()
-	return a != 0 && epoch >= a
+	return a == 0 || epoch >= a
 }
 
 // normalizeQTDSealers returns a sorted, de-duplicated copy of sealers.

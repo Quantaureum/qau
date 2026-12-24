@@ -23,10 +23,10 @@ func TestR123_QTDSealerBindingMessage(t *testing.T) {
 	}
 	const chainID, epoch, slot = uint64(1668), uint64(5), uint64(160)
 
-	// Inactive: identical to the legacy canonical message.
+	// Unset activation (0) is fail-closed: binding applies from epoch 0.
 	legacyMsg := qtdSignedMessage(chainID, epoch, slot, bh)
-	if got := qtdSignedMessageFor(chainID, epoch, slot, bh, []int{9}); !bytes.Equal(got, legacyMsg) {
-		t.Fatal("binding disabled: message must equal legacy canonical message")
+	if got := qtdSignedMessageFor(chainID, epoch, slot, bh, []int{9}); bytes.Equal(got, legacyMsg) {
+		t.Fatal("unset activation: message must bind the sealer list")
 	}
 
 	SetQTDSealerBindingActivation(epoch)

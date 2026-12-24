@@ -224,10 +224,10 @@ type Config struct {
 	// activation epoch and forks the chain. See consensus_hardening.go.
 	ConsensusHardeningActivationEpoch uint64 `json:"consensusHardeningActivationEpoch,omitempty"`
 	// R123-GHSA-x52v: first epoch at which QTD seal signatures bind the sealer
-	// list into the signed message. 0 / unset = disabled (legacy message).
-	// MUST be identical on every node of the network — seal verification is
-	// cross-checked, so a divergent value forks finality at the activation
-	// epoch. See consensus/qtd_sealer_binding.go.
+	// list into the signed message. 0 / unset = bound from epoch 0
+	// (fail-closed). MUST be identical on every node of the network — seal
+	// verification is cross-checked, so a divergent value forks finality at
+	// the activation epoch. See consensus/qtd_sealer_binding.go.
 	QTDSealerBindingActivationEpoch uint64 `json:"qtdSealerBindingActivationEpoch,omitempty"`
 	// EpochRewardsCanonicalOrderActivationEpoch is the first epoch whose
 	// epoch-reward census indices are translated through the address-sorted
@@ -411,8 +411,8 @@ type Config struct {
 	EpochRewardsCensusPresenceActivationEpoch uint64 `json:"epochRewardsCensusPresenceActivationEpoch,omitempty"`
 	// R9-GHSA-cgm6-j7c3-fvjc: first epoch at which header finality checkpoint
 	// claims are strictly bounded (past epochs only) and nodes stop adopting
-	// header-supplied finality epochs. 0/unset = legacy behavior. MUST be
-	// identical on every node.
+	// header-supplied finality epochs. 0/unset = active from epoch 0
+	// (fail-closed). MUST be identical on every node.
 	FinalityHeaderEvidenceActivationEpoch uint64 `json:"finalityHeaderEvidenceActivationEpoch,omitempty"`
 	// GHSA-qxc5-mcj7-wpwv: first block height at which QVM transaction-level
 	// SSTORE refund accounting is enforced (refunds settled once for surviving

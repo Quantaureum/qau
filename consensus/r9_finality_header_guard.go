@@ -21,7 +21,8 @@ import "sync/atomic"
 var finalityHeaderEvidenceActivationEpoch atomic.Uint64
 
 // SetFinalityHeaderEvidenceActivation sets the first epoch at which the
-// strict header finality checkpoint rules apply. 0 disables strict mode.
+// strict header finality checkpoint rules apply. 0 (the default) enables
+// strict mode from epoch 0 (fail-closed); a non-zero value schedules it.
 func SetFinalityHeaderEvidenceActivation(epoch uint64) {
 	finalityHeaderEvidenceActivationEpoch.Store(epoch)
 }
@@ -32,10 +33,11 @@ func FinalityHeaderEvidenceActivation() uint64 {
 }
 
 // FinalityHeaderEvidenceActive reports whether strict header finality rules
-// apply to the given epoch.
+// apply to the given epoch. An unset activation (0) is active from epoch 0 so
+// the guard is fail-closed by default.
 func FinalityHeaderEvidenceActive(epoch uint64) bool {
 	a := finalityHeaderEvidenceActivationEpoch.Load()
-	return a != 0 && epoch >= a
+	return a == 0 || epoch >= a
 }
 
 // HeaderFinalityCheckpointsValidForHeader applies the R9 header finality
@@ -44,6 +46,11 @@ func FinalityHeaderEvidenceActive(epoch uint64) bool {
 func HeaderFinalityCheckpointsValidForHeader(justifiedEpoch, finalizedEpoch, headerEpoch, parentEpoch, parentJustifiedEpoch, parentFinalizedEpoch uint64) bool {
 	if !FinalityHeaderEvidenceActive(headerEpoch) {
 		return HeaderFinalityCheckpointsValid(justifiedEpoch, finalizedEpoch, headerEpoch)
+	}
+	// Epoch 0 has no completed predecessor epoch; 0/0 is the only honest
+	// placeholder and carries no finality claim.
+	if headerEpoch == 0 {
+		return justifiedEpoch == 0 && finalizedEpoch == 0
 	}
 	// Checkpoints reference already-completed epochs, never the header's own.
 	if justifiedEpoch >= headerEpoch || finalizedEpoch > justifiedEpoch {

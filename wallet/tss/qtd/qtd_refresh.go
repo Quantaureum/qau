@@ -88,11 +88,20 @@ func GenerateRefreshDeltas(participantID int, allParticipantIDs []int, numS1Poly
 	}, nil
 }
 
+// generateZeroSumDeltas builds per-recipient deltas whose Lagrange-weighted
+// sum over the recipient IDs is zero: sum_i lambda_i * delta_i = 0 mod Q.
+// In Shamir t-of-n mode the group secret is reconstructed as sum_i lambda_i *
+// s_i, so only a Lagrange-weighted zero-sharing preserves the secret.
 func generateZeroSumDeltas(deltas map[int]PolyVec, ids []int, numPolys int) error {
 	n := len(ids)
 	if n == 0 {
 		return ErrInvalidConfig
 	}
+	coeffs := make([]int64, n)
+	for i, id := range ids {
+		coeffs[i] = lagrangeCoeff(id, ids)
+	}
+	lastInv := modInverse(coeffs[n-1], Q)
 
 	for p := 0; p < numPolys; p++ {
 		for c := 0; c < N; c++ {
@@ -104,9 +113,9 @@ func generateZeroSumDeltas(deltas map[int]PolyVec, ids []int, numPolys int) erro
 				}
 				val := int64(binary.LittleEndian.Uint32(buf[:])) % Q
 				deltas[ids[i]][p][c] = int32(val)
-				sum = (sum + val) % Q
+				sum = (sum + val*coeffs[i]) % Q
 			}
-			lastVal := (Q - sum) % Q
+			lastVal := ((Q - sum) % Q * lastInv) % Q
 			deltas[ids[n-1]][p][c] = int32(lastVal)
 		}
 	}
@@ -155,15 +164,20 @@ func ApplyRefreshDeltas(shares []*QTDShare, allDeltas []*RefreshDeltas) ([]*QTDS
 		}
 	}
 
-	// AUDIT (2026) TSS-FIX: Verify that each sender's refresh
-	// deltas sum to zero across all recipients. In proactive secret sharing,
-	// each participant generates random deltas for all other participants
-	// such that their sum is zero — this preserves the group secret while
-	// randomizing individual shares. Without this check, a malicious
-	// participant could submit non-zero-sum deltas, silently shifting the
-	// group key and causing all future signatures to fail (liveness/DoS).
-	// The invariant: for each sender d, sum of d.S1Deltas[*] = 0, etc.
+	// R06-QAU-B FIX: Verify that each sender's refresh deltas form a
+	// Lagrange-weighted zero-sharing. QTD uses Shamir t-of-n shares whose
+	// group secret is sum_i lambda_i * s_i, so a plain zero-sum delta map can
+	// still shift the secret by sum_i lambda_i * delta_i. Enforce the weighted
+	// invariant for S1, S2 and T0 before any share is modified.
 	for _, d := range allDeltas {
+		recipientIDs := make([]int, 0, len(d.S1Deltas))
+		for pid := range d.S1Deltas {
+			recipientIDs = append(recipientIDs, pid)
+		}
+		coeffs := make(map[int]int64, len(recipientIDs))
+		for _, pid := range recipientIDs {
+			coeffs[pid] = lagrangeCoeff(pid, recipientIDs)
+		}
 		var s1Sum, s2Sum, t0Sum PolyVec
 		first := true
 		for pid, s1Delta := range d.S1Deltas {
@@ -175,19 +189,23 @@ func ApplyRefreshDeltas(shares []*QTDShare, allDeltas []*RefreshDeltas) ([]*QTDS
 			if !ok {
 				return nil, fmt.Errorf("%w: sender %d: missing t0 delta for recipient %d", ErrRefreshFailed, d.ParticipantID, pid)
 			}
+			lambda := coeffs[pid]
+			wS1 := VecScalarMul(s1Delta, lambda)
+			wS2 := VecScalarMul(s2Delta, lambda)
+			wT0 := VecScalarMul(t0Delta, lambda)
 			if first {
-				s1Sum = s1Delta
-				s2Sum = s2Delta
-				t0Sum = t0Delta
+				s1Sum = wS1
+				s2Sum = wS2
+				t0Sum = wT0
 				first = false
 			} else {
-				s1Sum = VecAdd(s1Sum, s1Delta)
-				s2Sum = VecAdd(s2Sum, s2Delta)
-				t0Sum = VecAdd(t0Sum, t0Delta)
+				s1Sum = VecAdd(s1Sum, wS1)
+				s2Sum = VecAdd(s2Sum, wS2)
+				t0Sum = VecAdd(t0Sum, wT0)
 			}
 		}
 		if !isPolyVecZero(s1Sum) || !isPolyVecZero(s2Sum) || !isPolyVecZero(t0Sum) {
-			return nil, fmt.Errorf("%w: sender %d's delta sum is non-zero — group key would be corrupted", ErrRefreshFailed, d.ParticipantID)
+			return nil, fmt.Errorf("%w: sender %d's Lagrange-weighted delta sum is non-zero — group key would be corrupted", ErrRefreshFailed, d.ParticipantID)
 		}
 	}
 
@@ -332,55 +350,25 @@ func VerifySecretPreservation(oldShares, newShares []*QTDShare) error {
 		return fmt.Errorf("%w: share count mismatch", ErrRefreshFailed)
 	}
 
-	oldS1Sum := make(PolyVec, Dilithium3L)
-	newS1Sum := make(PolyVec, Dilithium3L)
-	oldS2Sum := make(PolyVec, Dilithium3K)
-	newS2Sum := make(PolyVec, Dilithium3K)
-	oldT0Sum := make(PolyVec, Dilithium3K)
-	newT0Sum := make(PolyVec, Dilithium3K)
-
-	for i := range oldShares {
-		// FIX: Check all VecFromBytes errors instead of ignoring them.
-		oldS1, err := VecFromBytes(oldShares[i].S1ShareBytes, Dilithium3L)
-		if err != nil {
-			return fmt.Errorf("%w: old s1 deserialize failed: %w", ErrRefreshFailed, err)
-		}
-		newS1, err := VecFromBytes(newShares[i].S1ShareBytes, Dilithium3L)
-		if err != nil {
-			return fmt.Errorf("%w: new s1 deserialize failed: %w", ErrRefreshFailed, err)
-		}
-		oldS2, err := VecFromBytes(oldShares[i].S2ShareBytes, Dilithium3K)
-		if err != nil {
-			return fmt.Errorf("%w: old s2 deserialize failed: %w", ErrRefreshFailed, err)
-		}
-		newS2, err := VecFromBytes(newShares[i].S2ShareBytes, Dilithium3K)
-		if err != nil {
-			return fmt.Errorf("%w: new s2 deserialize failed: %w", ErrRefreshFailed, err)
-		}
-		oldT0, err := VecFromBytes(oldShares[i].T0ShareBytes, Dilithium3K)
-		if err != nil {
-			return fmt.Errorf("%w: old t0 deserialize failed: %w", ErrRefreshFailed, err)
-		}
-		newT0, err := VecFromBytes(newShares[i].T0ShareBytes, Dilithium3K)
-		if err != nil {
-			return fmt.Errorf("%w: new t0 deserialize failed: %w", ErrRefreshFailed, err)
-		}
-
-		oldS1Sum = VecAdd(oldS1Sum, oldS1)
-		newS1Sum = VecAdd(newS1Sum, newS1)
-		oldS2Sum = VecAdd(oldS2Sum, oldS2)
-		newS2Sum = VecAdd(newS2Sum, newS2)
-		oldT0Sum = VecAdd(oldT0Sum, oldT0)
-		newT0Sum = VecAdd(newT0Sum, newT0)
+	// R06-QAU-B FIX: compare the Lagrange-interpolated group secret rather
+	// than the plain share sum; Shamir shares reconstruct the secret via
+	// Lagrange coefficients, so a plain-sum comparison misses secret drift.
+	oldS1, oldS2, oldT0, err := shamirSecretAtZero(oldShares)
+	if err != nil {
+		return fmt.Errorf("%w: old secret reconstruction failed: %w", ErrRefreshFailed, err)
+	}
+	newS1, newS2, newT0, err := shamirSecretAtZero(newShares)
+	if err != nil {
+		return fmt.Errorf("%w: new secret reconstruction failed: %w", ErrRefreshFailed, err)
 	}
 
-	if VecNormInf(VecAdd(oldS1Sum, VecScalarMul(newS1Sum, -1))) != 0 {
+	if !polyVecEqual(oldS1, newS1) {
 		return fmt.Errorf("%w: s1 secret not preserved after refresh", ErrRefreshFailed)
 	}
-	if VecNormInf(VecAdd(oldS2Sum, VecScalarMul(newS2Sum, -1))) != 0 {
+	if !polyVecEqual(oldS2, newS2) {
 		return fmt.Errorf("%w: s2 secret not preserved after refresh", ErrRefreshFailed)
 	}
-	if VecNormInf(VecAdd(oldT0Sum, VecScalarMul(newT0Sum, -1))) != 0 {
+	if !polyVecEqual(oldT0, newT0) {
 		return fmt.Errorf("%w: t0 secret not preserved after refresh", ErrRefreshFailed)
 	}
 

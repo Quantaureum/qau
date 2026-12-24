@@ -18,19 +18,22 @@ func TestRefreshDeltas_ZeroSum(t *testing.T) {
 	t0Sum := make(PolyVec, Dilithium3K)
 
 	for _, id := range ids {
-		s1Sum = VecAdd(s1Sum, deltas.S1Deltas[id])
-		s2Sum = VecAdd(s2Sum, deltas.S2Deltas[id])
-		t0Sum = VecAdd(t0Sum, deltas.T0Deltas[id])
+		// Shamir shares reconstruct the secret with Lagrange coefficients, so
+		// the zero-sharing invariant is sum_i lambda_i * delta_i = 0.
+		lambda := lagrangeCoeff(id, ids)
+		s1Sum = VecAdd(s1Sum, VecScalarMul(deltas.S1Deltas[id], lambda))
+		s2Sum = VecAdd(s2Sum, VecScalarMul(deltas.S2Deltas[id], lambda))
+		t0Sum = VecAdd(t0Sum, VecScalarMul(deltas.T0Deltas[id], lambda))
 	}
 
 	if VecNormInf(s1Sum) != 0 {
-		t.Fatalf("s1 deltas do not sum to zero: norm=%d", VecNormInf(s1Sum))
+		t.Fatalf("s1 Lagrange-weighted deltas do not sum to zero: norm=%d", VecNormInf(s1Sum))
 	}
 	if VecNormInf(s2Sum) != 0 {
-		t.Fatalf("s2 deltas do not sum to zero: norm=%d", VecNormInf(s2Sum))
+		t.Fatalf("s2 Lagrange-weighted deltas do not sum to zero: norm=%d", VecNormInf(s2Sum))
 	}
 	if VecNormInf(t0Sum) != 0 {
-		t.Fatalf("t0 deltas do not sum to zero: norm=%d", VecNormInf(t0Sum))
+		t.Fatalf("t0 Lagrange-weighted deltas do not sum to zero: norm=%d", VecNormInf(t0Sum))
 	}
 }
 
@@ -68,20 +71,21 @@ func TestRefreshDeltas_AllParticipants(t *testing.T) {
 
 	for _, d := range allDeltas {
 		for _, id := range ids {
-			totalS1Delta = VecAdd(totalS1Delta, d.S1Deltas[id])
-			totalS2Delta = VecAdd(totalS2Delta, d.S2Deltas[id])
-			totalT0Delta = VecAdd(totalT0Delta, d.T0Deltas[id])
+			lambda := lagrangeCoeff(id, ids)
+			totalS1Delta = VecAdd(totalS1Delta, VecScalarMul(d.S1Deltas[id], lambda))
+			totalS2Delta = VecAdd(totalS2Delta, VecScalarMul(d.S2Deltas[id], lambda))
+			totalT0Delta = VecAdd(totalT0Delta, VecScalarMul(d.T0Deltas[id], lambda))
 		}
 	}
 
 	if VecNormInf(totalS1Delta) != 0 {
-		t.Fatalf("total s1 deltas across all participants do not sum to zero: norm=%d", VecNormInf(totalS1Delta))
+		t.Fatalf("total Lagrange-weighted s1 deltas across all participants do not sum to zero: norm=%d", VecNormInf(totalS1Delta))
 	}
 	if VecNormInf(totalS2Delta) != 0 {
-		t.Fatalf("total s2 deltas across all participants do not sum to zero: norm=%d", VecNormInf(totalS2Delta))
+		t.Fatalf("total Lagrange-weighted s2 deltas across all participants do not sum to zero: norm=%d", VecNormInf(totalS2Delta))
 	}
 	if VecNormInf(totalT0Delta) != 0 {
-		t.Fatalf("total t0 deltas across all participants do not sum to zero: norm=%d", VecNormInf(totalT0Delta))
+		t.Fatalf("total Lagrange-weighted t0 deltas across all participants do not sum to zero: norm=%d", VecNormInf(totalT0Delta))
 	}
 }
 
