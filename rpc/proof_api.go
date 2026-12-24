@@ -130,8 +130,20 @@ func (api *ProofAPI) GetProof(address string, storageKeys []string, blockNum str
 	// proof and silently turn Unverified=false against a synthetic tree.
 	// The fallback surfaces StateRoot + Unverified=true so light clients
 	// / bridges still see the canonical root but are explicitly warned.
+	// AUDIT (fresh-2026-12-16 run-10): ProveAccount proves against the live
+	// StateDB and takes no block height, so a non-nil proof is only bound to
+	// the requested block's StateRoot when that root resolves and equals the
+	// live state root the proof was produced against. Any other case must
+	// report Unverified=true rather than claiming a state-root binding the
+	// proof does not have.
+	liveRoot := api.stateReader.StateRoot()
+	expectedRoot := ""
+	if liveRoot != (types.Hash{}) {
+		expectedRoot = "0x" + hex.EncodeToString(liveRoot[:])
+	}
 	verifiedProof, _ := api.stateReader.ProveAccount(addr)
-	proofStrings, unverified := serializeVerkleProof(verifiedProof), verifiedProof == nil
+	proofStrings := serializeVerkleProof(verifiedProof)
+	unverified := verifiedProof == nil || stateRoot == "" || stateRoot != expectedRoot
 
 	accountProof := proofStrings
 	if unverified {
