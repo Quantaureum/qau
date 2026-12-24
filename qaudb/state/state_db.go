@@ -1262,6 +1262,19 @@ var rebuildTrieFlushInterval = 50_000
 // Caller must hold s.mu (RecoverConsistency and the public
 // RebuildTrieFromAccounts wrapper are the only intended callers).
 func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
+	count, newTrie, root, err := s.buildTrieFromAccountsLocked()
+	if err != nil {
+		return count, types.Hash{}, err
+	}
+	// Replace the stale Verkle tree with the rebuilt one.
+	s.stateTrie = newTrie
+	return count, root, nil
+}
+
+// buildTrieFromAccountsLocked builds a fresh Verkle tree from the durable
+// account keys without installing it, returning the account count, the tree
+// and its root. Caller must hold s.mu.
+func (s *StateDB) buildTrieFromAccountsLocked() (int, *trie.VerkleTree, types.Hash, error) {
 	// Create a fresh Verkle tree with the same persistent DB. The tree will
 	// load its own nodes from BoltDB via loadFromDB(), but we overwrite them
 	// by re-inserting all accounts from the authoritative BoltDB state.
@@ -1287,12 +1300,12 @@ func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
 		// fail-closed error into a startup crash. Recovery must never
 		// panic on corrupt data; reject the malformed key explicitly.
 		if len(addr) != types.AddressLength {
-			return count, types.Hash{}, fmt.Errorf("malformed account key (address length %d, want %d) — BoltDB data may be corrupted ()", len(addr), types.AddressLength)
+			return count, newTrie, types.Hash{}, fmt.Errorf("malformed account key (address length %d, want %d) — BoltDB data may be corrupted ()", len(addr), types.AddressLength)
 		}
 
 		value := iter.Value()
 		if err := newTrie.Put(addr, value); err != nil {
-			return count, types.Hash{}, fmt.Errorf("failed to rebuild Verkle tree for account %x: %w", addr[:8], err)
+			return count, newTrie, types.Hash{}, fmt.Errorf("failed to rebuild Verkle tree for account %x: %w", addr[:8], err)
 		}
 		count++
 		if count%rebuildTrieFlushInterval == 0 {
@@ -1301,26 +1314,24 @@ func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
 			// current root, which is only safe once nothing staged is
 			// cache-only (TrimNodeCache contract).
 			if err := newTrie.Flush(); err != nil {
-				return count, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree at account %d: %w", count, err)
+				return count, newTrie, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree at account %d: %w", count, err)
 			}
 			newTrie.TrimNodeCache()
 		}
 	}
 	if err := iter.Error(); err != nil {
-		return count, types.Hash{}, fmt.Errorf("iterator error: %w", err)
+		return count, newTrie, types.Hash{}, fmt.Errorf("iterator error: %w", err)
 	}
 
 	// Final flush makes the tail of the rebuild durable; the final trim
 	// drops the staged tail versions so the boot memory peak stays bounded
 	// regardless of where the interval boundary fell.
 	if err := newTrie.Flush(); err != nil {
-		return count, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree (final): %w", err)
+		return count, newTrie, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree (final): %w", err)
 	}
 	newTrie.TrimNodeCache()
 
-	// Replace the stale Verkle tree with the rebuilt one.
-	s.stateTrie = newTrie
-	return count, s.rootLocked(), nil
+	return count, newTrie, newTrie.Root(), nil
 }
 
 // RebuildTrieFromAccounts rebuilds the in-memory Verkle tree from the durable
@@ -1334,8 +1345,8 @@ func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
 // root — the snap pivot marker's state root — before resuming from it.
 //
 // Unlike RecoverConsistency this is not gated on the commit-pending marker and
-// performs no verification of its own: it never mutates durable keys, it only
-// rebuilds the in-memory tree from what is already on disk.
+// performs no verification of its own: it only rebuilds the in-memory tree
+// from what is already on disk.
 func (s *StateDB) RebuildTrieFromAccounts() (types.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1349,6 +1360,35 @@ func (s *StateDB) RebuildTrieFromAccounts() (types.Hash, error) {
 		return types.Hash{}, nil
 	}
 	_, root, err := s.rebuildTrieFromAccountsLocked()
+	return root, err
+}
+
+// RebuildTrieFromAccountsVerified rebuilds the in-memory Verkle tree from the
+// durable account keys and installs it as the live tree ONLY when its root
+// equals expectedRoot. A rebuilt tree that does not reproduce expectedRoot is
+// evidence the durable account set is not the expected state: the previous
+// live tree stays installed and the vnode versions the rejected rebuild
+// flushed into the persistent DB are pruned, so a failed verification cannot
+// leave a trie built from rejected accounts (e.g. peer-supplied snap records)
+// running as the node's state.
+func (s *StateDB) RebuildTrieFromAccountsVerified(expectedRoot types.Hash) (types.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.lockDurableGate()()
+
+	if s.db == nil {
+		return types.Hash{}, nil
+	}
+	_, newTrie, root, err := s.buildTrieFromAccountsLocked()
+	if err == nil && root == expectedRoot {
+		s.stateTrie = newTrie
+		return root, nil
+	}
+	// Rejected rebuild: keep the previous live tree and drop every vnode the
+	// rebuild flushed that is unreachable from it.
+	if s.stateTrie != nil {
+		s.stateTrie.PruneOrphans()
+	}
 	return root, err
 }
 

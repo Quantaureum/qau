@@ -892,7 +892,7 @@ func (s *Syncer) reconcileSnapPivotMarkerLocked() {
 	if s.stateDB != nil {
 		if s.stateDB.LastCommittedHeight() >= markerH {
 			covered = true
-		} else if root, err := s.stateDB.RebuildTrieFromAccounts(); err == nil && root == markerRoot {
+		} else if root, err := s.stateDB.RebuildTrieFromAccountsVerified(markerRoot); err == nil && root == markerRoot {
 			covered = true
 		}
 	}
@@ -5218,14 +5218,14 @@ func (s *Syncer) completeSnapSync() {
 		// keys and never updates the in-memory trie, so the old comparison
 		// was vacuously true for any header whose StateRoot equalled the
 		// stale pre-snap root.
+		expectedRoot := s.snapTargetHeader.StateRoot
 		computedRoot := types.Hash{}
 		var rebuildErr error
 		if s.stateDB != nil {
-			computedRoot, rebuildErr = s.stateDB.RebuildTrieFromAccounts()
+			computedRoot, rebuildErr = s.stateDB.RebuildTrieFromAccountsVerified(expectedRoot)
 		} else {
 			rebuildErr = fmt.Errorf("stateDB is nil")
 		}
-		expectedRoot := s.snapTargetHeader.StateRoot
 		if rebuildErr != nil || computedRoot != expectedRoot {
 			syncLog.Error("Snap sync: STATE ROOT MISMATCH after import! computed=%x expected=%x err=%v — snap sync data may be from a malicious or corrupted peer",
 				computedRoot[:8], expectedRoot[:8], rebuildErr)
