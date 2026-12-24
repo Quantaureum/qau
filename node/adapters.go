@@ -1063,6 +1063,19 @@ func (a *chainInfoAdapter) ChainID() uint64 {
 	return a.node.chainID
 }
 
+// LatestBlockTimestamp returns the timestamp of the latest committed block.
+// Used by RPC-side precompile calls for expiry checks instead of wall-clock
+// time (AUDIT run-09).
+func (a *chainInfoAdapter) LatestBlockTimestamp() uint64 {
+	if a.node == nil || a.node.blockStore == nil {
+		return 0
+	}
+	if blk, err := a.node.blockStore.GetLatestBlock(); err == nil && blk != nil && blk.Header != nil && blk.Header.Timestamp > 0 {
+		return uint64(blk.Header.Timestamp)
+	}
+	return 0
+}
+
 func (a *chainInfoAdapter) NetworkID() uint64 {
 	if a.node.genesis != nil {
 		return a.node.genesis.NetworkID

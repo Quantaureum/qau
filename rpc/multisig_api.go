@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quantaureum/qau/crypto"
@@ -29,28 +30,114 @@ type ChainStateDB interface {
 	AddBalance(addr types.Address, amount *big.Int) error
 }
 
-type chainStateDBAdapter struct {
-	db ChainStateDB
+// multisigShadowState is a write-isolating overlay for the RPC-side V2
+// multisig precompile. Reads fall through to the chain state, but every write
+// (storage slots and balance transfers) stays in this overlay and never reaches
+// the live consensus StateDB. AUDIT run-09: the RPC bridge previously wrapped
+// the live StateDB directly, so admin RPC calls mutated consensus state outside
+// any transaction or block context.
+type multisigShadowState struct {
+	base ChainStateDB
+
+	mu       sync.Mutex
+	state    map[types.Address]map[types.Hash]types.Hash
+	balances map[types.Address]*big.Int
 }
 
-func (a *chainStateDBAdapter) GetState(addr types.Address, key types.Hash) types.Hash {
-	return a.db.GetState(addr, key)
+func newMultisigShadowState(base ChainStateDB) *multisigShadowState {
+	return &multisigShadowState{
+		base:     base,
+		state:    make(map[types.Address]map[types.Hash]types.Hash),
+		balances: make(map[types.Address]*big.Int),
+	}
 }
 
-func (a *chainStateDBAdapter) SetState(addr types.Address, key, value types.Hash) {
-	a.db.SetState(addr, key, value)
+func (s *multisigShadowState) GetState(addr types.Address, key types.Hash) types.Hash {
+	s.mu.Lock()
+	if slots, ok := s.state[addr]; ok {
+		if v, ok := slots[key]; ok {
+			s.mu.Unlock()
+			return v
+		}
+	}
+	s.mu.Unlock()
+	if s.base == nil {
+		return types.Hash{}
+	}
+	return s.base.GetState(addr, key)
 }
 
-func (a *chainStateDBAdapter) GetBalance(addr types.Address) *big.Int {
-	return a.db.GetBalance(addr)
+func (s *multisigShadowState) SetState(addr types.Address, key, value types.Hash) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slots, ok := s.state[addr]
+	if !ok {
+		slots = make(map[types.Hash]types.Hash)
+		s.state[addr] = slots
+	}
+	slots[key] = value
 }
 
-func (a *chainStateDBAdapter) SubBalance(addr types.Address, amount *big.Int) error {
-	return a.db.SubBalance(addr, amount)
+func (s *multisigShadowState) GetBalance(addr types.Address) *big.Int {
+	s.mu.Lock()
+	if bal, ok := s.balances[addr]; ok {
+		s.mu.Unlock()
+		return new(big.Int).Set(bal)
+	}
+	s.mu.Unlock()
+	if s.base == nil {
+		return big.NewInt(0)
+	}
+	bal := s.base.GetBalance(addr)
+	if bal == nil {
+		return big.NewInt(0)
+	}
+	return new(big.Int).Set(bal)
 }
 
-func (a *chainStateDBAdapter) AddBalance(addr types.Address, amount *big.Int) error {
-	return a.db.AddBalance(addr, amount)
+func (s *multisigShadowState) SubBalance(addr types.Address, amount *big.Int) error {
+	if amount == nil || amount.Sign() <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.balances[addr]
+	if !ok {
+		if s.base != nil {
+			if baseBal := s.base.GetBalance(addr); baseBal != nil {
+				current = new(big.Int).Set(baseBal)
+			}
+		}
+		if current == nil {
+			current = big.NewInt(0)
+		}
+	}
+	if current.Cmp(amount) < 0 {
+		return fmt.Errorf("multisig: insufficient balance for SubBalance: have %s, need %s", current.String(), amount.String())
+	}
+	s.balances[addr] = new(big.Int).Sub(current, amount)
+	return nil
+}
+
+func (s *multisigShadowState) AddBalance(addr types.Address, amount *big.Int) error {
+	if amount == nil || amount.Sign() <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.balances[addr]
+	if !ok {
+		if s.base != nil {
+			if baseBal := s.base.GetBalance(addr); baseBal != nil {
+				current = new(big.Int).Set(baseBal)
+			}
+		}
+		if current == nil {
+			current = big.NewInt(0)
+		}
+	}
+	s.balances[addr] = new(big.Int).Add(current, amount)
+	return nil
 }
 
 type MultisigAPI struct {
@@ -73,6 +160,10 @@ type MultisigAPI struct {
 	// wallets (via different salts), they must pass the explicit walletAddr
 	// in `from`. Production code SHOULD always pass walletAddr.
 	callerToWallet map[types.Address]types.Address
+	// blockTimeProvider returns the current consensus block timestamp for
+	// precompile expiry checks. AUDIT run-09: replacing the previous wall-clock
+	// time.Now() injection keeps expiry evaluation tied to the chain clock.
+	blockTimeProvider func() uint64
 }
 
 // SetChainInfo wires the chain information provider into the MultisigAPI.
@@ -87,6 +178,25 @@ func (api *MultisigAPI) SetChainInfo(ci ChainInfo) {
 	if api.multisigContract != nil {
 		api.multisigContract.chainInfo = ci
 	}
+}
+
+// SetBlockTimeProvider wires the chain-clock timestamp source used by the
+// RPC-side precompile calls (expiry checks).
+func (api *MultisigAPI) SetBlockTimeProvider(fn func() uint64) {
+	api.blockTimeProvider = fn
+}
+
+// blockTime returns the consensus block timestamp for precompile expiry checks.
+// Order: explicit provider, then a ChainInfo that exposes LatestBlockTimestamp,
+// else zero (precompile treats a zero clock as non-expired).
+func (api *MultisigAPI) blockTime() uint64 {
+	if api.blockTimeProvider != nil {
+		return api.blockTimeProvider()
+	}
+	if p, ok := api.chainInfo.(interface{ LatestBlockTimestamp() uint64 }); ok {
+		return p.LatestBlockTimestamp()
+	}
+	return 0
 }
 
 // multisigPrecompiledBridge routes the RPC layer's mutating multisig calls
@@ -167,7 +277,7 @@ func NewMultisigAPI(store *multisig.MultisigStateStore, sr StateReader, chainSta
 			// (the Server has not attached it yet at NewMultisigAPI
 			// time). The bridge stores the chainInfo pointer and reads
 			// the live chain ID on every Call.
-			api.multisigContract = NewMultisigPrecompiledBridge(contract, nil, &chainStateDBAdapter{db: chainStateDB})
+			api.multisigContract = NewMultisigPrecompiledBridge(contract, nil, newMultisigShadowState(chainStateDB))
 		}
 	}
 
@@ -843,7 +953,7 @@ func (api *MultisigAPI) RegisterWallet(ctx context.Context, params json.RawMessa
 	// so RPC queries keep working even if the precompile pathway errors.
 	if api.multisigContract != nil {
 		input := buildRegisterWalletInputV2(uint32(req.Threshold), salt, signerAddrs)
-		if _, err := api.multisigContract.Call(addr, uint64(time.Now().Unix()), input); err != nil {
+		if _, err := api.multisigContract.Call(addr, api.blockTime(), input); err != nil {
 			slog.Warn("on-chain V2 register failed", "error", err, "walletAddr", walletAddr.String(), "caller", addr.String())
 		}
 	}
@@ -1115,7 +1225,7 @@ func (api *MultisigAPI) CreateProposal(ctx context.Context, params json.RawMessa
 		// local store and on-chain precompile agree on the proposal key for
 		// approve/execute.
 		input := buildCreateProposalInputV2(walletAddr, toAddr, value, nonce, uint64(expiresAt), nil)
-		if output, err := api.multisigContract.Call(callerAddr, uint64(time.Now().Unix()), input); err != nil {
+		if output, err := api.multisigContract.Call(callerAddr, api.blockTime(), input); err != nil {
 			slog.Warn("on-chain V2 create proposal failed", "error", err)
 		} else if len(output) >= 32 {
 			slog.Info("on-chain V2 proposal created", "hash", fmt.Sprintf("0x%x", output[:32]))
@@ -1351,7 +1461,7 @@ func (api *MultisigAPI) ApproveProposal(ctx context.Context, params json.RawMess
 		// proposalHash, signature); the signed message is the canonical
 		// ComputeMultisigV2ProposalHash output.
 		input := buildApproveProposalInputV2(proposalHash, signerPubKey, signature)
-		if _, err := api.multisigContract.Call(signerAddr, uint64(time.Now().Unix()), input); err != nil {
+		if _, err := api.multisigContract.Call(signerAddr, api.blockTime(), input); err != nil {
 			slog.Warn("on-chain V2 approve failed", "error", err)
 		}
 	}
@@ -1490,11 +1600,11 @@ func (api *MultisigAPI) executeProposalViaPrecompile(proposal *multisig.Proposal
 	if api.multisigContract == nil {
 		return fmt.Errorf("multisig V2 precompile not wired (chainStateDB nil at NewMultisigAPI) — refusing RPC-local balance mutation (R31-HIGH-2 fail-closed)")
 	}
-	input := buildExecuteProposalInputV2(proposalHash)
-	if _, err := api.multisigContract.Call(caller, uint64(time.Now().Unix()), input); err != nil {
-		return fmt.Errorf("V2 (0x67) executeProposal: %w", err)
-	}
-	return nil
+	// AUDIT run-09: execution moves balances and is consensus state, so the
+	// RPC layer cannot apply it directly against the node's live StateDB outside
+	// a transaction/block. Fail closed and require an on-chain transaction to
+	// the 0x67 precompile; the admin RPC only manages the local proposal store.
+	return fmt.Errorf("multisig execution must be submitted as an on-chain transaction to the 0x67 precompile (RPC cannot mutate consensus state outside a block; proposal %s remains approved)", proposalHash.String())
 }
 
 func (api *MultisigAPI) ExecuteProposal(ctx context.Context, params json.RawMessage) (any, *Error) {
