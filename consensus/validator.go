@@ -185,6 +185,16 @@ func (q *QPOS) ProcessAttestation(att *Attestation) error {
 		return ErrNotInCommittee
 	}
 
+	// RUN-03 B3: refuse committee admission while the epoch's seed is still
+	// on the cold-start fallback (epoch-2 VRF accumulator missing). Once the
+	// canonical accumulator lands the committee is derived from a different
+	// seed, so an attestation admitted against the fallback committee would
+	// inflate finality weight with a non-committee validator.
+	if q.committeeSeedColdLocked(attSlotEpoch) {
+		return fmt.Errorf("%w: epoch %d awaits VRF accumulator for epoch %d",
+			ErrCommitteeSeedCold, attSlotEpoch, attSlotEpoch-2)
+	}
+
 	// SLASHING CHECK 1: Double Vote Detection
 	if err := q.checkDoubleVote(att); err != nil {
 		return err

@@ -65,6 +65,12 @@ func (q *QPOS) tryUpdateFinality() {
 	}
 
 	prevEpoch := currentEpoch - 1
+	// RUN-03 B3: fail closed while the epoch's committee seed is still the
+	// cold-start fallback — attestations admitted under a fallback committee
+	// must never advance the justified/finalized ratchet.
+	if q.committeeSeedColdLocked(prevEpoch) {
+		return
+	}
 	prevEpochStartSlot := EpochStartSlot(prevEpoch)
 	prevEpochEndSlot := prevEpochStartSlot + SlotsPerEpoch - 1
 
@@ -124,6 +130,22 @@ func (q *QPOS) tryUpdateFinality() {
 		// non-boundary slots' attestations — permanently stalling finality
 		// after the first epoch boundary is recorded.
 		canonicalSlotRoot, slotRootKnown := q.slotBlockRoots[slot]
+
+		// RUN-03 B3: re-validate committee eligibility at counting time.
+		// Admission stored the attestation against the committee derived at
+		// admission time; if the epoch's seed has since been corrected (or
+		// an attestation was seeded directly), a validator outside the
+		// current committee for this slot must not contribute weight.
+		requireCommittee := q.validators.ValidatorCount() > int(SlotsPerEpoch)
+		var committeeAddrs map[types.Address]struct{}
+		if requireCommittee {
+			if committee, err := q.getCommitteeForSlotLocked(slot); err == nil {
+				committeeAddrs = make(map[types.Address]struct{}, len(committee))
+				for _, v := range committee {
+					committeeAddrs[v.Address] = struct{}{}
+				}
+			}
+		}
 
 		for _, att := range q.attestations[slot] {
 			// audit-fix LOW: only count attestations targeting the previous
@@ -255,6 +277,11 @@ func (q *QPOS) tryUpdateFinality() {
 			}
 			if !validators[att.ValidatorIndex].Active {
 				continue
+			}
+			if requireCommittee {
+				if _, ok := committeeAddrs[validators[att.ValidatorIndex].Address]; !ok {
+					continue
+				}
 			}
 			if !attestedValidators[att.ValidatorIndex] {
 				attestedValidators[att.ValidatorIndex] = true

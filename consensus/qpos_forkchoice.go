@@ -761,6 +761,18 @@ func (q *QPOS) AccumulateVRFOutput(epoch uint64, vrfOutput types.Hash) {
 	}
 }
 
+// invalidateDependentEpochStateLocked drops derived state for the epochs
+// whose seed mixes srcEpoch's accumulator: shuffle and committee caches plus
+// stored attestations that may have been admitted under the cold-start
+// fallback seed. Caller must hold q.mu (write lock).
+func (q *QPOS) invalidateDependentEpochStateLocked(srcEpoch uint64) {
+	for _, e := range []uint64{srcEpoch + 1, srcEpoch + 2} {
+		delete(q.shuffleCache, e)
+		q.purgeEpochCommitteeCacheLocked(e)
+		q.purgeEpochAttestationsLocked(e)
+	}
+}
+
 // SetEpochVRFAccumulator is the R54-ACC (2026-08-07) replacement for the
 // incremental-XOR accumulation path. It records the per-epoch VRF accumulator
 // for epoch directly from the ON-CHAIN value carried in a canonical block
@@ -796,8 +808,7 @@ func (q *QPOS) SetEpochVRFAccumulator(epoch uint64, accOnChain types.Hash) {
 	// SECURITY (R4-CORE-01): Invalidate the shuffle cache for epochs that
 	// depend on this epoch's VRF accumulator (same policy as
 	// AccumulateVRFOutput / CONS-R13-M03).
-	delete(q.shuffleCache, epoch+1)
-	delete(q.shuffleCache, epoch+2)
+	q.invalidateDependentEpochStateLocked(epoch)
 
 	// VDF seed hardening (stage-2): the cache is keyed by (srcEpoch, acc),
 	// so a reorg that changes the accumulator for this epoch leaves a stale
@@ -878,8 +889,7 @@ func (q *QPOS) ClearEpochVRFAccumulatorsFrom(fromEpoch uint64) {
 			delete(q.epochVRFAccumulator, e)
 			// Invalidate shuffle caches that depend on this epoch's
 			// accumulator (same policy as SetEpochVRFAccumulator).
-			delete(q.shuffleCache, e+1)
-			delete(q.shuffleCache, e+2)
+			q.invalidateDependentEpochStateLocked(e)
 			// QR-21: release stand-down pins derived from the removed
 			// accumulator state (same dependent-epoch policy as the cache
 			// invalidation above); persistent VDF failures re-pin on the
@@ -939,8 +949,7 @@ func (q *QPOS) SetAllEpochVRFAccumulators(accs map[uint64]types.Hash) {
 		q.epochVRFAccumulator[e] = acc
 		// Invalidate shuffle caches that depend on this epoch's accumulator
 		// (same policy as SetEpochVRFAccumulator).
-		delete(q.shuffleCache, e+1)
-		delete(q.shuffleCache, e+2)
+		q.invalidateDependentEpochStateLocked(e)
 		delete(q.coldStartEpochs, e+1)
 		delete(q.coldStartEpochs, e+2)
 		// QR-21: release stand-down pins derived from the pre-store

@@ -471,6 +471,10 @@ func (e *RollupEngine) RestoreState() error {
 	//     (stale meta from a non-atomic crash window).
 	// When states == nil AND batches == nil, the engine starts fresh
 	// (legitimate genesis / first run).
+	if states == nil && (len(batches) > 0 || nextIndex > 0 || lastRoot != (types.Hash{})) {
+		return fmt.Errorf("P1-ROLLUP-03: inconsistent persisted state — state snapshot is missing but %d persisted batches / meta nextIndex=%d exist (a missing-snapshot restart would resume from an empty L2 state and silently wipe balances); refusing to start (fail-closed)",
+			len(batches), nextIndex)
+	}
 	if states != nil && len(batches) == 0 && nextIndex > 0 {
 		return fmt.Errorf("P1-ROLLUP-03: inconsistent persisted state — state snapshot has %d accounts but LoadAllBatches returned 0 batches while meta claims nextIndex=%d (half-restored state would permanently fail on next ProcessBatch); refusing to start (fail-closed)",
 			len(states), nextIndex)

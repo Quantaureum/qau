@@ -157,6 +157,7 @@ var (
 	ErrInvalidAttestation   = errors.New("invalid attestation")
 	ErrDuplicateAttestation = errors.New("duplicate attestation")
 	ErrNotInCommittee       = errors.New("validator not in committee for this slot")
+	ErrCommitteeSeedCold    = errors.New("committee seed unavailable (cold start): epoch-2 VRF accumulator missing")
 	// R95-ATTEST-LOGLEVEL (2026-08-30): returned (wrapped) by
 	// ReviewChamber.ProcessReviewAttestation when ThreeChambersCoordinator
 	// .CanAttest refuses the attester. The overwhelmingly common cause is

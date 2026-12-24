@@ -284,6 +284,57 @@ func (q *QPOS) IsInCommittee(slot uint64, validatorAddr types.Address) bool {
 	return false
 }
 
+// committeeSeedColdLocked reports whether the committee for epoch is derived
+// from the cold-start fallback seed because the epoch-2 VRF accumulator is
+// not known yet, with a validator set large enough to use shuffled per-slot
+// committees. Caller must hold q.mu.
+func (q *QPOS) committeeSeedColdLocked(epoch uint64) bool {
+	if epoch < 2 || q.validators == nil || q.validators.ValidatorCount() <= int(SlotsPerEpoch) {
+		return false
+	}
+	src := epoch - 2
+	if q.epochVRFAccumulator[src] != (types.Hash{}) {
+		return false
+	}
+	return !q.ChainStartsAfterEpoch(src)
+}
+
+// purgeEpochCommitteeCacheLocked drops cached committees for every slot of
+// epoch. Caller must hold q.mu (write lock).
+func (q *QPOS) purgeEpochCommitteeCacheLocked(epoch uint64) {
+	start := EpochStartSlot(epoch)
+	end := start + SlotsPerEpoch
+	for slot := range q.committeeCache {
+		if slot >= start && slot < end {
+			delete(q.committeeCache, slot)
+		}
+	}
+}
+
+// purgeEpochAttestationsLocked drops stored attestations (and the slashing
+// detection index) for every slot of epoch so attestations admitted under a
+// superseded committee cannot count toward finality. Caller must hold q.mu
+// (write lock).
+func (q *QPOS) purgeEpochAttestationsLocked(epoch uint64) {
+	start := EpochStartSlot(epoch)
+	end := start + SlotsPerEpoch
+	for slot := range q.attestations {
+		if slot >= start && slot < end {
+			delete(q.attestations, slot)
+		}
+	}
+	for idx, slots := range q.validatorAttestations {
+		for slot := range slots {
+			if slot >= start && slot < end {
+				delete(slots, slot)
+			}
+		}
+		if len(slots) == 0 {
+			delete(q.validatorAttestations, idx)
+		}
+	}
+}
+
 func (q *QPOS) isInCommitteeLocked(slot uint64, validatorAddr types.Address) bool {
 	n := q.validators.ValidatorCount()
 
