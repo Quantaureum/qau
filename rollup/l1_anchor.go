@@ -368,6 +368,13 @@ func (e *RollupEngine) anchorBatch(batch *Batch) {
 		// obligations and exit leaving users unable to fraud-challenge.
 		batch.AnchorFailed = true
 		batch.AnchorRetries++
+		// run-09 audit: persist the anchor failure so the restart does not
+		// resurrect the batch with stale anchor metadata.
+		if e.persistence != nil {
+			if perr := e.persistence.SaveBatch(batch); perr != nil {
+				log.Printf("[rollup] WARN: persist anchor-failed batch %d failed: %v", batch.Index, perr)
+			}
+		}
 		log.Printf("[rollup] ERROR R43-ROLLUP-FAIL-01: L1 anchor permanently failed for batch %d after %d retries; marking AnchorFailed to block finalize (anchor_retries=%d)",
 			batch.Index, maxAnchorRetries, batch.AnchorRetries)
 		return
@@ -399,6 +406,12 @@ func (e *RollupEngine) anchorBatch(batch *Batch) {
 
 	// Persist anchors if persistence is configured.
 	if e.persistence != nil {
+		// run-09 audit: SubmitHeight was only mutated in memory above, while
+		// the last SaveBatch ran before this anchor. Persist the batch again
+		// so the L1 challenge gate still sees the anchor after a restart.
+		if perr := e.persistence.SaveBatch(batch); perr != nil {
+			log.Printf("[rollup] WARN: persist anchored batch %d failed: %v", batch.Index, perr)
+		}
 		if mp, ok := e.l1Anchor.(*memoryL1Anchor); ok {
 			mp.mu.RLock()
 			if err := e.persistence.SaveAnchors(mp.anchors); err != nil {
