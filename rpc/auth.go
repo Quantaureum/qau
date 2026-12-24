@@ -2020,23 +2020,33 @@ func getClientIPWithTrust(r *http.Request, trustedProxies []string) string {
 	// attacker-controlled: a client can rotate it per request to obtain fresh
 	// per-IP rate-limit buckets and, behind a trusted proxy, to satisfy an
 	// admin IP whitelist it is not actually on. The rightmost untrusted valid
-	// IP is the address observed by the closest trusted hop. Entries that are
-	// themselves trusted proxies (host or CIDR) are skipped.
+	// IP is the address observed by the closest trusted hop. Entries matching
+	// an explicitly configured proxy host (or single-host CIDR) are skipped.
+	// run-3 FIX (rpc.xff-trusted-cidr-identity-collision): a broad trusted
+	// CIDR can no longer skip walk entries — see isTrustedProxyHost.
 
 	// Only trust forwarding headers if the direct connection is a trusted proxy.
 	if !isTrustedProxyIP(remoteIP, safeProxies) {
 		return remoteIP
 	}
 
-	parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	for i := len(parts) - 1; i >= 0; i-- {
-		entry := strings.TrimSpace(parts[i])
+	// run-3 FIX (rpc.xff-first-header-line-identity-spoof): aggregate EVERY
+	// X-Forwarded-For header line. Header.Get returns only the FIRST line
+	// (textproto MIME semantics), but a trusted proxy is free to append its
+	// own observation as a SECOND header line instead of comma-merging into
+	// the client-authored line. Reading only the first line then leaves the
+	// right-to-left walk operating exclusively on attacker-authored entries
+	// while the proxy's attestation sits unread in the second line.
+	entries := forwardedForEntries(r.Header)
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
 		// Validate it's a valid IP; malformed entries are attacker noise.
 		if net.ParseIP(entry) == nil {
 			continue
 		}
-		// Skip hops that are themselves trusted proxies and keep walking left.
-		if isTrustedProxyIP(entry, safeProxies) {
+		// Skip hops that are themselves explicitly configured trusted
+		// proxies and keep walking left.
+		if isTrustedProxyHost(entry, safeProxies) {
 			continue
 		}
 		return entry
@@ -2067,6 +2077,70 @@ func isTrustedProxyIP(ipStr string, safeProxies []string) bool {
 			}
 		} else if ipStr == trusted {
 			return true
+		}
+	}
+	return false
+}
+
+// forwardedForEntries returns every X-Forwarded-For entry across ALL header
+// lines, preserving the left-to-right chain order.
+// run-3 FIX (rpc.xff-first-header-line-identity-spoof): HTTP allows the same
+// header to appear on multiple lines; a proxy that appends a line (instead of
+// comma-merging into the existing one) would otherwise have its attestation
+// ignored by a Header.Get-based reader, which sees only the first line.
+func forwardedForEntries(h http.Header) []string {
+	lines := h.Values("X-Forwarded-For")
+	if len(lines) == 0 {
+		return nil
+	}
+	var entries []string
+	for _, line := range lines {
+		for _, part := range strings.Split(line, ",") {
+			if entry := strings.TrimSpace(part); entry != "" {
+				entries = append(entries, entry)
+			}
+		}
+	}
+	return entries
+}
+
+// isTrustedProxyHost reports whether ipStr is identified by the trusted-proxy
+// configuration as ONE specific host: an exact bare-IP entry or a single-host
+// CIDR (/32 for IPv4, /128 for IPv6).
+//
+// run-3 FIX (rpc.xff-trusted-cidr-identity-collision): only such entries prove
+// that an X-Forwarded-For chain member is a proxy hop. An address that merely
+// falls inside a broader trusted CIDR is NOT provably a proxy — the same range
+// may legitimately contain client addresses — and skipping it used to walk the
+// resolution past the real client into attacker-chosen entries (or the
+// X-Real-IP fallback). The rightmost entry is the immediate TCP peer's
+// connection-level observation (trusted by the connection, not by any header
+// claim) and anchors the walk: a broad-CIDR match never skips it, so the
+// worst case degrades to collapsing identity onto the in-CIDR address instead
+// of resolving to attacker-controlled territory. Broad CIDRs still gate
+// whether the direct peer may supply forwarding headers at all
+// (isTrustedProxyIP), they just never skip walk entries.
+func isTrustedProxyHost(ipStr string, safeProxies []string) bool {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	for _, trusted := range safeProxies {
+		if !strings.Contains(trusted, "/") {
+			if ipStr == trusted {
+				return true
+			}
+			continue
+		}
+		_, network, err := net.ParseCIDR(trusted)
+		if err != nil || network == nil {
+			continue
+		}
+		ones, bits := network.Mask.Size()
+		if (bits == 32 && ones == 32) || (bits == 128 && ones == 128) {
+			if network.Contains(ip) {
+				return true
+			}
 		}
 	}
 	return false

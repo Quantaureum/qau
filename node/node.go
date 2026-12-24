@@ -4154,6 +4154,10 @@ func (n *Node) initRPC() (retErr error) {
 	if tpErr != nil {
 		return fmt.Errorf("invalid RPC trusted proxies: %w", tpErr)
 	}
+	// Wire the resolved list into the Server as well so contextKeyClientIP
+	// (filter ownership scopes, audit logs, IP auto-pinning) matches the
+	// client IP attributed by the auth manager and rate limiter.
+	n.rpcServer.SetTrustedProxies(trustedProxies)
 	if len(trustedProxies) > 0 {
 		nodeLog.Info("RPC client-IP attribution trusts X-Forwarded-For from %d proxy entr(ies): %s",
 			len(trustedProxies), strings.Join(trustedProxies, ","))

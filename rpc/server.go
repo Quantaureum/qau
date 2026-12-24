@@ -391,7 +391,7 @@ func NewServer(cfg *Config) *Server {
 		allowedOrigins:  cfg.AllowedOrigins, // audit-fix L-4
 		network:         cfg.Network,
 		tracingEnabled:  cfg.TracingEnabled,
-		trustedProxies:  cfg.TrustedProxies, // L4-012
+		trustedProxies:  append([]string(nil), cfg.TrustedProxies...), // L4-012
 		// R14-LOW (P2P-LOW-07): operator-tunable max connections. 0 means
 		// "use default maxHTTPConns" — resolved in Start()/StartTLS().
 		maxHTTPConns: cfg.MaxHTTPConns,
@@ -495,6 +495,25 @@ func (s *Server) SetRateLimiter(rl *RateLimiter) {
 		// constructed Config without EnableRateLimit.
 		s.enableRateLimit = true
 	}
+}
+
+// SetTrustedProxies updates the trusted-proxy list used for client-IP
+// attribution on every request.
+//
+// run-3 FIX (rpc.server-context-clientip-ignores-trusted-proxies): the node
+// resolves the R90-PROXY-IP policy (rpcTrustedProxies / QAU_RPC_TRUSTED_PROXIES)
+// AFTER NewServer has already built the server, and no setter existed — so
+// Server.trustedProxies stayed empty while the auth manager and the rate
+// limiter were correctly configured. The per-request context identity
+// (contextKeyClientIP) then collapsed to the proxy address for every client,
+// which scoped eth_newFilter/eth_getFilterChanges ownership to one shared
+// "ip:<proxy>" bucket (maxFiltersPerClient collapse) and auto-pinned
+// admin_generateAPIKey whitelist entries to the proxy IP. The slice is copied
+// so a later caller-side mutation cannot change the live policy.
+func (s *Server) SetTrustedProxies(proxies []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trustedProxies = append([]string(nil), proxies...)
 }
 
 // SetDevMode sets whether the server runs in development mode.
@@ -1149,8 +1168,13 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// L4-012 FIX: Use getClientIPWithTrust for consistent IP extraction
 		// with the rate limiter, so audit logs record the real client IP
 		// behind trusted proxies instead of the proxy's IP.
-		if clientIP := getClientIPWithTrust(r, s.trustedProxies); clientIP != "" {
-			batchCtx = context.WithValue(batchCtx, contextKeyClientIP{}, clientIP)
+		// Read s.trustedProxies under RLock because SetTrustedProxies may update
+		// the slice concurrently with in-flight requests.
+		s.mu.RLock()
+		batchClientIP := getClientIPWithTrust(r, s.trustedProxies)
+		s.mu.RUnlock()
+		if batchClientIP != "" {
+			batchCtx = context.WithValue(batchCtx, contextKeyClientIP{}, batchClientIP)
 		}
 		batchCtx = context.WithValue(batchCtx, contextKeyRequestID{}, atomic.AddUint64(&requestIDCounter, 1))
 		batchCtx = context.WithValue(batchCtx, contextKeyHTTPRequest{}, r)
@@ -1195,8 +1219,13 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// L4-012 FIX: Use getClientIPWithTrust for consistent IP extraction
 	// with the rate limiter, so audit logs record the real client IP
 	// behind trusted proxies instead of the proxy's IP.
-	if clientIP := getClientIPWithTrust(r, s.trustedProxies); clientIP != "" {
-		ctx = context.WithValue(ctx, contextKeyClientIP{}, clientIP)
+	// Read s.trustedProxies under RLock because SetTrustedProxies may update
+	// the slice concurrently with in-flight requests.
+	s.mu.RLock()
+	singleClientIP := getClientIPWithTrust(r, s.trustedProxies)
+	s.mu.RUnlock()
+	if singleClientIP != "" {
+		ctx = context.WithValue(ctx, contextKeyClientIP{}, singleClientIP)
 	}
 	// FIX: Assign a monotonic RequestID for end-to-end tracing across P2P and RPC
 	ctx = context.WithValue(ctx, contextKeyRequestID{}, atomic.AddUint64(&requestIDCounter, 1))
