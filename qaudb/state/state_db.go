@@ -805,11 +805,13 @@ type StateDB struct {
 	// R58-SNAP-FALLBACK (2026-08-18): ledger of raw database keys written by
 	// the snap-sync import path (ImportAccount / ImportStorage / ImportCode)
 	// since the last BeginSnapImport. On a post-import state-root mismatch the
-	// syncer calls ClearSnapImport to delete EXACTLY these keys, restoring the
+	// syncer calls ClearSnapImport to undo EXACTLY these keys, restoring the
 	// pre-snap database so a full-sync fallback re-executes cleanly without
-	// reading pivot-era accounts. Surgical by design: pre-existing good state
-	// (from a prior rebuildState) is never touched. Guarded by s.mu.
-	snapImportedKeys [][]byte
+	// reading pivot-era accounts. The value is the pre-session raw value for a
+	// key that already existed (restored on rollback) or nil for a key the
+	// session created (deleted on rollback), so pre-existing good state (from
+	// a prior rebuildState) survives an overwrite. Guarded by s.mu.
+	snapImportedKeys map[string][]byte
 
 	// Modification tracking for state pruning
 	// audit-fix STATE-M1: tracks which addresses were modified at which block heights
@@ -5014,8 +5016,8 @@ func (s *StateDB) ImportAccount(addr types.Address, data []byte) error {
 
 	accountKey := append(accountPrefix, addr[:]...)
 	// R58-SNAP-FALLBACK: record the key so a failed snap sync can surgically
-	// delete exactly what this session imported.
-	s.snapImportedKeys = append(s.snapImportedKeys, accountKey)
+	// undo exactly what this session imported.
+	s.trackSnapImportKeyLocked(accountKey)
 	return s.db.Put(accountKey, data)
 }
 
@@ -5030,8 +5032,8 @@ func (s *StateDB) ImportStorage(addr types.Address, key, value types.Hash) error
 	storageKey = append(storageKey, 0xFF)
 	storageKey = append(storageKey, key[:]...)
 	// R58-SNAP-FALLBACK: record the key so a failed snap sync can surgically
-	// delete exactly what this session imported.
-	s.snapImportedKeys = append(s.snapImportedKeys, storageKey)
+	// undo exactly what this session imported.
+	s.trackSnapImportKeyLocked(storageKey)
 	return s.db.Put(storageKey, value[:])
 }
 
@@ -5072,9 +5074,9 @@ func (s *StateDB) ImportCode(codeHash types.Hash, code []byte) error {
 	defer s.lockDurableGate()()
 
 	// R58-SNAP-FALLBACK: record the key so a failed snap sync can surgically
-	// delete exactly what this session imported.
+	// undo exactly what this session imported.
 	codeKey := append(codePrefix, codeHash[:]...)
-	s.snapImportedKeys = append(s.snapImportedKeys, codeKey)
+	s.trackSnapImportKeyLocked(codeKey)
 	return s.db.Put(codeKey, code)
 }
 
@@ -5112,13 +5114,33 @@ func (s *StateDB) PromoteSnapImport() {
 	s.snapImportedKeys = nil
 }
 
-// ClearSnapImport deletes every raw database key written by the current snap
-// sync session (since BeginSnapImport) and clears the ledger. It is the
-// state-side half of the R58-SNAP-FALLBACK (geth-style) recovery: on a
-// post-import state-root mismatch the syncer discards ALL downloaded snap
-// state, mirroring eth/downloader/sync.go where an aborted state sync is
-// thrown away before the downloader switches to full sync. Chunked so the
-// delete batch never exceeds the database's MaxBatchOps limit.
+// trackSnapImportKeyLocked records that the snap import path is about to
+// write key, capturing the value it held before this session first touched it.
+// A key already in the ledger keeps its original pre-image. Caller must hold
+// s.mu.
+func (s *StateDB) trackSnapImportKeyLocked(key []byte) {
+	if s.snapImportedKeys == nil {
+		s.snapImportedKeys = make(map[string][]byte)
+	}
+	if _, tracked := s.snapImportedKeys[string(key)]; tracked {
+		return
+	}
+	var preImage []byte
+	if prev, err := s.db.Get(key); err == nil {
+		preImage = make([]byte, len(prev))
+		copy(preImage, prev)
+	}
+	s.snapImportedKeys[string(key)] = preImage
+}
+
+// ClearSnapImport undoes every raw database key written by the current snap
+// sync session (since BeginSnapImport) and clears the ledger: keys the session
+// created are deleted, keys it overwrote are restored to their pre-session
+// value. It is the state-side half of the R58-SNAP-FALLBACK (geth-style)
+// recovery: on a post-import state-root mismatch the syncer discards ALL
+// downloaded snap state, mirroring eth/downloader/sync.go where an aborted
+// state sync is thrown away before the downloader switches to full sync.
+// Chunked so the delete batch never exceeds the database's MaxBatchOps limit.
 func (s *StateDB) ClearSnapImport() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -5142,8 +5164,12 @@ func (s *StateDB) ClearSnapImport() error {
 	}
 	batch := s.db.NewBatch()
 	written := 0
-	for _, k := range s.snapImportedKeys {
-		if err := batch.Delete(k); err != nil {
+	for k, preImage := range s.snapImportedKeys {
+		if preImage != nil {
+			if err := batch.Put([]byte(k), preImage); err != nil {
+				return err
+			}
+		} else if err := batch.Delete([]byte(k)); err != nil {
 			return err
 		}
 		written++
