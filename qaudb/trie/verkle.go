@@ -89,7 +89,7 @@ var (
 type NodeHasher interface {
 	HashLeaf(key, value []byte) types.Hash
 	HashInternal(children [BranchingFactor]types.Hash) types.Hash
-	HashExtension(stem [StemSize]byte, child types.Hash) types.Hash
+	HashExtension(stem [StemSize]byte, stemLen int, child types.Hash) types.Hash
 }
 
 // sha3Hasher implements NodeHasher using SHA3-256
@@ -116,9 +116,16 @@ func (h *sha3Hasher) HashInternal(children [BranchingFactor]types.Hash) types.Ha
 	return hash
 }
 
-func (h *sha3Hasher) HashExtension(stem [StemSize]byte, child types.Hash) types.Hash {
+// AUDIT (fresh-2026-12-16 run-10): StemLen is committed into the
+// ExtensionNode hash. Extension stems are zero-padded past StemLen, so
+// without this binding a prover could inflate a proof-supplied StemLen
+// into the padding and still match the committed extension hash.
+func (h *sha3Hasher) HashExtension(stem [StemSize]byte, stemLen int, child types.Hash) types.Hash {
 	hasher := sha3.New256()
 	hasher.Write([]byte{0x02}) // Extension prefix
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(stemLen)) // #nosec G115 -- StemLen is bounded to [0, StemSize]
+	hasher.Write(lenBuf[:])
 	hasher.Write(stem[:])
 	hasher.Write(child[:])
 	var hash types.Hash
@@ -488,7 +495,7 @@ func DecodeExtensionNode(data []byte) (*ExtensionNode, error) {
 		StemLen:   stemLen,
 		childHash: childHash,
 	}
-	node.hash = defaultHasher.HashExtension(stem, childHash)
+	node.hash = defaultHasher.HashExtension(stem, stemLen, childHash)
 	return node, nil
 }
 
@@ -498,7 +505,7 @@ func (n *ExtensionNode) recomputeHash() {
 	if n.Child != nil {
 		childHash = n.Child.Hash()
 	}
-	n.hash = defaultHasher.HashExtension(n.Stem, childHash)
+	n.hash = defaultHasher.HashExtension(n.Stem, n.StemLen, childHash)
 }
 
 // EmptyNode represents an empty/non-existent node
@@ -995,7 +1002,7 @@ func (p *VerkleProof) verifyInclusion(root types.Hash) bool {
 			if !bytes.Equal(stem[depth:depth+ext.StemLen], ext.Stem[:ext.StemLen]) {
 				return false
 			}
-			parent = defaultHasher.HashExtension(ext.Stem, child)
+			parent = defaultHasher.HashExtension(ext.Stem, ext.StemLen, child)
 			depth += ext.StemLen
 		} else {
 			// Internal level. The path index is stem[depth].
@@ -1095,7 +1102,7 @@ func (p *VerkleProof) verifyExclusion(root types.Hash) bool {
 			if !bytes.Equal(stem[depth:depth+ext.StemLen], ext.Stem[:ext.StemLen]) {
 				return false
 			}
-			parent = defaultHasher.HashExtension(ext.Stem, child)
+			parent = defaultHasher.HashExtension(ext.Stem, ext.StemLen, child)
 			depth += ext.StemLen
 		} else {
 			if depth >= StemSize {
@@ -1146,9 +1153,16 @@ func (p *VerkleProof) verifyExclusionEvidence(forkDepth int) bool {
 		return true
 
 	case ExclusionTypeExtensionMismatch:
-		// Recompute the extension hash from ExtensionStem and
-		// ExtensionChild, verify it matches Path[last].
-		extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionChild)
+		// R37-P3-07 FIX (2026-07-31): ExtensionStemLen must be non-negative
+		// and bounded. A negative value would cause a slice bounds panic on
+		// stem[forkDepth:forkDepth+ExtensionStemLen]. Validate before using
+		// the value in the extension hash below.
+		if ev.ExtensionStemLen < 0 || ev.ExtensionStemLen > StemSize {
+			return false
+		}
+		// Recompute the extension hash from ExtensionStem, ExtensionStemLen
+		// and ExtensionChild, verify it matches Path[last].
+		extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionStemLen, ev.ExtensionChild)
 		if extHash != lastPath {
 			return false
 		}
@@ -1156,12 +1170,6 @@ func (p *VerkleProof) verifyExclusionEvidence(forkDepth int) bool {
 		// key's stem at the fork depth. If it did, the proof would be
 		// fraudulent (the key should have been included).
 		stem := keyToStem(p.Key)
-		// R37-P3-07 FIX (2026-07-31): ExtensionStemLen must be non-negative
-		// and bounded. A negative value would cause a slice bounds panic on
-		// stem[forkDepth:forkDepth+ExtensionStemLen].
-		if ev.ExtensionStemLen < 0 || ev.ExtensionStemLen > StemSize {
-			return false
-		}
 		if forkDepth+ev.ExtensionStemLen > StemSize {
 			// Extension extends beyond stem size — can't match by
 			// definition, so the key is genuinely absent.
