@@ -93,18 +93,45 @@ func (c *MultisigV2Precompiled) IsStateful() bool { return true }
 
 var _ StatefulPrecompiledContract = (*MultisigV2Precompiled)(nil)
 
-// RequiredGas reports the gas schedule for a given calldata prefix. Mirrors
-// the legacy semantics: the first byte selects the action; <4 bytes is a
-// query and only charged the cheap query cost.
+// multisigV2SlotWriteGas prices each storage slot written by the registry/
+// proposal handlers, matching the QVM SSTORE set cost so persistent state bloat
+// is paid for (AUDIT run-09).
+const multisigV2SlotWriteGas uint64 = 20000
+
+// RequiredGas reports the gas schedule for a given calldata prefix. The first
+// byte selects the action; <4 bytes is a query and only charged the cheap query
+// cost. registerWallet/createProposal add per-slot charges proportional to the
+// storage writes their handlers perform (2+signerCount wallet slots and
+// 10+ceil(dataLen/32) proposal slots).
 func (c *MultisigV2Precompiled) RequiredGas(input []byte) uint64 {
 	if len(input) < 4 {
 		return MultisigV2GasQuery
 	}
 	switch input[0] {
 	case MultisigV2FuncRegisterWallet:
-		return MultisigV2GasRegister
+		gas := uint64(MultisigV2GasRegister)
+		if len(input) >= 9 {
+			signerCount := uint64(binary.BigEndian.Uint32(input[5:9]))
+			if signerCount > uint64(types.MaxMultisigV2Signers) {
+				signerCount = uint64(types.MaxMultisigV2Signers)
+			}
+			gas += (2 + signerCount) * multisigV2SlotWriteGas
+		}
+		return gas
 	case MultisigV2FuncCreateProposal:
-		return MultisigV2GasCreate
+		gas := uint64(MultisigV2GasCreate)
+		if len(input) >= 93 {
+			dataLen := uint64(binary.BigEndian.Uint32(input[89:93]))
+			if avail := uint64(len(input) - 93); dataLen > avail {
+				dataLen = avail
+			}
+			if dataLen > 32*1024 {
+				dataLen = 32 * 1024
+			}
+			chunks := (dataLen + 31) / 32
+			gas += (10 + chunks) * multisigV2SlotWriteGas
+		}
+		return gas
 	case MultisigV2FuncApproveProposal:
 		return MultisigV2GasApprove
 	case MultisigV2FuncExecuteProposal:
