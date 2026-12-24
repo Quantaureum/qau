@@ -2716,6 +2716,12 @@ func (v *BlockValidator) ValidateProposerEligibility(header *encoding.BlockHeade
 	if ev == nil {
 		return nil
 	}
+	// Audit run-07: skeleton headers arrive before any anchor/timestamp
+	// validation, so this path must never mutate the persistent heal state
+	// (healedEpochs) that drives the producer stand-down.
+	if qv, ok := ev.(*QPOSElectionVerifier); ok {
+		return qv.VerifyProposerWithHeal(header.ProposerAddr, header.Slot, header.Epoch, false)
+	}
 	return ev.VerifyProposer(header.ProposerAddr, header.Slot, header.Epoch)
 }
 

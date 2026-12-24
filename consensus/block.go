@@ -955,6 +955,17 @@ func (q *QPOS) CanSeal(validatorIndex int, epoch uint64) bool {
 		}
 	}
 
+	// Audit run-07: inactive validators must not seal blocks.
+	if q.validators != nil {
+		validators := q.validators.Validators()
+		if validatorIndex < 0 || validatorIndex >= len(validators) {
+			return false
+		}
+		if v := validators[validatorIndex]; v == nil || !v.Active {
+			return false
+		}
+	}
+
 	// P0-T2: Check Defense ministry blacklist.
 	// P0-T5: Pass epoch-derived consensus time for deterministic expiry check.
 	if q.blacklistCheck != nil && q.blacklistCheck(validatorIndex, GetSlotStartTime(EpochStartSlot(epoch)).Unix()) {
