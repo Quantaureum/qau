@@ -495,8 +495,14 @@ func (fs *FaucetService) handleFaucet(w http.ResponseWriter, r *http.Request) {
 		if t, ok := fs.rateLimitMap[addrKey]; ok && t.Equal(claimedTime) {
 			delete(fs.rateLimitMap, addrKey)
 		}
-		// AUDIT (2026) API-FIX: Roll back daily dispense reservation.
-		fs.dailyDispensed -= faucetAmount
+		// AUDIT run-08: Only roll back the daily dispense reservation if the
+		// counter still belongs to the UTC day the claim was reserved on. A
+		// concurrent request may have rolled the counter over to a new day
+		// while sendTransaction ran; subtracting there would under-count (or
+		// go negative on) the new day's dispensed total.
+		if fs.dailyResetDate.Equal(today) && fs.dailyDispensed >= faucetAmount {
+			fs.dailyDispensed -= faucetAmount
+		}
 		fs.mu.Unlock()
 
 		log.Printf("Faucet send failed: %v", err)

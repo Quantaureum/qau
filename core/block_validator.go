@@ -2122,11 +2122,13 @@ func (v *BlockValidator) verifyBlockDA(block *encoding.Block, engine *Dankshardi
 	// versioned hashes (SHA256 of commitment), which cannot be reversed to
 	// obtain the raw commitment.
 	var commitments []encoding.KZGCommitment
+	var versionedHashes []types.Hash
 	hasBlobTxWithoutSidecar := false
 	for _, tx := range block.Transactions {
 		if !tx.IsBlobTx() {
 			continue
 		}
+		versionedHashes = append(versionedHashes, tx.BlobVersionedHashes...)
 		sidecar := tx.BlobTxSidecar()
 		if sidecar == nil {
 			// AUDIT (2026) DA-FIX: Can't sample without raw
@@ -2142,7 +2144,10 @@ func (v *BlockValidator) verifyBlockDA(block *encoding.Block, engine *Dankshardi
 	// Fall back to the DA committee's aggregate attestation. If the
 	// aggregate is missing or insufficient, reject the block (fail-closed).
 	if hasBlobTxWithoutSidecar {
-		aggregate := engine.GetAggregateAttestation(block.Header.Slot)
+		// AUDIT run-08: bind the aggregate to THIS block's blob commitments
+		// (via their versioned hashes) instead of accepting any sufficient
+		// aggregate for the slot.
+		aggregate := engine.GetAggregateAttestationForVersionedHashes(block.Header.Slot, versionedHashes)
 		if aggregate == nil || !aggregate.IsSufficient() {
 			logging.Global().Warn("DA check FAILED: blob tx without sidecar and no sufficient aggregate attestation (DA-)",
 				map[string]any{
@@ -2295,7 +2300,17 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 	nr := v.nonceReader
 	chainID := v.chainID
 	txChainIDEpoch := v.txChainIDEnforcementEpoch
+	forkProvider := v.forkRuleProvider
 	v.mu.RUnlock()
+
+	// AUDIT run-08: enforce the fork-selected MaxTxSize. The rule was plumbed
+	// into ForkRules but only MaxBlockGas was consulted during validation.
+	var maxTxSize uint64
+	if forkProvider != nil {
+		if rules := forkProvider.GetRulesAtHeight(block.Header.Height); rules != nil {
+			maxTxSize = rules.MaxTxSize
+		}
+	}
 
 	// H-03: one pure decision for the whole block. Inactive
 	// (TxChainIDEnforcementDisabled) keeps the legacy path byte-identically;
@@ -2321,6 +2336,10 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 	var multisigPending []sigItem
 
 	for i, tx := range block.Transactions {
+		if maxTxSize > 0 && uint64(tx.Size()) > maxTxSize {
+			return fmt.Errorf("block tx %d size %d exceeds fork MaxTxSize %d", i, tx.Size(), maxTxSize)
+		}
+
 		// AUDIT (2026) M-02 NOTE: block-level zero-fee protection. The
 		// tx.Validate() call below is the consensus gate against zero-cost
 		// transactions: it rejects any non-blob tx with nil or non-positive
@@ -2557,7 +2576,6 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 	// R11-CORE-002 FIX: Read maxGasLimit under RLock.
 	v.mu.RLock()
 	maxGasLimit := v.maxGasLimit
-	forkProvider := v.forkRuleProvider
 	v.mu.RUnlock()
 
 	// AUDIT (2026) R4-NODE-01: If a fork rule provider is configured,

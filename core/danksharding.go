@@ -587,6 +587,30 @@ func (e *DankshardingEngine) GetAggregateAttestation(slot uint64) *encoding.DASA
 	return e.attestCollector.BuildAggregateAttestation(slot, nil)
 }
 
+// GetAggregateAttestationForVersionedHashes returns the aggregate DA
+// attestation for a slot only when the blob commitments it certifies match
+// the block's blob versioned hashes. AUDIT run-08: the slot-only
+// GetAggregateAttestation above certifies an arbitrary commitment set for the
+// slot, so block validation must use this binding variant instead. Returns
+// nil (fail-closed) when no attested commitment set hashes to the expected
+// versioned hashes.
+func (e *DankshardingEngine) GetAggregateAttestationForVersionedHashes(slot uint64, versionedHashes []types.Hash) *encoding.DASAggregateAttestation {
+	attestations := e.attestCollector.GetAttestations(slot)
+	if len(attestations) == 0 || len(versionedHashes) == 0 {
+		return nil
+	}
+	commitments := attestations[0].BlobCommitments
+	if len(commitments) != len(versionedHashes) {
+		return nil
+	}
+	for i, c := range commitments {
+		if encoding.KZGCommitmentToVersionedHash(c) != versionedHashes[i] {
+			return nil
+		}
+	}
+	return e.attestCollector.BuildAggregateAttestation(slot, commitments)
+}
+
 func (e *DankshardingEngine) SubmitAttestation(attestation *encoding.DASAttestation) error {
 	return e.attestCollector.SubmitAttestation(attestation)
 }

@@ -61,6 +61,16 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 			q.mu.Unlock()
 			return nil, ErrNotInCommittee
 		}
+		// AUDIT run-08: The refreshed snapshot must re-apply the full-set
+		// shortcut. If the set shrank to n <= SlotsPerEpoch between the RLock
+		// snapshot and this lock, falling through to the sampled committee
+		// would return (and cache) a 3-member committee instead of the full
+		// set.
+		if n <= int(SlotsPerEpoch) {
+			result := vs.Validators()
+			q.mu.Unlock()
+			return result, nil
+		}
 	}
 	shuffled := q.shuffleCache[epoch]
 	if shuffled == nil || len(shuffled) != n {
