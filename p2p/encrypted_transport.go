@@ -1010,6 +1010,13 @@ func encryptedDial(addr string, nodeKey *crypto.KeyPair, localID PeerID, powNonc
 }
 
 func (c *encryptedConn) RotateKeys() error {
+	// Audit run-10: an established connection has no responder-side rekey
+	// path, so a responder can never complete this initiator-only handshake.
+	// Refuse instead of writing plaintext handshake bytes into a stream the
+	// remote endpoint is parsing as encrypted frames.
+	if !c.isInitiator {
+		return errors.New("key rotation unsupported on responder-side connection")
+	}
 	// R12-P2P-001 FIX: Document that RotateKeys performs a full re-handshake
 	// via performClientHandshake, which uses the encrypted Dilithium key
 	// exchange. The handshake is NOT plaintext — it uses authenticated

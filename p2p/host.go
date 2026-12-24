@@ -1656,29 +1656,48 @@ func (h *Host) encryptionKeyRotationLoop() {
 		case <-h.ctx.Done():
 			return
 		case <-ticker.C:
-			h.peersMu.RLock()
-			peers := make([]*Peer, 0, len(h.peers))
-			for _, peer := range h.peers {
-				if peer.Connected {
-					peers = append(peers, peer)
-				}
-			}
-			h.peersMu.RUnlock()
-			for _, peer := range peers {
-				if encConn, ok := peer.Conn.(*encryptedConn); ok {
-					if err := encConn.RotateKeys(); err != nil {
-						logging.Global().Debug("Key rotation failed, connection will reconnect", map[string]any{
-							"peer":  string(peer.ID),
-							"error": err.Error(),
-						})
-					} else {
-						logging.Global().Debug("Encryption key rotated successfully", map[string]any{
-							"peer": string(peer.ID),
-						})
-					}
-				}
-			}
+			h.rotatePeerKeysByReconnect()
 		}
+	}
+}
+
+// rotatePeerKeysByReconnect rotates the session keys of long-lived encrypted
+// connections. Audit run-10: the transport has no responder-side rekey
+// protocol, so an in-place client handshake on an established stream fails
+// and desynchronizes the connection. Closing the peer connections instead
+// forces a fresh full handshake (and therefore fresh session keys) on the
+// normal reconnect path.
+func (h *Host) rotatePeerKeysByReconnect() {
+	h.peersMu.Lock()
+	var reconnectAddrs []reconnectTarget
+	count := 0
+	for id, peer := range h.peers {
+		if !peer.Connected {
+			continue
+		}
+		if _, ok := peer.Conn.(*encryptedConn); !ok {
+			continue
+		}
+		peer.stop()
+		if peer.Conn != nil {
+			peer.Conn.Close() // #nosec G104 -- non-critical //nolint:errcheck
+		}
+		h.peerScorer.OnDisconnect(peer.ID, true)
+		count++
+		if peer.Addr != "" && !h.isBootstrapAddr(peer.Addr) {
+			reconnectAddrs = append(reconnectAddrs, reconnectTarget{addr: peer.Addr, id: peer.ID})
+		}
+		delete(h.peers, id)
+	}
+	h.peersMu.Unlock()
+
+	if count == 0 {
+		return
+	}
+	logging.Global().Info("P2P key rotation: disconnected peers to force fresh session keys",
+		map[string]any{"peer_count": count, "reconnect_candidates": len(reconnectAddrs)})
+	if len(reconnectAddrs) > 0 {
+		go h.reconnectAfterCertRotation(reconnectAddrs)
 	}
 }
 
