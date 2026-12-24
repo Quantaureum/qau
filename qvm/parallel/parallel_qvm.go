@@ -289,6 +289,9 @@ func (pq *ParallelQVM) recordMetrics(batchSize, conflicts, retries int, sequenti
 
 // executeSequentially executes calls sequentially as a fallback.
 func (pq *ParallelQVM) executeSequentially(calls []*ContractCall, state StateDB) []*ContractExecutionResult {
+	// Drop all writes from the failed optimistic attempts so sequential
+	// execution cannot read them as prior versions.
+	pq.mvMemory.Clear()
 	results := make([]*ContractExecutionResult, len(calls))
 	// Apply each call's changes immediately to maintain state
 	for i, call := range calls {
@@ -791,6 +794,9 @@ func (pq *ParallelQVM) executeCall(index int, call *ContractCall, state StateDB)
 		result.Success = true
 	} else {
 		result.Success = false
+		// Discard the failed call's writes so they cannot be observed by a
+		// higher-index transaction or leak into the sequential fallback.
+		wrapper.RevertToSnapshot(snapshotID)
 	}
 
 	return result

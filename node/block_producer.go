@@ -4436,7 +4436,9 @@ func (bp *BlockProducer) signAndBroadcastCheckpoint(height uint64, blockHash, st
 		Height:    height,
 		BlockHash: blockHash,
 		StateRoot: stateRoot,
-		Timestamp: time.Now().Unix(),
+		// Must match StartCheckpoint's deterministic int64(height) so the
+		// signed hash equals the hash AddCheckpointSignature verifies.
+		Timestamp: int64(height),
 		Epoch:     height / bp.node.checkpointManager.Config().CheckpointInterval,
 	}
 

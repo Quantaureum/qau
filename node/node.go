@@ -10813,7 +10813,9 @@ func (n *Node) broadcastCheckpointSignature(height uint64, blockHash, stateRoot 
 		Height:    height,
 		BlockHash: blockHash,
 		StateRoot: stateRoot,
-		Timestamp: time.Now().Unix(),
+		// Must match StartCheckpoint's deterministic int64(height) so the
+		// signed hash equals the hash AddCheckpointSignature verifies.
+		Timestamp: int64(height),
 		Epoch:     height / n.checkpointManager.Config().CheckpointInterval,
 	}
 
