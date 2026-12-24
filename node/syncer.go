@@ -5471,6 +5471,13 @@ func (s *Syncer) maybeFinishSnapDataPhaseLocked() {
 		s.snapDataPhase = false
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
+		// AUDIT run-09: every wanted code hash and storage account has now
+		// been verified (code hash on import, storage root per account), so
+		// the data-phase keys are canonical. Promote the import ledger so a
+		// later failed snap session's ClearSnapImport cannot delete them.
+		if s.stateDB != nil {
+			s.stateDB.PromoteSnapImport()
+		}
 	}
 }
 
