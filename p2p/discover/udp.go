@@ -71,13 +71,6 @@ const (
 	maxConcurrentVerificationPINGsPerIP = 4
 )
 
-// P2-HANDLEPING-AUTH FIX (R29, 2026-07-26): verificationSem is a semaphore
-// that limits the number of concurrent verification PING goroutines. This
-// prevents goroutine exhaustion when an attacker floods us with PINGs from
-// many spoofed IPs. The semaphore is package-level (not per-transport) because
-// the goroutine cost is process-wide, not per-transport.
-var verificationSem = make(chan struct{}, maxConcurrentVerificationPINGs)
-
 var (
 	errUDPClosed       = errors.New("UDP transport closed")
 	errUDPTimeout      = errors.New("UDP request timeout")
@@ -442,34 +435,16 @@ func (t *UDPTransport) handlePing(from *net.UDPAddr, payload []byte) {
 		if !nodeID.IsEmpty() {
 			ip := from.IP.String()
 			if t.tryAcquireVerificationSlot(ip) {
-				// Non-blocking semaphore acquire — if full, skip this verification.
-				select {
-				case verificationSem <- struct{}{}:
-					go func() {
-						defer func() {
-							<-verificationSem
-							t.releaseVerificationSlot(ip)
-						}()
-						// Re-check ctx after acquiring the semaphore (the transport
-						// may have closed while we were waiting for the semaphore).
-						if t.ctx == nil || t.ctx.Err() != nil {
-							return
-						}
-						// Construct a minimal enode.Node for the Ping call.
-						// The node ID comes from the PING payload; the address
-						// comes from the UDP source.
-						node := enode.NewNode(nodeID, from.IP, from.Port, from.Port)
-						// Ping blocks until PONG or timeout. On success, handlePong
-						// marks the IP as verified. On failure/timeout, the peer
-						// remains unverified and their FINDNODE requests will be
-						// dropped — which is the correct fail-closed behavior.
-						_ = t.Ping(node)
-					}()
-				default:
-					// Semaphore full — too many concurrent verification PINGs.
-					// Skip this one; the peer can retry on their next PING.
-					t.releaseVerificationSlot(ip)
-				}
+				// Construct a minimal enode.Node for the verification PING.
+				// The node ID comes from the PING payload; the address comes
+				// from the UDP source.
+				node := enode.NewNode(nodeID, from.IP, from.Port, from.Port)
+				// Send the verification PING without blocking for the PONG.
+				// handlePong marks the IP verified on a matching PONG; the
+				// per-IP slot is released when the pending request completes
+				// or times out. No process-global semaphore is consulted, so
+				// a spoofed-source flood cannot starve honest peers.
+				t.sendVerificationPing(node, ip)
 			}
 		}
 	}
@@ -690,11 +665,19 @@ func (t *UDPTransport) allowPing(ip string) bool {
 
 	entry, exists := t.pingRateLimiter[ip]
 	if !exists || now.After(entry.windowEnd) {
-		// Clean up expired entries to prevent unbounded map growth
-		if len(t.pingRateLimiter) > rateLimiterMaxEntries {
+		// Enforce a hard entry cap: drop expired entries first, then evict
+		// arbitrary entries so spoofed unique source IPs cannot grow the map
+		// without bound within a single rate window.
+		if !exists && len(t.pingRateLimiter) >= rateLimiterMaxEntries {
 			for k, v := range t.pingRateLimiter {
 				if now.After(v.windowEnd) {
 					delete(t.pingRateLimiter, k)
+				}
+			}
+			for len(t.pingRateLimiter) >= rateLimiterMaxEntries {
+				for k := range t.pingRateLimiter {
+					delete(t.pingRateLimiter, k)
+					break
 				}
 			}
 		}
@@ -707,6 +690,42 @@ func (t *UDPTransport) allowPing(ip string) bool {
 	}
 	entry.count++
 	return true
+}
+
+// sendVerificationPing sends a single verification PING to node without
+// blocking for the PONG. The pending request callback releases the per-IP
+// in-flight slot when the PONG arrives or the request times out.
+func (t *UDPTransport) sendVerificationPing(node *enode.Node, ip string) {
+	if t.localNode == nil || t.ctx == nil || t.ctx.Err() != nil {
+		t.releaseVerificationSlot(ip)
+		return
+	}
+	reqID := t.nextReqID()
+
+	pingPayload := make([]byte, 4+32)
+	binary.BigEndian.PutUint32(pingPayload[:4], reqID)
+	copy(pingPayload[4:], t.localNode.ID().Bytes())
+
+	addr := &net.UDPAddr{IP: node.IP(), Port: node.UDP()}
+	packet := t.buildRequestFrame(1, pingPayload, addr)
+
+	t.registerPending(reqID, func(any, error) {
+		t.releaseVerificationSlot(ip)
+	}, addr, node)
+
+	if err := t.conn.SetWriteDeadline(time.Now().Add(udpWriteTimeout)); err != nil {
+		// Leave the pending entry in place so cleanupPending releases the
+		// per-IP slot when the request times out.
+		udpLog.Warn("verificationPing: SetWriteDeadline failed", map[string]any{
+			"addr": addr.String(), "err": err.Error(),
+		})
+		return
+	}
+	if _, err := t.conn.WriteToUDP(packet, addr); err != nil {
+		udpLog.Warn("verificationPing: WriteToUDP failed", map[string]any{
+			"addr": addr.String(), "err": err.Error(),
+		})
+	}
 }
 
 // tryAcquireVerificationSlot reserves one per-IP verification PING slot.
@@ -1038,10 +1057,10 @@ func (t *UDPTransport) nextReqID() uint32 {
 
 func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node) {
 	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
 
 	// CRITICAL: Enforce pending limit to prevent DoS via pending map exhaustion
 	const maxPending = 1000
+	var evicted func(any, error)
 	if len(t.pending) >= maxPending {
 		// Evict oldest entry
 		var oldestID uint32
@@ -1052,7 +1071,10 @@ func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), 
 				oldestDeadline = req.deadline
 			}
 		}
-		delete(t.pending, oldestID)
+		if old, ok := t.pending[oldestID]; ok {
+			evicted = old.callback
+			delete(t.pending, oldestID)
+		}
 	}
 
 	t.pending[reqID] = &pendingRequest{
@@ -1060,6 +1082,11 @@ func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), 
 		deadline:     time.Now().Add(udpPendingTimeout),
 		expectedAddr: addr,
 		expectedNode: node,
+	}
+	t.pendingMu.Unlock()
+
+	if evicted != nil {
+		safeCallback(evicted, nil, errUDPTimeout)
 	}
 }
 

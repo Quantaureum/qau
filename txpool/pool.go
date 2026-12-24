@@ -567,6 +567,15 @@ func (p *TxPool) AddVerified(tx *encoding.Transaction) error {
 		}
 	}
 
+	// Eviction may have removed this sender's last transaction and deleted
+	// p.pending[tx.From]; re-fetch so the new tx is never inserted into a
+	// detached list.
+	list = p.pending[tx.From]
+	if list == nil {
+		list = newTxList()
+		p.pending[tx.From] = list
+	}
+
 	// Account slot check (evaluated AFTER RBF so a successful replacement
 	// frees the slot it just occupied).
 	if list.Len() >= p.maxAccountTxs {
@@ -883,7 +892,10 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 			}
 		}
 
-		// Create the sender's list now if this is their first transaction.
+		// Re-fetch the sender's list after eviction: evictLowest may have
+		// removed the sender's last transaction and deleted p.pending[tx.From],
+		// detaching the pointer captured before the capacity check.
+		list = p.pending[tx.From]
 		if list == nil {
 			list = newTxList()
 			p.pending[tx.From] = list

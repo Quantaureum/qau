@@ -17,6 +17,11 @@ type CLI struct {
 	// an explicit --graphql=false disables it.
 	GraphqlSet bool
 
+	// explicit records the names of flags that were present on the command
+	// line so applyFlagOverrides never overwrites config-file values with
+	// defaults for flags the operator did not pass.
+	explicit map[string]bool
+
 	NetworkName *string
 	NetworkID   *uint64
 	ListenAddr  *string
@@ -150,10 +155,18 @@ func DefineFlags() *CLI {
 	flag.Parse()
 	// Record explicit flag presence so applyFlagOverrides can distinguish
 	// "--graphql=false" (disable) from "flag omitted" (legacy: keep running).
+	c.explicit = make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) {
+		c.explicit[f.Name] = true
 		if f.Name == "graphql" {
 			c.GraphqlSet = true
 		}
 	})
 	return c
+}
+
+// FlagSet reports whether the named flag was explicitly passed on the
+// command line.
+func (c *CLI) FlagSet(name string) bool {
+	return c.explicit[name]
 }
