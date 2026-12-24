@@ -2787,8 +2787,14 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 	// cannot reach this skip. External-lane messages keep the full
 	// HIGH-08/BRDG-03 quorum requirement unchanged.
 	if vn != nil && !msg.internalLifecycle {
-		expectedHash := computeMessageHash(msg)
-		if !vn.GetSignatureAggregator().HasQuorumForHash(msg.ID, expectedHash) {
+		// P1-a fix (2026-12-16): quorum signatures collected by the deployed
+		// PR#48 fleet binary are bound to the intermediate V1+LP message
+		// hash. Comparing against the V2 hash only would brick every
+		// in-flight claim after the upgrade, so the check consults the full
+		// accepted format set (same set as signature verification — see
+		// acceptedMessageHashes). Every accepted hash is a pure function of
+		// this message's payload, so payload substitution remains blocked.
+		if !hasQuorumForAnyAcceptedHash(vn.GetSignatureAggregator(), msg) {
 			return fmt.Errorf("message %s: insufficient validator signatures or message-hash mismatch (audit HIGH-08/BRDG-03; R4-BRDG-04: pre-VERIFIED check)", msg.ID)
 		}
 	}
@@ -3692,9 +3698,19 @@ func (q *QuantumBridge) verifyQuantumSignature(msg *BridgeMessage) error {
 		return fmt.Errorf("invalid quantum public key: %w", err)
 	}
 
-	msgHash := computeMessageHash(msg)
-
-	if !crypto.Verify(pubKey, msgHash, msg.QuantumSignature) {
+	// P1-a fix (2026-12-16): the signature must verify over one of the
+	// ACCEPTED message-hash formats (V2 current; V1+LP intermediate signed by
+	// the deployed PR#48 fleet binary; plain V1 only when both bound fields
+	// are empty — see acceptedMessageHashes). Restricting this to the V2 hash
+	// would reject every in-flight PR#48-signed claim at SubmitMessage time.
+	sigValid := false
+	for _, msgHash := range acceptedMessageHashes(msg) {
+		if crypto.Verify(pubKey, msgHash, msg.QuantumSignature) {
+			sigValid = true
+			break
+		}
+	}
+	if !sigValid {
 		return fmt.Errorf("quantum signature is invalid")
 	}
 
@@ -4081,8 +4097,11 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			// the recount semantics for external-lane messages are
 			// unchanged.
 			if vnRetry != nil && !msg.internalLifecycle {
-				expectedHash := computeMessageHash(msg)
-				if !vnRetry.GetSignatureAggregator().HasQuorumForHash(msg.ID, expectedHash) {
+				// P1-a fix (2026-12-16): same multi-format tolerance as the
+				// ProcessMessage quorum gate — in-flight quorum collected
+				// under the intermediate PR#48 V1+LP hash must still
+				// validate on the retry path.
+				if !hasQuorumForAnyAcceptedHash(vnRetry.GetSignatureAggregator(), msg) {
 					// Quorum lost since VERIFIED — record retry attempt so
 					// MaxRetries eventually fails the message instead of
 					// spinning forever.

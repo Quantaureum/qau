@@ -747,8 +747,12 @@ func (q *QuantaureumChainAdapter) VerifyMessage(ctx context.Context, msg *Bridge
 		publicKey.Unpack(pubKeyBytes)
 	}()
 
-	// Audit 2026-12-15: V2 hash with bounded V1 fallback for legacy empty fields.
-	valid = verifyBridgeMessageSignature(&publicKey, msg.QuantumSignature, msg)
+	// Audit 2026-12-15, amended 2026-12-16 (P1-a): multi-format verification
+	// — V2 (current), intermediate V1+LP (PR#48 fleet), and a plain-V1
+	// fallback gated to fully-empty bound fields. The accepted set is
+	// documented on verifyBridgeMessageSignature.
+	var sigFormat messageHashFormat
+	sigFormat, valid = verifyBridgeMessageSignature(&publicKey, msg.QuantumSignature, msg)
 
 	if !valid {
 		return false, fmt.Errorf("Dilithium3 signature verification failed for message %s", msg.ID)
@@ -764,10 +768,18 @@ func (q *QuantaureumChainAdapter) VerifyMessage(ctx context.Context, msg *Bridge
 	// BRDG-FIX (2026-07-16): In strict mode (production), messages
 	// entering the disbursement flow MUST carry BlockNumber>0 and
 	// BlockHash!="". Missing block context is rejected (no legacy exemption).
+	//
+	// P1-b fix (2026-12-16): fail closed when the accepted signature format
+	// binds BlockHash but the field is empty — see the matching comment in
+	// ExternalChainAdapter.VerifyMessage for the full rationale. Only the
+	// genuine pre-PR#48 plain-V1 fallback keeps the legacy skip.
 	q.mu.RLock()
 	verifier := q.headerVerifier
 	q.mu.RUnlock()
 	if verifier != nil {
+		if sigFormat.bindsBlockHash() && msg.BlockHash == "" {
+			return false, fmt.Errorf("message %s: signature verified under BlockHash-binding format %d but BlockHash is empty: SPV reorg verification would be silently skipped (fail-closed, P1-b)", msg.ID, uint8(sigFormat))
+		}
 		if verifier.IsStrictMode() {
 			if msg.BlockNumber == 0 {
 				return false, fmt.Errorf("message %s has no block number: strict mode requires BlockNumber>0 for SPV verification (BRDG-)", msg.ID)
