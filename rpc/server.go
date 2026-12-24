@@ -968,6 +968,21 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// AUDIT (2026-12-24, run-08): charge the rate limiter before body parsing
+	// and authentication, including for requests rejected early (bad
+	// Content-Type/Content-Encoding, oversized body, malformed JSON). An empty
+	// method still charges the per-IP and global buckets and enforces bans.
+	earlyRateLimit := func() bool {
+		if s.rateLimiter == nil {
+			return true
+		}
+		if err := s.rateLimiter.Allow(r, ""); err != nil {
+			s.writeError(w, nil, NewError(ErrCodeUnauthorized, "rate limit exceeded"))
+			return false
+		}
+		return true
+	}
+
 	// audit-fix M-5: Validate Content-Type to prevent CSRF via form submissions.
 	// HTML forms can only POST application/x-www-form-urlencoded or multipart/form-data,
 	// so requiring application/json blocks cross-origin form-based attacks.
@@ -976,6 +991,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// application/json-patch+json.
 	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if contentType != "application/json" && !strings.HasPrefix(contentType, "application/json;") {
+		if !earlyRateLimit() {
+			return
+		}
 		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 		return
 	}
@@ -994,6 +1012,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	contentEncoding := strings.TrimSpace(r.Header.Get("Content-Encoding"))
 	contentEncoding = strings.ToLower(contentEncoding)
 	if contentEncoding != "" && contentEncoding != "identity" {
+		if !earlyRateLimit() {
+			return
+		}
 		http.Error(w, "Content-Encoding must be identity or omitted", http.StatusUnsupportedMediaType)
 		return
 	}
@@ -1011,6 +1032,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// check below (line ~722). Previously a body of exactly maxBodySize
 	// passed this header check but was rejected after reading, wasting I/O.
 	if r.ContentLength >= s.maxBodySize {
+		if !earlyRateLimit() {
+			return
+		}
 		s.writeError(w, nil, NewError(ErrCodeInvalidRequest, "request body too large"))
 		return
 	}
@@ -1018,6 +1042,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// audit-remediation: read request body with configurable size limit
 	body, err := io.ReadAll(io.LimitReader(r.Body, s.maxBodySize))
 	if err != nil {
+		if !earlyRateLimit() {
+			return
+		}
 		s.writeError(w, nil, ErrParse)
 		return
 	}
@@ -1030,6 +1057,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// audit-remediation: check actual body size
 	if int64(len(body)) >= s.maxBodySize {
+		if !earlyRateLimit() {
+			return
+		}
 		s.writeError(w, nil, NewError(ErrCodeInvalidRequest, "request body too large"))
 		return
 	}
@@ -1040,12 +1070,18 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	var batchMessages []json.RawMessage
 	if err := json.Unmarshal(body, &batchMessages); err == nil && len(batchMessages) > 0 {
 		if len(batchMessages) > s.maxBatchSize {
+			if !earlyRateLimit() {
+				return
+			}
 			s.writeError(w, nil, NewError(ErrCodeInvalidRequest, "batch size limit exceeded"))
 			return
 		}
 		// Now unmarshal to full Request objects
 		var batch []Request
 		if err := json.Unmarshal(body, &batch); err != nil {
+			if !earlyRateLimit() {
+				return
+			}
 			s.writeError(w, nil, ErrParse)
 			return
 		}
@@ -1056,6 +1092,9 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.maxParamsLen > 0 {
 			for _, breq := range batch {
 				if len(breq.Params) > s.maxParamsLen {
+					if !earlyRateLimit() {
+						return
+					}
 					s.writeError(w, breq.ID, NewError(ErrCodeInvalidRequest, "params size exceeds limit"))
 					return
 				}
@@ -1182,6 +1221,21 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// AUDIT (2026-12-24, run-08): charge the rate limiter for the
+	// single-request path before full JSON parsing and authentication,
+	// mirroring the batch ordering. The method is peeked for the per-method
+	// bucket; malformed bodies still charge the per-IP/global buckets.
+	var methodPeek struct {
+		Method string `json:"method"`
+	}
+	_ = json.Unmarshal(body, &methodPeek)
+	if s.rateLimiter != nil {
+		if err := s.rateLimiter.Allow(r, methodPeek.Method); err != nil {
+			s.writeError(w, nil, NewError(ErrCodeUnauthorized, "rate limit exceeded"))
+			return
+		}
+	}
+
 	// Try to parse as single request
 	var req Request
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -1202,12 +1256,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.authManager != nil {
 		if err := s.authManager.ValidateRequest(r, req.Method); err != nil {
 			s.writeError(w, req.ID, NewError(ErrCodeUnauthorized, err.Error()))
-			return
-		}
-	}
-	if s.rateLimiter != nil {
-		if err := s.rateLimiter.Allow(r, req.Method); err != nil {
-			s.writeError(w, req.ID, NewError(ErrCodeUnauthorized, "rate limit exceeded"))
 			return
 		}
 	}

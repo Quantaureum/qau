@@ -1655,6 +1655,16 @@ func (ws *WebSocketServer) handleRequest(conn *WSConn, req *Request) *Response {
 // auth/rate-limit checks are skipped (caller has already verified them at the
 // batch level — FIX for consistent WebSocket/HTTP batch authentication).
 func (ws *WebSocketServer) handleRequestInternal(conn *WSConn, req *Request, skipAuth bool) *Response {
+	// AUDIT (2026-12-24, run-08): rate-limit before authentication so failed or
+	// unauthenticated requests still consume the client's token budgets.
+	// R48-RP-05: rate limiting applies even when skipAuth=true (batch mode).
+	if ws.rpcServer.rateLimiter != nil {
+		fakeReq := &http.Request{Header: conn.header, RemoteAddr: conn.conn.RemoteAddr().String()}
+		if err := ws.rpcServer.rateLimiter.Allow(fakeReq, req.Method); err != nil {
+			return &Response{JSONRPC: JSONRPCVersion, Error: NewError(ErrCodeUnauthorized, "rate limit exceeded"), ID: req.ID}
+		}
+	}
+
 	// audit-fix R40-H9: Auth check MUST run BEFORE subscribe/unsubscribe dispatch.
 	// Previously, eth_subscribe and eth_unsubscribe were handled in a switch
 	// statement above the auth check, allowing unauthenticated clients to create
@@ -1701,17 +1711,6 @@ func (ws *WebSocketServer) handleRequestInternal(conn *WSConn, req *Request, ski
 				}
 			}
 		} // end else (authManager != nil)
-	}
-
-	// audit-fix R40-H9: Rate-limit check also before subscribe/unsubscribe
-	// R48-RP-05 FIX: Rate limiting applies even when skipAuth=true (batch mode).
-	// Auth was verified at batch level, but rate limiting must still apply
-	// per-request to prevent DoS via large batches.
-	if ws.rpcServer.rateLimiter != nil {
-		fakeReq := &http.Request{Header: conn.header, RemoteAddr: conn.conn.RemoteAddr().String()}
-		if err := ws.rpcServer.rateLimiter.Allow(fakeReq, req.Method); err != nil {
-			return &Response{JSONRPC: JSONRPCVersion, Error: NewError(ErrCodeUnauthorized, "rate limit exceeded"), ID: req.ID}
-		}
 	}
 
 	// Now dispatch subscribe/unsubscribe after auth is validated

@@ -27,7 +27,9 @@
 //   slot 0:                   owner (deployer address)
 //   slot 1:                   liquidity (total QAU locked in the bridge)
 //   slot batchIndex+0x1000:   finalized L2 state roots (written by recordFinalizedBatch)
-//   slot dsKey:               processed-withdrawal markers (dsKey = (batchIndex<<160)|withdrawer)
+//   slot batchIndex|2^254:    withdrawal-tree roots (written by recordWithdrawalRoot;
+//                             separate high-bit namespace so it never aliases state roots)
+//   slot dsKey:               processed-withdrawal markers (dsKey = 2^255|(batchIndex<<160)|withdrawer)
 //
 // SHA-256 precompiled contract:
 //   address: 0x0000000000000000000000000000000000000002
@@ -193,7 +195,9 @@ fn_recordFinalizedBatch:
 
     // ===== recordWithdrawalRoot(uint256 batchIndex, bytes32 withdrawalRoot) =====
     //   owner only. Records the dedicated withdrawal-tree root for the batch
-    //   in slot batchIndex + 0x2000 (state roots stay in batchIndex + 0x1000).
+    //   in slot batchIndex | 2^254. The high-bit namespace can never alias
+    //   the finalized state-root slots (batchIndex + 0x1000), whose keys are
+    //   below 2^64.
     // Calldata: [4:36]=batchIndex, [36:68]=withdrawalRoot
     // returns: uint256 1 (success)
 fn_recordWithdrawalRoot:
@@ -208,8 +212,8 @@ fn_recordWithdrawalRoot:
 
     PUSH1 0x04
     CALLDATALOAD
-    PUSH2 0x2000
-    ADD
+    PUSH32 0x4000000000000000000000000000000000000000000000000000000000000000
+    OR
     PUSH1 0x24
     CALLDATALOAD
     SWAP1
@@ -262,12 +266,12 @@ fn_processWithdrawal:
     POP
 
     //   --- step 1: verify the batch is finalized ---
-    //   load batchIndex, compute storageKey = batchIndex + 0x2000
+    //   load batchIndex, compute storageKey = batchIndex | 2^254
     //   (withdrawal-tree root; the state root lives in batchIndex + 0x1000)
     PUSH1 0x44              // [offset=68]
     CALLDATALOAD            // [batchIndex]
-    PUSH2 0x2000            // [batchIndex, 0x2000]
-    ADD                     // [storageKey]
+    PUSH32 0x4000000000000000000000000000000000000000000000000000000000000000
+    OR                      // [storageKey]
     SLOAD                   // [storedStateRoot]
 
     //   load stateRoot from calldata

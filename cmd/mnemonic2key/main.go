@@ -15,9 +15,25 @@ import (
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	"golang.org/x/crypto/hkdf"
 	"golang.org/x/crypto/sha3"
+
+	"github.com/quantaureum/qau/cmd/internal/keyexportgate"
 )
 
 const DefaultDerivationPath = "m/44'/1668'/0'/0/0"
+
+const plaintextExportOptInEnv = "QAU_ALLOW_PLAINTEXT_KEY_EXPORT"
+
+// requirePlaintextExportOptIn enforces the shared fail-closed plaintext key
+// export gate before any key material is derived or printed.
+func requirePlaintextExportOptIn() error {
+	if os.Getenv(plaintextExportOptInEnv) == "1" {
+		return nil
+	}
+	if keyexportgate.Mainnet() {
+		return fmt.Errorf("refusing to print a plaintext private key on mainnet (an undeclared network defaults to chain 1668): set %s=1 to confirm", plaintextExportOptInEnv)
+	}
+	return fmt.Errorf("refusing to print a plaintext private key to stdout: set %s=1 if this is intentional", plaintextExportOptInEnv)
+}
 
 // audit-fix L6-013: Validate the HD derivation path's coin type.
 // Ensures coin type is 1668 (Quantaureum SLIP-44) to prevent cross-chain key leakage.
@@ -48,6 +64,11 @@ func validateDerivationPath(path string) error {
 func main() {
 	index := flag.Int("index", 0, "HD derivation index (last segment of m/44'/1668'/0'/0/{index})")
 	flag.Parse()
+
+	if err := requirePlaintextExportOptIn(); err != nil {
+		fmt.Fprintf(os.Stderr, "SECURITY: %v\n", err)
+		os.Exit(2)
+	}
 
 	// AUDIT (2026) KEYS-05: Read mnemonic from stdin or env var instead
 	// of command-line argv. Passing mnemonic as argv exposes it via `ps`,

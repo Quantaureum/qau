@@ -522,6 +522,23 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 	}
 
 	lock.Status = LockStatusPending
+	// AUDIT (2026-12-24, run-08): the HTTP API decodes the request body
+	// directly into AssetLock, so clear every server-managed lifecycle and
+	// evidence field. Only the server may populate them; a caller-planted
+	// BurnProof would otherwise satisfy the BRIDGE-H06 refund gate.
+	lock.LockTxHash = ""
+	lock.MintTxHash = ""
+	lock.BurnTxHash = ""
+	lock.UnlockTxHash = ""
+	lock.LockedAt = 0
+	lock.MintedAt = 0
+	lock.BurnedAt = 0
+	lock.UnlockedAt = 0
+	lock.FailedAt = 0
+	lock.FailedReason = ""
+	lock.RefundedAt = 0
+	lock.RefundTxHash = ""
+	lock.BurnProof = nil
 	// QNT-08: lock.CreatedAt is supplied (and signed) by the caller; the
 	// server must not overwrite it or the OwnerAuth signature would no
 	// longer match the stored lock.

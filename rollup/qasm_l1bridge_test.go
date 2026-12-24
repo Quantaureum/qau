@@ -25,9 +25,9 @@ func TestL1BridgeBytecodeValid(t *testing.T) {
 	if len(code) == 0 {
 		t.Fatal("L1BridgeBytecode() returned empty slice")
 	}
-	// The assembled bytecode should be 482 bytes (from assembler output).
-	if len(code) != 586 {
-		t.Errorf("bytecode length: got %d, want 586", len(code))
+	// The assembled bytecode should be 646 bytes (from assembler output).
+	if len(code) != 646 {
+		t.Errorf("bytecode length: got %d, want 646", len(code))
 	}
 	// Constructor starts with PUSH2 (0x73) for the runtime code size.
 	if code[0] != 0x73 {
@@ -338,6 +338,13 @@ func TestL1BridgeStorageSlots(t *testing.T) {
 	slot = L1BridgeFinalizedRootSlot(42)
 	if slot.Cmp(big.NewInt(0x1000+42)) != 0 {
 		t.Errorf("batch 42 slot: got %s, want %d", slot.String(), 0x1000+42)
+	}
+
+	// Withdrawal root slot: batchIndex | 2^254 (distinct namespace).
+	wSlot := L1BridgeWithdrawalRootSlot(42)
+	expectedW := new(big.Int).SetBit(new(big.Int).SetUint64(42), 254, 1)
+	if wSlot.Cmp(expectedW) != 0 {
+		t.Errorf("batch 42 withdrawal slot: got %s, want %s", wSlot.String(), expectedW.String())
 	}
 
 	// Processed slot: (batchIndex << 160) | withdrawer
