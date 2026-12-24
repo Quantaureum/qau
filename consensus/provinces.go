@@ -97,6 +97,17 @@ func (pa *ChamberAssignment) ClearEpoch(epoch uint64) {
 	}
 }
 
+// roleSnapshot returns a copy of the validator's recorded chamber role, or nil.
+func (pa *ChamberAssignment) roleSnapshot(validatorIndex int) *ChamberRole {
+	pa.mu.RLock()
+	defer pa.mu.RUnlock()
+	if r, ok := pa.roles[validatorIndex]; ok {
+		cp := *r
+		return &cp
+	}
+	return nil
+}
+
 func (pa *ChamberAssignment) IsInChamber(validatorIndex int, chamber ChamberID) bool {
 	pa.mu.RLock()
 	defer pa.mu.RUnlock()
@@ -565,6 +576,15 @@ func (tpc *ThreeChambersCoordinator) AssignProposing(validatorIndex int, slot ui
 		currentChamber := tpc.assignment.GetChamber(validatorIndex)
 		return fmt.Errorf("%w: validator %d is already in %s for slot %d epoch %d",
 			ErrProposerPowerExceeded, validatorIndex, currentChamber, slot, epoch)
+	}
+	// Audit run-10: roles holds one entry per validator. A Proposing
+	// assignment for a past epoch must never replace an Executive role
+	// recorded for a later epoch — that would erase the epoch-scoped scope
+	// exclusion and let the member propose/attest.
+	if cur := tpc.assignment.roleSnapshot(validatorIndex); cur != nil &&
+		cur.Chamber == ChamberExecutive && cur.Epoch > epoch {
+		return fmt.Errorf("%w: validator %d holds Executive role for epoch %d; refusing Proposing assignment for epoch %d",
+			ErrProposerPowerExceeded, validatorIndex, cur.Epoch, epoch)
 	}
 
 	tpc.assignment.Assign(validatorIndex, ChamberProposing, slot, epoch)

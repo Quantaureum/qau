@@ -514,12 +514,11 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 				}
 			}
 		}
-		coordinator := q.GetChambersCoordinator()
-		if coordinator != nil {
-			if err := coordinator.AssignProposing(proposerIdx, slot); err != nil {
-				tpfLog.Warnf("AssignProposing failed for proposer %d slot %d: %v", proposerIdx, slot, err)
-			}
-		}
+		// Audit run-10: this lookup is a read-only query used by public RPC
+		// handlers, election verifiers and network auth checks. Mutating the
+		// chamber role map here let a caller-chosen slot overwrite a current
+		// Executive role. The Proposing role is assigned by
+		// ThreeChambersFlow.ProposeBlock when a block is actually proposed.
 	}
 
 	return proposer, nil
