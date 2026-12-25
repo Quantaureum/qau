@@ -3698,11 +3698,11 @@ func (q *QuantumBridge) verifyQuantumSignature(msg *BridgeMessage) error {
 		return fmt.Errorf("quantum signature is invalid")
 	}
 
-	derivedAddr := pubKey.Address()
-	if derivedAddr.ToHexAddress() != msg.SourceAddress {
-		return fmt.Errorf("quantum public key does not match source address")
-	}
-
+	// Run-14 audit fix: the signer is authorized by the trusted key match
+	// above, not by SourceAddress. External-chain events carry the source-chain
+	// user in SourceAddress while the adapter's relayer/validator key signs the
+	// message, so requiring the signer's derived address to equal SourceAddress
+	// rejected every legitimate user event.
 	return nil
 }
 
