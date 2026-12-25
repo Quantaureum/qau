@@ -1088,6 +1088,7 @@ func (q *QPOS) pruneVRFAccumulatorLocked(currentEpoch uint64) {
 	for e := range q.epochVRFAccumulator {
 		if e < pruneCutoff {
 			delete(q.epochVRFAccumulator, e)
+			delete(q.epochVRFAccumulatorHeight, e)
 		}
 	}
 }

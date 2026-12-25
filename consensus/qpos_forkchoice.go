@@ -715,6 +715,7 @@ func (q *QPOS) AccumulateVRFOutput(epoch uint64, vrfOutput types.Hash) {
 		acc[i] ^= vrfOutput[i]
 	}
 	q.epochVRFAccumulator[epoch] = acc
+	delete(q.epochVRFAccumulatorHeight, epoch)
 
 	// SECURITY (R4-CORE-01): Invalidate the shuffle cache for epochs that
 	// depend on this epoch's VRF accumulator.
@@ -756,6 +757,7 @@ func (q *QPOS) AccumulateVRFOutput(epoch uint64, vrfOutput types.Hash) {
 		for e := range q.epochVRFAccumulator {
 			if e < pruneCutoff {
 				delete(q.epochVRFAccumulator, e)
+				delete(q.epochVRFAccumulatorHeight, e)
 			}
 		}
 	}
@@ -794,10 +796,23 @@ func (q *QPOS) invalidateDependentEpochStateLocked(srcEpoch uint64) {
 //
 // Thread-safety: acquires q.mu.
 func (q *QPOS) SetEpochVRFAccumulator(epoch uint64, accOnChain types.Hash) {
+	q.SetEpochVRFAccumulatorAtHeight(epoch, accOnChain, 0)
+}
+
+// SetEpochVRFAccumulatorAtHeight is SetEpochVRFAccumulator for a value taken
+// from a header at the given block height. The height is recorded alongside
+// the accumulator so the proposer-heal gate can tell a parent header's
+// mid-epoch accumulator apart from the running accumulator of a later local
+// block in the same epoch.
+func (q *QPOS) SetEpochVRFAccumulatorAtHeight(epoch uint64, accOnChain types.Hash, height uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	q.epochVRFAccumulator[epoch] = accOnChain
+	if q.epochVRFAccumulatorHeight == nil {
+		q.epochVRFAccumulatorHeight = make(map[uint64]uint64)
+	}
+	q.epochVRFAccumulatorHeight[epoch] = height
 
 	// VDF seed hardening (stage-2): kick off the async T-step evaluation
 	// for this epoch's accumulator so the shuffle for epoch+2 finds the
@@ -850,6 +865,7 @@ func (q *QPOS) SetEpochVRFAccumulator(epoch uint64, accOnChain types.Hash) {
 		for e := range q.epochVRFAccumulator {
 			if e < pruneCutoff {
 				delete(q.epochVRFAccumulator, e)
+				delete(q.epochVRFAccumulatorHeight, e)
 			}
 		}
 	}
@@ -887,6 +903,7 @@ func (q *QPOS) ClearEpochVRFAccumulatorsFrom(fromEpoch uint64) {
 	for e := range q.epochVRFAccumulator {
 		if e >= fromEpoch {
 			delete(q.epochVRFAccumulator, e)
+			delete(q.epochVRFAccumulatorHeight, e)
 			// Invalidate shuffle caches that depend on this epoch's
 			// accumulator (same policy as SetEpochVRFAccumulator).
 			q.invalidateDependentEpochStateLocked(e)
@@ -923,6 +940,14 @@ func (q *QPOS) GetEpochVRFAccumulator(epoch uint64) types.Hash {
 	return q.epochVRFAccumulator[epoch]
 }
 
+// GetEpochVRFAccumulatorHeight returns the block height of the header that
+// produced the stored accumulator for epoch, or 0 when unknown. Lock-safe.
+func (q *QPOS) GetEpochVRFAccumulatorHeight(epoch uint64) uint64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.epochVRFAccumulatorHeight[epoch]
+}
+
 // SetVRFPersistCallback registers the R58-VRF-PERSIST persistence hook called
 // (under q.mu) after every authoritative SetEpochVRFAccumulator commit.
 // node.go registers it to durably record the accumulator in the block store.
@@ -947,6 +972,7 @@ func (q *QPOS) SetAllEpochVRFAccumulators(accs map[uint64]types.Hash) {
 			continue
 		}
 		q.epochVRFAccumulator[e] = acc
+		delete(q.epochVRFAccumulatorHeight, e)
 		// Invalidate shuffle caches that depend on this epoch's accumulator
 		// (same policy as SetEpochVRFAccumulator).
 		q.invalidateDependentEpochStateLocked(e)
@@ -1542,6 +1568,7 @@ func (q *QPOS) reanchorSlotRoots(roots map[uint64]types.Hash, vrfAccUpdates map[
 				// reorged away). Store it explicitly so the seed logic reads a
 				// deterministic value rather than a stale one.
 				q.epochVRFAccumulator[e] = v
+				delete(q.epochVRFAccumulatorHeight, e)
 			}
 			// QR-21: a reorg that rewrites epoch e's accumulator invalidates any
 			// VDF stand-down pin that was derived from the old accumulator (the

@@ -8308,7 +8308,7 @@ func (n *Node) startServices() error {
 						// R54-ACC (2026-08-07): Rebuild the per-epoch accumulator from
 						// the ON-CHAIN header value (deterministic across nodes), not
 						// by re-XOR-ing VRF outputs (path-asymmetric → fork).
-						qpos.SetEpochVRFAccumulator(blk.Header.Epoch, blk.Header.VRFAccumulator)
+						qpos.SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
 						replayAccs[blk.Header.Epoch] = blk.Header.VRFAccumulator
 						if blk.Header.Epoch >= lastEpoch {
 							lastEpoch = blk.Header.Epoch
@@ -10248,7 +10248,7 @@ func (n *Node) blockInsertLoop() {
 						// asymmetry between those paths diverged the accumulator →
 						// different proposer → chain fork. The header value is
 						// identical on every node, so this converges deterministically.
-						n.blockProducer.QPOS().SetEpochVRFAccumulator(blk.Header.Epoch, blk.Header.VRFAccumulator)
+						n.blockProducer.QPOS().SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
 						if blk.Header.RANDAOReveal != (types.Hash{}) {
 							if blk.Header.Slot%consensus.SlotsPerEpoch == 0 {
 								n.blockProducer.QPOS().SetEpochBlockRoot(blk.Header.Epoch, blockHash)
