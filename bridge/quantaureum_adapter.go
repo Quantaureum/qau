@@ -1050,7 +1050,7 @@ func (q *QuantaureumChainAdapter) VerifyBurnTransaction(ctx context.Context, req
 	if !ok {
 		return false, fmt.Errorf("R38-P1-11 DEEP: validator %x has no registered Dilithium3 pubkey for burn signature verification", req.ValidatorAddr)
 	}
-	signedMsg := burnSignedMessage(txHash, req)
+	signedMsg := burnIntentSigningMessage(req)
 	if !pub.Verify(signedMsg, req.Signature) {
 		return false, fmt.Errorf("R38-P1-11 DEEP: burn signature verification failed")
 	}
@@ -1218,22 +1218,46 @@ func isZeroAddress(addr types.Address) bool {
 	return true
 }
 
-// burnSignedMessage is the canonical message the validator signs for a
-// burn-intent proof: sha3-256(txHash || validatorAddr || fundingEpoch || amount).
-// Used by adapters that verify req.Signature against the validator pubkey.
-func burnSignedMessage(txHash string, req *BurnVerificationRequest) []byte {
-	// We sign over the SHA3-256 of the concat — same digest on both sides.
-	// NOTE: For Quantaureum adapters where signature verification is
-	// optional, this helper is only invoked when req.Signature is non-empty
-	// AND the validator pubkey is registered.
+// burnIntentSigningMessage returns the canonical pre-signing digest for a
+// burn-intent proof. The burn signature is embedded inside the burn
+// transaction's calldata, so it cannot commit to the transaction hash (which
+// depends on that signature). It instead binds domain, chain, validator,
+// funding epoch, beneficiary, and the exact 32-byte ABI amount word; the
+// transaction hash is authenticated separately by receipt/tx lookup and the
+// burn-proof consumption registry.
+func burnIntentSigningMessage(req *BurnVerificationRequest) []byte {
+	if req == nil {
+		return nil
+	}
 	h := sha3.New256()
-	_, _ = h.Write([]byte(txHash))
+	domain := []byte("quantaureum.burn-intent.v1")
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(domain)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(domain)
+	chain := []byte(string(req.ChainID))
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(chain)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(chain)
 	_, _ = h.Write(req.ValidatorAddr[:])
 	var epochBytes [8]byte
 	binary.BigEndian.PutUint64(epochBytes[:], req.FundingEpoch)
 	_, _ = h.Write(epochBytes[:])
-	_, _ = h.Write(req.Amount.Bytes())
+	_, _ = h.Write(req.Beneficiary[:])
+	var amountWord [32]byte
+	if req.Amount != nil && req.Amount.Sign() >= 0 && req.Amount.BitLen() <= 256 {
+		req.Amount.FillBytes(amountWord[:])
+	}
+	_, _ = h.Write(amountWord[:])
 	return h.Sum(nil)
+}
+
+// burnSignedMessage is retained for callers/tests that still pass a tx hash.
+// The txHash argument is intentionally ignored: signing over the tx hash is a
+// circular dependency (the hash commits to the calldata containing this
+// signature), so validators sign the transaction-independent intent digest.
+func burnSignedMessage(_ string, req *BurnVerificationRequest) []byte {
+	return burnIntentSigningMessage(req)
 }
 
 // RegisterValidatorPubKey registers the Dilithium3 public key for a

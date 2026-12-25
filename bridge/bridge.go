@@ -718,10 +718,13 @@ type ChainAdapter interface {
 //     signer depending on adapter semantics
 //   - FundingEpoch: the epoch the burn claims to fund; matched against
 //     calldata
-//   - Signature: optional Dilithium3 signature over (txHash,
-//     validatorAddr, fundingEpoch, amount); adapters that do not support
-//     signature verification MUST leave this nil and continue with
-//     calldata-only checks
+//   - Signature: optional Dilithium3 signature over the transaction-
+//     independent burn intent (domain || chainID || validatorAddr ||
+//     fundingEpoch || beneficiary || amount). It must not cover TxHash:
+//     the signature lives inside the burn calldata, so committing to the
+//     transaction hash would be circular and un-signable. Adapters that do
+//     not support signature verification MUST leave this nil and continue
+//     with calldata-only checks
 //   - Beneficiary: L1 address that should receive the unwrapped asset;
 //     matched against the calldata beneficiary and (where applicable)
 //     receipt logs

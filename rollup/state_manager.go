@@ -362,6 +362,87 @@ func (sm *StateManager) archiveStateSnapshot(stateRoot types.Hash, states map[ty
 	}
 }
 
+// applyTxLocked applies one L2 transaction to sm.accountStates. The caller
+// must hold sm.mu and is responsible for restoring a snapshot when an error is
+// returned. It returns the gas consumed by the transaction.
+func (sm *StateManager) applyTxLocked(tx *RollupTransaction) (uint64, error) {
+	if err := sm.validateBatchTxAuthorization(tx); err != nil {
+		return 0, err
+	}
+	fromAcc := sm.getOrCreateAccount(tx.From)
+	if fromAcc.Nonce != tx.Nonce {
+		return 0, ErrInvalidStateTransition
+	}
+
+	gasCost := new(big.Int).Mul(
+		new(big.Int).SetUint64(tx.GasLimit),
+		new(big.Int).SetUint64(tx.GasPrice),
+	)
+	// R9-RP-001 FIX: Treat nil Value as zero to prevent nil pointer panic.
+	txValue := tx.Value
+	if txValue == nil {
+		txValue = big.NewInt(0)
+	}
+	// Audit 2026-12-15: reject negative tx value. A negative value makes
+	// totalCost negative (balance check passes) and Sub(balance, cost)
+	// credits the sender with |value|, minting L2 balance.
+	if txValue.Sign() < 0 {
+		return 0, ErrInvalidStateTransition
+	}
+
+	// RLLP- (2026-07-16): Withdrawal burn semantics. When BridgeAddress is
+	// configured and this tx sends value to it, the value is BURNED from L2
+	// supply (deducted from sender, NOT credited to the bridge account). The
+	// burn is checked BEFORE the contract-call path so even a bridge address
+	// with code cannot accumulate withdrawn value.
+	isWithdrawalBurn := sm.config != nil &&
+		sm.config.BridgeAddress != (types.Address{}) &&
+		tx.To != nil &&
+		*tx.To == sm.config.BridgeAddress
+
+	if isWithdrawalBurn {
+		totalCost := new(big.Int).Add(txValue, gasCost)
+		if fromAcc.Balance.Cmp(totalCost) < 0 {
+			return 0, ErrInvalidStateTransition
+		}
+		fromAcc.Balance.Sub(fromAcc.Balance, totalCost)
+		fromAcc.Nonce++
+		return tx.GasLimit, nil
+	}
+
+	// W-P0-2: Determine if this tx targets a contract (has code).
+	isContractCall := false
+	if tx.To != nil {
+		toAcc := sm.getOrCreateAccount(*tx.To)
+		if toAcc.CodeHash != (types.Hash{}) {
+			isContractCall = true
+		}
+	}
+
+	if isContractCall && sm.executor != nil {
+		totalNeeded := new(big.Int).Add(txValue, gasCost)
+		if fromAcc.Balance.Cmp(totalNeeded) < 0 {
+			return 0, ErrInvalidStateTransition
+		}
+		fromAcc.Balance.Sub(fromAcc.Balance, gasCost)
+		fromAcc.Nonce++
+		return sm.executeContractCall(tx, txValue), nil
+	}
+
+	// Simple transfer (existing behavior — no code or no executor).
+	totalCost := new(big.Int).Add(txValue, gasCost)
+	if fromAcc.Balance.Cmp(totalCost) < 0 {
+		return 0, ErrInvalidStateTransition
+	}
+	fromAcc.Balance.Sub(fromAcc.Balance, totalCost)
+	fromAcc.Nonce++
+	if tx.To != nil {
+		toAcc := sm.getOrCreateAccount(*tx.To)
+		toAcc.Balance.Add(toAcc.Balance, txValue)
+	}
+	return tx.GasLimit, nil
+}
+
 // processBatchLocked executes a batch without acquiring the mutex. The caller
 // must hold sm.mu.
 // Rollback handling: ProcessBatch archives a deep-copy pre-state snapshot
@@ -380,129 +461,73 @@ func (sm *StateManager) processBatchLocked(prevStateRoot types.Hash, txs []*Roll
 	var totalGasUsed uint64
 
 	for _, tx := range txs {
-		if err := sm.validateBatchTxAuthorization(tx); err != nil {
+		gasUsed, err := sm.applyTxLocked(tx)
+		if err != nil {
 			return types.Hash{}, 0, err
 		}
-		fromAcc := sm.getOrCreateAccount(tx.From)
-		if fromAcc.Nonce != tx.Nonce {
+		// R8-RP-002 FIX: Safe gas addition with overflow check.
+		newTotal, err := qvm.SafeAddGas(totalGasUsed, gasUsed)
+		if err != nil {
 			return types.Hash{}, 0, ErrInvalidStateTransition
 		}
-
-		gasCost := new(big.Int).Mul(
-			new(big.Int).SetUint64(tx.GasLimit),
-			new(big.Int).SetUint64(tx.GasPrice),
-		)
-		// R9-RP-001 FIX: Treat nil Value as zero to prevent nil pointer panic.
-		txValue := tx.Value
-		if txValue == nil {
-			txValue = big.NewInt(0)
-		}
-		// Audit 2026-12-15: reject negative tx value. A negative value makes
-		// totalCost negative (balance check passes) and Sub(balance, cost)
-		// credits the sender with |value|, minting L2 balance.
-		if txValue.Sign() < 0 {
+		// R9-RP-003 FIX: Check batch-level gas limit.
+		if sm.config != nil && newTotal > sm.config.GasLimit {
 			return types.Hash{}, 0, ErrInvalidStateTransition
 		}
-
-		// RLLP- (2026-07-16): Withdrawal burn semantics. When
-		// BridgeAddress is configured and this tx sends value to it, the
-		// value is BURNED from L2 supply (deducted from sender, NOT credited
-		// to the bridge account). This maintains the L2 supply invariant:
-		// every L1 release corresponds 1:1 to an L2 burn. Without this, the
-		// bridge account on L2 would accumulate tokens that are also
-		// released on L1 — a double-spend. The burn is checked BEFORE the
-		// contract-call path so that even if the bridge address somehow has
-		// code deployed to it, withdrawal value is still burned (defense in
-		// depth).
-		isWithdrawalBurn := sm.config != nil &&
-			sm.config.BridgeAddress != (types.Address{}) &&
-			tx.To != nil &&
-			*tx.To == sm.config.BridgeAddress
-
-		if isWithdrawalBurn {
-			// Deduct value + gas from sender, increment nonce, but DO NOT
-			// credit the bridge account. The value is removed from L2
-			// circulation entirely.
-			totalCost := new(big.Int).Add(txValue, gasCost)
-			if fromAcc.Balance.Cmp(totalCost) < 0 {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			fromAcc.Balance.Sub(fromAcc.Balance, totalCost)
-			fromAcc.Nonce++
-			// R8-RP-002 FIX: Safe gas addition with overflow check.
-			newTotal, err := qvm.SafeAddGas(totalGasUsed, tx.GasLimit)
-			if err != nil {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			// R9-RP-003 FIX: Check batch-level gas limit.
-			if sm.config != nil && newTotal > sm.config.GasLimit {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			totalGasUsed = newTotal
-			// Intentionally do NOT credit txValue to the bridge account —
-			// the value is burned. L1 release happens separately via
-			// ProcessFinalizedBatch → L1Bridge.ProcessWithdrawal.
-			continue
-		}
-
-		// W-P0-2: Determine if this tx targets a contract (has code).
-		isContractCall := false
-		if tx.To != nil {
-			toAcc := sm.getOrCreateAccount(*tx.To)
-			if toAcc.CodeHash != (types.Hash{}) {
-				isContractCall = true
-			}
-		}
-
-		if isContractCall && sm.executor != nil {
-			// W-P0-2: Contract call — route to QVM.
-			// QVM handles value transfer via StateDB; we only deduct gas here.
-			totalNeeded := new(big.Int).Add(txValue, gasCost)
-			if fromAcc.Balance.Cmp(totalNeeded) < 0 {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			fromAcc.Balance.Sub(fromAcc.Balance, gasCost)
-			fromAcc.Nonce++
-
-			gasUsed := sm.executeContractCall(tx, txValue)
-
-			// R8-RP-002: Safe gas addition with overflow check.
-			newTotal, err := qvm.SafeAddGas(totalGasUsed, gasUsed)
-			if err != nil {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			if sm.config != nil && newTotal > sm.config.GasLimit {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			totalGasUsed = newTotal
-		} else {
-			// Simple transfer (existing behavior — no code or no executor).
-			totalCost := new(big.Int).Add(txValue, gasCost)
-			if fromAcc.Balance.Cmp(totalCost) < 0 {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			fromAcc.Balance.Sub(fromAcc.Balance, totalCost)
-			fromAcc.Nonce++
-			// R8-RP-002 FIX: Use safe addition to prevent uint64 overflow.
-			newTotal, err := qvm.SafeAddGas(totalGasUsed, tx.GasLimit)
-			if err != nil {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			// R9-RP-003 FIX: Check batch-level gas limit.
-			if sm.config != nil && newTotal > sm.config.GasLimit {
-				return types.Hash{}, 0, ErrInvalidStateTransition
-			}
-			totalGasUsed = newTotal
-
-			if tx.To != nil {
-				toAcc := sm.getOrCreateAccount(*tx.To)
-				toAcc.Balance.Add(toAcc.Balance, txValue)
-			}
-		}
+		totalGasUsed = newTotal
 	}
 
 	newRoot := sm.computeStateRoot()
 	return newRoot, totalGasUsed, nil
+}
+
+// ProcessBatchSkippingInvalid executes a batch like ProcessBatch, but an
+// individual transaction that fails validation or state application is rolled
+// back and skipped instead of discarding the whole batch. The caller receives
+// the applied and dropped transaction slices so it can rewrite the batch
+// header/transactions deterministically before submission/anchor. A failure to
+// match prevStateRoot remains a batch-level error.
+func (sm *StateManager) ProcessBatchSkippingInvalid(batchIndex uint64, prevStateRoot types.Hash, txs []*RollupTransaction) (types.Hash, uint64, []*RollupTransaction, []*RollupTransaction, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	if len(sm.accountStates) > 0 {
+		if prevStateRoot != sm.computeStateRoot() {
+			return types.Hash{}, 0, nil, nil, ErrInvalidStateTransition
+		}
+	}
+	if _, exists := sm.stateHistory[prevStateRoot]; !exists {
+		sm.archiveStateSnapshot(prevStateRoot, sm.accountStates)
+	}
+
+	kept := make([]*RollupTransaction, 0, len(txs))
+	dropped := make([]*RollupTransaction, 0)
+	var totalGasUsed uint64
+	for _, tx := range txs {
+		snapshot := deepCopyAccounts(sm.accountStates)
+		gasUsed, err := sm.applyTxLocked(tx)
+		if err == nil {
+			var newTotal uint64
+			newTotal, err = qvm.SafeAddGas(totalGasUsed, gasUsed)
+			if err == nil && sm.config != nil && newTotal > sm.config.GasLimit {
+				err = ErrInvalidStateTransition
+			}
+			if err == nil {
+				totalGasUsed = newTotal
+			}
+		}
+		if err != nil {
+			sm.accountStates = snapshot
+			dropped = append(dropped, tx)
+			continue
+		}
+		kept = append(kept, tx)
+	}
+
+	newRoot := sm.computeStateRoot()
+	sm.stateRoots[batchIndex] = newRoot
+	sm.archiveStateSnapshot(newRoot, sm.accountStates)
+	return newRoot, totalGasUsed, kept, dropped, nil
 }
 
 // executeContractCall routes a contract call to the QVM and handles gas
