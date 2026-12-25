@@ -2027,7 +2027,9 @@ func (a *forkRecoveryBackend) RollbackToFork(forkHeight uint64) (int, error) {
 		a.node.currentBlock = ancestor
 	}
 	if a.node.syncer != nil {
-		a.node.syncer.UpdateCurrentHeight(forkHeight - 1)
+		// GHSA-xwvp-f45j-9xvq (H-04): rollback requires rewinding cached
+		// heights, not the monotonic UpdateCurrentHeight used for forward progress.
+		a.node.syncer.ResetHeightForRollback(forkHeight - 1)
 	}
 	a.node.mu.Unlock()
 

@@ -4268,6 +4268,23 @@ func (s *Syncer) UpdateCurrentHeight(height uint64) {
 	s.clearSyncFlagIfCaughtUpLocked()
 }
 
+// ResetHeightForRollback rewinds the syncer's cached heights after a fork
+// rollback. Unlike UpdateCurrentHeight (which is monotonic for normal block
+// advance), this must be able to move currentHeight/stateVerifiedHeight down
+// to the new canonical tip or sync/replay remains wedged at the old fork.
+func (s *Syncer) ResetHeightForRollback(height uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.currentHeight = height
+	if s.stateVerifiedHeight > height {
+		s.stateVerifiedHeight = height
+	}
+	if s.startHeight > height {
+		s.startHeight = height
+	}
+	s.clearSyncFlagIfCaughtUpLocked()
+}
+
 // IsSyncing returns whether the syncer is currently syncing.
 //
 // R38-Plan Batch 0.4 (2026-08-01): syncActive is the authoritative signal
