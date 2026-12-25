@@ -4524,6 +4524,7 @@ func (n *Node) initSyncer() error {
 	// GHSA-qxc5-mcj7-wpwv: sync/validation uses the same QVM SSTORE refund
 	// activation height as block production.
 	n.syncer.SetQVMRefundFixActivationHeight(n.config.QVMRefundFixActivationHeight)
+	n.syncer.SetChainIDActivationHeight(n.config.ChainIDActivationHeight)
 	// TSS: Set validator address for auto-discovery (peers auto-register Address→PeerID mapping)
 	if n.blockProducer != nil {
 		n.syncer.SetValidatorAddress(n.blockProducer.ValidatorAddr())
@@ -6276,6 +6277,7 @@ func (n *Node) replayBlocksToRestoreState() error {
 			// restored state can never match the canonical header root, which
 			// is precisely the M4 "rebuild keeps mismatching" shape.
 			BaseFee:     blk.Header.BaseFee,
+			ChainID:     executionChainID(n.config.ChainIDActivationHeight, height, n.chainID),
 			BlockHashes: blockHashes,
 		}
 

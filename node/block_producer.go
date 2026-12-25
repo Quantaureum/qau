@@ -3396,6 +3396,7 @@ func (bp *BlockProducer) buildBlock(
 			Coinbase:    bp.validatorAddr,
 			GasLimit:    bp.node.config.MaxGasLimit,
 			BaseFee:     baseFee,
+			ChainID:     executionChainID(bp.node.config.ChainIDActivationHeight, newHeight, bp.node.chainID),
 			BlockHashes: blockHashes,
 		}
 

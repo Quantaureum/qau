@@ -146,6 +146,8 @@ type Syncer struct {
 	stateDB        *state.StateDB
 	blockValidator *core.BlockValidator
 	networkID      uint64 // audit-fix R5-M1: from node config
+	// GHSA-xwvp-f45j-9xvq (H-01): arm execution BlockContext.ChainID from this height.
+	chainIDActivationHeight uint64
 
 	// txPool reference for cleaning up confirmed transactions when
 	// receiving blocks from other validators.
@@ -750,6 +752,12 @@ func (s *Syncer) SetUnstakeWithdrawActivationHeight(height uint64) {
 // SetQVMRefundFixActivationHeight sets the first block height at which the QVM
 // SSTORE refund accounting fix (GHSA-qxc5-mcj7-wpwv) is active during sync and
 // block validation.
+// SetChainIDActivationHeight arms execution BlockContext.ChainID population
+// from the given block height (GHSA-xwvp H-01). 0 keeps legacy behavior.
+func (s *Syncer) SetChainIDActivationHeight(height uint64) {
+	s.chainIDActivationHeight = height
+}
+
 func (s *Syncer) SetQVMRefundFixActivationHeight(height uint64) {
 	s.qvmRefundFixActivationHeight = height
 }
@@ -2844,6 +2852,7 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		// causing strictStateRoot validators to reject the block (DoS) or
 		// silently fork when strictStateRoot is off.
 		BaseFee:     blk.Header.BaseFee,
+		ChainID:     executionChainID(s.chainIDActivationHeight, blk.Header.Height, blk.Header.ChainID),
 		BlockHashes: blockHashes,
 	}
 

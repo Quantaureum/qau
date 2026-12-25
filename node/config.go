@@ -418,6 +418,11 @@ type Config struct {
 	// rejects same-slot extensions (header.Slot <= parent.Slot). 0/unset =
 	// legacy behavior for historical replay. MUST be identical on every node.
 	SlotMonotonicityActivationHeight uint64 `json:"slotMonotonicityActivationHeight,omitempty"`
+	// GHSA-xwvp-f45j-9xvq (H-01): first block height at which execution
+	// BlockContext.ChainID is populated (CHAINID returns the chain ID instead
+	// of 0). 0/unset = legacy behavior for historical replay. MUST be
+	// identical on every node.
+	ChainIDActivationHeight uint64 `json:"chainIDActivationHeight,omitempty"`
 	// GHSA-qxc5-mcj7-wpwv: first block height at which QVM transaction-level
 	// SSTORE refund accounting is enforced (refunds settled once for surviving
 	// work, rolled back on failure/revert, and never paid as spendable sub-call
