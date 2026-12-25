@@ -2566,10 +2566,6 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
-	if vote1.Height != vote2.Height {
-		return ErrSlashingEvidenceInvalid
-	}
-
 	// R41-L5SLASH-04 (2026-08-03) FIX: Verify both votes are at the same
 	// round and of the same Type. These two checks already exist in
 	// `VerifyDoubleSigningEvidence` (lines ~763, ~777, added by R35-P0-05
@@ -2604,8 +2600,25 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
-	if vote1.BlockHash == vote2.BlockHash {
-		return ErrSlashingEvidenceInvalid
+	// RUN-13: Attestation votes store the attestation slot in Height, so a
+	// same-epoch conflicting attestation pair (as detected by QPOS
+	// checkSurroundVote) may come from two different slots. For those votes
+	// accept any genuine checkpoint conflict instead of requiring equal
+	// heights; block votes keep the same-height requirement.
+	if vote1.Type == VoteTypeAttestation {
+		sameSlotConflict := vote1.Height == vote2.Height && vote1.BlockHash != vote2.BlockHash
+		sourceConflict := vote1.SourceEpoch == vote2.SourceEpoch && vote1.SourceRoot != vote2.SourceRoot
+		targetConflict := vote1.TargetEpoch == vote2.TargetEpoch && vote1.TargetRoot != vote2.TargetRoot
+		if !sameSlotConflict && !sourceConflict && !targetConflict {
+			return ErrSlashingEvidenceInvalid
+		}
+	} else {
+		if vote1.Height != vote2.Height {
+			return ErrSlashingEvidenceInvalid
+		}
+		if vote1.BlockHash == vote2.BlockHash {
+			return ErrSlashingEvidenceInvalid
+		}
 	}
 
 	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
