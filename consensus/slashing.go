@@ -143,6 +143,12 @@ type SlashingEvidence struct {
 	// distributor interface (RewardDistributor below) is wired in by the
 	// node on startup via SlashManager.SetRewardDistributor.
 	Whistleblower types.Address
+
+	// GHSA-xwvp C-03: optional inline Dilithium3 public key for on-chain
+	// permanent-slash evidence. When present, verification is self-contained
+	// (and the key must derive ValidatorAddr), avoiding dependence on mutable
+	// node-local validator registries during historical replay.
+	ValidatorPubKey []byte
 }
 
 // SlashingRecord records a slashing event
@@ -370,6 +376,90 @@ type SlashingManager struct {
 	broadcastDeadLetters      []*broadcastDeadLetter
 	broadcastDeadLettersMu    sync.Mutex
 	broadcastDeadLettersCount uint64 // atomic counter for metrics
+
+	// GHSA-xwvp C-03: local queue of permanent-slash evidence waiting to be
+	// committed in a block header. Protected by mu (slash holds it).
+	permanentEvidenceQueue []*SlashingEvidence
+}
+
+const maxPendingPermanentEvidence = 64
+
+// queuePermanentEvidenceLocked appends a permanent-ban evidence proof to the
+// block-commit queue, deduplicating by (validator, height, reason). Caller
+// must hold sm.mu.
+func (sm *SlashingManager) queuePermanentEvidenceLocked(evidence *SlashingEvidence) {
+	if evidence == nil || !PermanentSlashEvidenceReason(evidence.Reason) {
+		return
+	}
+	cp := deepCopyPermanentEvidence(evidence)
+	if len(cp.ValidatorPubKey) == 0 && sm.validatorMgr != nil {
+		if pub, err := sm.validatorMgr.GetPublicKey(cp.ValidatorAddr); err == nil && pub != nil {
+			cp.ValidatorPubKey = pub.Bytes()
+		}
+	}
+	for _, existing := range sm.permanentEvidenceQueue {
+		if existing != nil && existing.ValidatorAddr == evidence.ValidatorAddr &&
+			existing.Height == evidence.Height && existing.Reason == evidence.Reason {
+			return
+		}
+	}
+	if len(sm.permanentEvidenceQueue) >= maxPendingPermanentEvidence {
+		copy(sm.permanentEvidenceQueue, sm.permanentEvidenceQueue[1:])
+		sm.permanentEvidenceQueue[len(sm.permanentEvidenceQueue)-1] = nil
+		sm.permanentEvidenceQueue = sm.permanentEvidenceQueue[:len(sm.permanentEvidenceQueue)-1]
+	}
+	sm.permanentEvidenceQueue = append(sm.permanentEvidenceQueue, cp)
+}
+
+// PendingPermanentSlashEvidence returns up to max queued permanent-ban proofs.
+func (sm *SlashingManager) PendingPermanentSlashEvidence(max int) []*SlashingEvidence {
+	if max <= 0 {
+		return nil
+	}
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	n := len(sm.permanentEvidenceQueue)
+	if n > max {
+		n = max
+	}
+	out := make([]*SlashingEvidence, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, deepCopyPermanentEvidence(sm.permanentEvidenceQueue[i]))
+	}
+	return out
+}
+
+// MarkPermanentSlashEvidenceCommitted removes proofs that were included in a
+// block (identified by canonical encoded bytes) from the local queue.
+func (sm *SlashingManager) MarkPermanentSlashEvidenceCommitted(encoded []byte) {
+	if len(encoded) == 0 {
+		return
+	}
+	committed, err := DecodePermanentSlashEvidence(encoded)
+	if err != nil || len(committed) == 0 {
+		return
+	}
+	isCommitted := func(ev *SlashingEvidence) bool {
+		for _, c := range committed {
+			if c != nil && ev != nil && c.ValidatorAddr == ev.ValidatorAddr &&
+				c.Height == ev.Height && c.Reason == ev.Reason {
+				return true
+			}
+		}
+		return false
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	kept := sm.permanentEvidenceQueue[:0]
+	for _, ev := range sm.permanentEvidenceQueue {
+		if !isCommitted(ev) {
+			kept = append(kept, ev)
+		}
+	}
+	for i := len(kept); i < len(sm.permanentEvidenceQueue); i++ {
+		sm.permanentEvidenceQueue[i] = nil
+	}
+	sm.permanentEvidenceQueue = kept
 }
 
 // broadcastDeadLetter is a single entry in the SlashManager dead-letter
@@ -1180,6 +1270,9 @@ func (sm *SlashingManager) slash(evidence *SlashingEvidence, timestamp int64) (*
 	if err := sm.recordSlashing_locally(evidence, slashAmount, shouldJail, jailUntil, timestamp, offenseKey); err != nil {
 		slashingLogger.Errorf("failed to record slashing locally: %v", err)
 		return nil, err
+	}
+	if permanent {
+		sm.queuePermanentEvidenceLocked(evidence)
 	}
 
 	// Create record for return value (local slashing was performed above)

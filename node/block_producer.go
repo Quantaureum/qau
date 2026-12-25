@@ -2178,6 +2178,9 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 		}
 		applyEpochStakePenalties(bp.qpos, buildState.stakePenalties)
 	}
+	if bp.qpos != nil && len(newBlock.Header.PermanentSlashEvidence) > 0 {
+		bp.qpos.MarkPermanentSlashEvidenceCommitted(newBlock.Header.PermanentSlashEvidence)
+	}
 
 	// Replace live state with our built state (and sync syncer's reference)
 	if stateCopy != nil {
@@ -3347,6 +3350,38 @@ func (bp *BlockProducer) buildBlock(
 		return nil
 	}
 
+	// GHSA-xwvp C-03: commit any locally queued permanent-slash evidence into
+	// this block header and apply the deterministic state transition before
+	// transaction execution, matching sync/replay ordering.
+	var permanentSlashEvidence []byte
+	if stateDB != nil && newHeight >= bp.node.config.PermanentSlashActivationHeight && bp.qpos != nil {
+		vs := bp.qpos.GetValidatorSet()
+		lookup := validatorSetPubKeyLookup(vs)
+		pending := bp.qpos.PendingPermanentSlashEvidence(maxPermanentSlashEvidencePerBlock)
+		accepted := make([]*consensus.SlashingEvidence, 0, len(pending))
+		for _, ev := range pending {
+			if ev == nil || txpool.IsPermanentlySlashedInState(stateDB, ev.ValidatorAddr) {
+				continue
+			}
+			if err := consensus.VerifyPermanentSlashEvidence(ev, blockTimestamp, lookup); err != nil {
+				bpLog.Warn("dropping invalid queued permanent-slash evidence for %x: %v", ev.ValidatorAddr[:8], err)
+				continue
+			}
+			accepted = append(accepted, ev)
+		}
+		if len(accepted) > 0 {
+			encoded, encErr := consensus.EncodePermanentSlashEvidence(accepted)
+			if encErr != nil {
+				bpLog.Warn("encoding permanent-slash evidence failed: %v", encErr)
+			} else {
+				for _, ev := range accepted {
+					txpool.ApplyPermanentSlash(stateDB, ev.ValidatorAddr)
+				}
+				permanentSlashEvidence = encoded
+			}
+		}
+	}
+
 	if len(txs) > 0 && stateDB != nil {
 		// AUDIT (2026) R4-ZK-03: Use the shared persistent privacy store
 		// so nullifiers survive across executor instances and node restarts.
@@ -3367,17 +3402,8 @@ func (bp *BlockProducer) buildBlock(
 		// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as
 		// sync/validation and node replay.
 		executor.SetQVMRefundFixActivationHeight(bp.node.config.QVMRefundFixActivationHeight)
-		// R123-GHSA-m3h2 / GHSA-xwvp-f45j-9xvq (C-03): block withdraw-unstake
-		// claims from permanently slashed accounts using height-indexed
-		// persisted slashing records, matching restart replay. Fall back to
-		// in-memory QPOS only when no block store is configured (tests).
-		if bp.node.blockStore != nil && bp.node.blockStore.GetDB() != nil {
-			executor.SetUnstakeLedgerPermanentSlashLookup(makePermanentSlashLookup(bp.node.blockStore.GetDB()))
-		} else if bp.qpos != nil {
-			executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
-				return bp.qpos.IsPermanentlySlashedAddress(addr)
-			})
-		}
+		// GHSA-xwvp C-03: withdraw gate reads the consensus StateDB permanent
+		// slash marker applied above; no node-local lookup is installed.
 
 		blockHashes := make(map[uint64]types.Hash)
 		if bp.node.blockStore != nil {
@@ -3713,7 +3739,7 @@ func (bp *BlockProducer) buildBlock(
 		// as zero-gas pre-execution failures is semantically empty (zero state
 		// delta) and IS covered by this check — as it should be, since its
 		// root must equal the parent root exactly like an empty block.
-		if len(txs) == 0 && slot > 0 && slot%consensus.SlotsPerEpoch != 0 &&
+		if len(txs) == 0 && len(permanentSlashEvidence) == 0 && slot > 0 && slot%consensus.SlotsPerEpoch != 0 &&
 			ProposerRootSelfCheckActive(consensus.SlotToEpoch(slot)) &&
 			buildState != nil && buildState.parentBlock != nil && buildState.parentBlock.Header != nil {
 			if parentRoot := buildState.parentBlock.Header.StateRoot; stateRoot != parentRoot {
@@ -3862,6 +3888,8 @@ func (bp *BlockProducer) buildBlock(
 			FinalizedEpoch: finalizedEpoch,
 			BlobGasUsed:    blobGasUsed,
 			ExcessBlobGas:  excessBlobGas,
+
+			PermanentSlashEvidence: permanentSlashEvidence,
 		},
 		Transactions: txs,
 	}
@@ -4664,6 +4692,9 @@ func (bp *BlockProducer) produceBlock(slot uint64) {
 			return
 		}
 		applyEpochStakePenalties(bp.qpos, buildState.stakePenalties)
+	}
+	if bp.qpos != nil && len(newBlock.Header.PermanentSlashEvidence) > 0 {
+		bp.qpos.MarkPermanentSlashEvidenceCommitted(newBlock.Header.PermanentSlashEvidence)
 	}
 
 	if stateCopy != nil {

@@ -287,7 +287,10 @@ type BlockValidator struct {
 	// rejects same-slot extensions (header.Slot <= parent.Slot). 0 leaves
 	// legacy historical replay behavior unchanged.
 	slotMonotonicityActivationHeight uint64
-	devMode                          bool
+	// GHSA-xwvp-f45j-9xvq (C-03): first block height at which header
+	// permanent-slash evidence is validated (0 = active from genesis).
+	permanentSlashActivationHeight uint64
+	devMode                        bool
 	// signingVerifier verifies Dilithium3 transaction signatures in blocks.
 	// When set, validateTransactions batch-verifies all tx signatures in parallel.
 	// SECURITY FIX: Without this, a malicious proposer could include
@@ -586,6 +589,14 @@ func (v *BlockValidator) SetSlotMonotonicityActivationHeight(height uint64) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.slotMonotonicityActivationHeight = height
+}
+
+// SetPermanentSlashActivationHeight arms block-header permanent-slash evidence
+// validation from the configured block height onward (GHSA-xwvp C-03).
+func (v *BlockValidator) SetPermanentSlashActivationHeight(height uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.permanentSlashActivationHeight = height
 }
 
 func (v *BlockValidator) SetNonceReader(nr NonceReader) {
@@ -1039,6 +1050,31 @@ func (v *BlockValidator) ValidateHeader(header, parent *encoding.BlockHeader) er
 	if slotMonotonicityHeight > 0 && header.Height >= slotMonotonicityHeight && header.Slot <= parent.Slot {
 		return fmt.Errorf("%w: same-slot or backwards slot extension: header slot %d <= parent slot %d",
 			ErrInvalidTimestamp, header.Slot, parent.Slot)
+	}
+
+	// GHSA-xwvp-f45j-9xvq (C-03): validate committed permanent-slash evidence.
+	if len(header.PermanentSlashEvidence) > 0 {
+		v.mu.RLock()
+		slashHeight := v.permanentSlashActivationHeight
+		lookup := v.validatorLookup
+		v.mu.RUnlock()
+		if header.Height < slashHeight {
+			return fmt.Errorf("%w: permanent slash evidence before activation height %d",
+				ErrInvalidTimestamp, slashHeight)
+		}
+		evidence, err := consensus.DecodePermanentSlashEvidence(header.PermanentSlashEvidence)
+		if err != nil {
+			return fmt.Errorf("%w: malformed permanent slash evidence: %v", ErrInvalidTimestamp, err)
+		}
+		var pubLookup func(types.Address) ([]byte, error)
+		if lookup != nil {
+			pubLookup = lookup.GetValidatorPublicKey
+		}
+		for _, ev := range evidence {
+			if err := consensus.VerifyPermanentSlashEvidence(ev, header.Timestamp, pubLookup); err != nil {
+				return fmt.Errorf("%w: invalid permanent slash evidence: %v", ErrInvalidSignature, err)
+			}
+		}
 	}
 
 	// R37-P1-CORE-01 FIX (2026-07-30): Bind header.Epoch to header.Slot.

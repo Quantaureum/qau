@@ -42,8 +42,8 @@ func ValidateBlockHeaderData(data []byte) error {
 			return fmt.Errorf("%w: failed to decode tag: %v", ErrMalformedMessage, err)
 		}
 
-		// Validate field number is in expected range (fields 1-35).
-		if fieldNum < 1 || fieldNum > 35 {
+		// Validate field number is in expected range (fields 1-36).
+		if fieldNum < 1 || fieldNum > 36 {
 			// Unknown field - skip it but don't fail
 			if err := buf.Skip(wireType); err != nil {
 				return fmt.Errorf("%w: failed to skip unknown field %d: %v", ErrMalformedMessage, fieldNum, err)
@@ -101,6 +101,18 @@ func ValidateBlockHeaderData(data []byte) error {
 			}
 			if _, err := buf.DecodeBytes(); err != nil {
 				return fmt.Errorf("%w: failed to decode bytes for field %d: %v", ErrMalformedMessage, fieldNum, err)
+			}
+
+		case fieldHeaderPermanentSlashEvidence:
+			if wireType != WireBytes {
+				return fmt.Errorf("%w: field %d expected bytes, got wire type %d", ErrMalformedMessage, fieldNum, wireType)
+			}
+			raw, err := buf.DecodeBytes()
+			if err != nil {
+				return fmt.Errorf("%w: failed to decode bytes for field %d: %v", ErrMalformedMessage, fieldNum, err)
+			}
+			if len(raw) == 0 || len(raw) > maxPermanentSlashEvidenceBytes {
+				return fmt.Errorf("%w: field %d invalid permanent slash evidence length %d", ErrMalformedMessage, fieldNum, len(raw))
 			}
 
 		case fieldHeaderRANDAOReveal, fieldHeaderReviewAttestationRoot, fieldHeaderVRFAccumulator:

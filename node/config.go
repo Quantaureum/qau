@@ -418,6 +418,11 @@ type Config struct {
 	// rejects same-slot extensions (header.Slot <= parent.Slot). 0/unset =
 	// legacy behavior for historical replay. MUST be identical on every node.
 	SlotMonotonicityActivationHeight uint64 `json:"slotMonotonicityActivationHeight,omitempty"`
+	// PermanentSlashActivationHeight is the first block height at which
+	// block-header permanent-slash evidence is verified and applied to StateDB.
+	// Default 0 keeps historical replay unchanged (historical blocks carry no
+	// evidence). Must be identical on every validator.
+	PermanentSlashActivationHeight uint64 `json:"permanentSlashActivationHeight,omitempty"`
 	// GHSA-xwvp-f45j-9xvq (H-01): first block height at which execution
 	// BlockContext.ChainID is populated (CHAINID returns the chain ID instead
 	// of 0). 0/unset = legacy behavior for historical replay. MUST be

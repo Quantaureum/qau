@@ -866,10 +866,14 @@ func (e *TxExecutor) executeWithdrawUnstake(tx *encoding.Transaction, state Stat
 		return 0, fmt.Errorf("withdraw unavailable before unstake ledger activation height %d (block %d)",
 			e.unstakeLedgerActivationHeight, blockCtx.BlockNumber)
 	}
-	// R123-GHSA-m3h2: a permanently slashed validator's contract-backed
-	// principal is not withdrawable. The slashing path reduces only the
-	// in-memory validator stake; without this gate the unstake ledger would
-	// still pay out the full principal after the unbonding period.
+	// GHSA-xwvp C-03: permanent-slash status is read from consensus StateDB
+	// storage written by the block-level slash transition, so every node and
+	// historical replay agree deterministically.
+	if IsPermanentlySlashedInState(state, tx.From) {
+		return 0, errors.New("withdraw rejected: account is permanently slashed; slashed principal is not withdrawable")
+	}
+	// Legacy node-local lookup retained only for callers/tests that predate
+	// the on-chain marker; production wiring no longer installs it.
 	if e.unstakeLedgerPermanentSlashLookup != nil && e.unstakeLedgerPermanentSlashLookup(tx.From, blockCtx.BlockNumber) {
 		return 0, errors.New("withdraw rejected: account is permanently slashed; slashed principal is not withdrawable")
 	}

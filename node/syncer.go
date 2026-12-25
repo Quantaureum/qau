@@ -148,6 +148,8 @@ type Syncer struct {
 	networkID      uint64 // audit-fix R5-M1: from node config
 	// GHSA-xwvp-f45j-9xvq (H-01): arm execution BlockContext.ChainID from this height.
 	chainIDActivationHeight uint64
+	// GHSA-xwvp-f45j-9xvq (C-03): arm block-header permanent-slash transitions.
+	permanentSlashActivationHeight uint64
 
 	// txPool reference for cleaning up confirmed transactions when
 	// receiving blocks from other validators.
@@ -756,6 +758,12 @@ func (s *Syncer) SetUnstakeWithdrawActivationHeight(height uint64) {
 // from the given block height (GHSA-xwvp H-01). 0 keeps legacy behavior.
 func (s *Syncer) SetChainIDActivationHeight(height uint64) {
 	s.chainIDActivationHeight = height
+}
+
+// SetPermanentSlashActivationHeight arms block-header permanent-slash evidence
+// verification/application from the given height (GHSA-xwvp C-03).
+func (s *Syncer) SetPermanentSlashActivationHeight(height uint64) {
+	s.permanentSlashActivationHeight = height
 }
 
 func (s *Syncer) SetQVMRefundFixActivationHeight(height uint64) {
@@ -2727,6 +2735,19 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 		}
 	}
 
+	// GHSA-xwvp C-03: validate and apply committed permanent-slash evidence
+	// before transactions and epoch settlement so the state transition is
+	// deterministic across production, sync, rebuild, and replay.
+	if len(blk.Header.PermanentSlashEvidence) > 0 {
+		var lookup func(types.Address) ([]byte, error)
+		if s.qpos != nil {
+			lookup = validatorSetPubKeyLookup(s.qpos.GetValidatorSet())
+		}
+		if err := applyPermanentSlashEvidenceToState(blk.Header, s.stateDB, s.permanentSlashActivationHeight, lookup); err != nil {
+			return err
+		}
+	}
+
 	// No transactions to apply.
 	// We still call CommitWithBlock to advance snapshot/prune history at this
 	// height. The block producer applies epoch rewards (attestation, proposer,
@@ -2816,15 +2837,9 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as block
 	// production and node replay.
 	executor.SetQVMRefundFixActivationHeight(s.qvmRefundFixActivationHeight)
-	// R123-GHSA-m3h2 / GHSA-xwvp-f45j-9xvq (C-03): same height-indexed
-	// permanently-slashed withdraw gate as block production and replay.
-	if s.blockStore != nil && s.blockStore.GetDB() != nil {
-		executor.SetUnstakeLedgerPermanentSlashLookup(makePermanentSlashLookup(s.blockStore.GetDB()))
-	} else if s.qpos != nil {
-		executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
-			return s.qpos.IsPermanentlySlashedAddress(addr)
-		})
-	}
+	// GHSA-xwvp C-03: the withdraw gate reads the consensus StateDB slash
+	// marker written by applyPermanentSlashEvidenceToState above; no node-local
+	// QPOS/DB lookup is installed here.
 	stateAdapter := &stateDBAdapter{stateDB: s.stateDB}
 
 	// Build block context for execution
