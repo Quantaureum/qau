@@ -1756,7 +1756,14 @@ func (ws *WebSocketServer) handleRequestInternal(conn *WSConn, req *Request, ski
 	// "IP:port" made that "IP:port:0", which SplitHostPort rejects, so the
 	// whole string (unique per connection) became the brute-force lockout key
 	// and a client could reset its failure counter simply by reconnecting.
-	ctx := context.WithValue(context.Background(), contextKeyClientIP{}, wsClientIP(conn.conn.RemoteAddr().String()))
+	// run-12 FIX: use the trusted-proxy-aware client IP resolved at upgrade
+	// time so filter ownership and admin key pinning do not collapse to the
+	// reverse proxy's address.
+	rpcClientIP := conn.clientIP
+	if rpcClientIP == "" {
+		rpcClientIP = wsClientIP(conn.conn.RemoteAddr().String())
+	}
+	ctx := context.WithValue(context.Background(), contextKeyClientIP{}, rpcClientIP)
 	// R41-RP-001 FIX: Copy conn.header into the synthetic request so that
 	// admin re-authentication (ValidateAdminRequest) can read HMAC/API-Key
 	// headers. Without this, all admin methods fail with "authentication required".
