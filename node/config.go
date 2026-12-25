@@ -414,6 +414,10 @@ type Config struct {
 	// header-supplied finality epochs. 0/unset = legacy behavior. MUST be
 	// identical on every node.
 	FinalityHeaderEvidenceActivationEpoch uint64 `json:"finalityHeaderEvidenceActivationEpoch,omitempty"`
+	// GHSA-xwvp-f45j-9xvq (C-01): first block height at which ValidateHeader
+	// rejects same-slot extensions (header.Slot <= parent.Slot). 0/unset =
+	// legacy behavior for historical replay. MUST be identical on every node.
+	SlotMonotonicityActivationHeight uint64 `json:"slotMonotonicityActivationHeight,omitempty"`
 	// GHSA-qxc5-mcj7-wpwv: first block height at which QVM transaction-level
 	// SSTORE refund accounting is enforced (refunds settled once for surviving
 	// work, rolled back on failure/revert, and never paid as spendable sub-call

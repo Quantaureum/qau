@@ -2696,6 +2696,9 @@ func (n *Node) initConsensus() error {
 	// (wired below in wireTSSVerifier), so only anchor-checked keys are
 	// reachable by the branch.
 	n.blockValidator.SetTSSV1ProposalActivationEpoch(n.config.TSSV1ProposalActivationEpoch)
+	// GHSA-xwvp-f45j-9xvq (C-01): arm strict slot monotonicity at the
+	// configured height (default 0 preserves historical replay).
+	n.blockValidator.SetSlotMonotonicityActivationHeight(n.config.SlotMonotonicityActivationHeight)
 
 	n.blockValidator.SetValidatorLookup(&epochValidatorKeyLookup{node: n})
 	n.blockValidator.SetKeyVersionValidator(&defaultKeyVersionValidator{})
