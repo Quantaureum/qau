@@ -1209,6 +1209,16 @@ func (i *Interpreter) opCreate2(env *Environment) error {
 	return i.opCreateGeneric(env, true)
 }
 
+// createInitcodeGasCost returns the EIP-3860 initcode word cost (2 gas per
+// 32-byte word).
+func createInitcodeGasCost(size uint64) (uint64, error) {
+	if size == 0 {
+		return 0, nil
+	}
+	words := (size + 31) / 32
+	return SafeMulGas(words, GasCreateData)
+}
+
 func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	if env.ctx.ReadOnly {
 		return ErrWriteProtection
@@ -1286,8 +1296,10 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// initcode at underpriced gas (DoS vector for CREATE deployments).
 	// QVM- use `size` directly (== len(memory.Get result)) so gas can be
 	// computed without touching memory.
-	if size > 32 {
-		eip3860Cost, merr := SafeMulGas(size-32, 200)
+	// AUDIT (run-21): EIP-3860 charges 2 gas per 32-byte word of initcode
+	// (GasCreateData), matching Executor.Create/Create2 — not 200 per byte.
+	if size > 0 {
+		eip3860Cost, merr := createInitcodeGasCost(size)
 		if merr != nil {
 			return fmt.Errorf("create gas overflow: EIP-3860 initcode cost")
 		}
