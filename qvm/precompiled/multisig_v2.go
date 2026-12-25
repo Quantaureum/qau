@@ -98,6 +98,11 @@ var _ StatefulPrecompiledContract = (*MultisigV2Precompiled)(nil)
 // is paid for (AUDIT run-09).
 const multisigV2SlotWriteGas uint64 = 20000
 
+// multisigV2DilithiumVerifyGas prices the Dilithium3 signature verification
+// performed by approveProposalV2, matching the dedicated dilithiumVerify
+// precompile (AUDIT run-15).
+const multisigV2DilithiumVerifyGas uint64 = 500000
+
 // RequiredGas reports the gas schedule for a given calldata prefix. The first
 // byte selects the action; <4 bytes is a query and only charged the cheap query
 // cost. registerWallet/createProposal add per-slot charges proportional to the
@@ -133,7 +138,10 @@ func (c *MultisigV2Precompiled) RequiredGas(input []byte) uint64 {
 		}
 		return gas
 	case MultisigV2FuncApproveProposal:
-		return MultisigV2GasApprove
+		// Audit run-15: approveProposalV2 performs a Dilithium3 signature
+		// verification plus up to two storage slot writes (approval bitmap
+		// and proposal status).
+		return uint64(MultisigV2GasApprove) + multisigV2DilithiumVerifyGas + 2*multisigV2SlotWriteGas
 	case MultisigV2FuncExecuteProposal:
 		return MultisigV2GasExecute
 	default:
