@@ -2766,6 +2766,32 @@ func (lm *LendingManager) Liquidate(poolID string, liquidator, borrower types.Ad
 			liquidatorBal.String(), pool.Asset, actualDebt.String())
 	}
 
+	// AUDIT (run-22): reject an economically unviable liquidation BEFORE any
+	// collateral is seized, so the error return cannot leave borrower
+	// collateral deleted without repayment.
+	{
+		totalCollateralValue := big.NewInt(0)
+		for _, cp := range lm.pools {
+			cc := cp.Supplies[borrower]
+			if cc == nil || cc.Sign() <= 0 {
+				continue
+			}
+			cpPrice := prices[cp.Asset]
+			if cpPrice == nil || cpPrice.Sign() <= 0 {
+				continue
+			}
+			totalCollateralValue.Add(totalCollateralValue, new(big.Int).Mul(cc, cpPrice))
+		}
+		if totalCollateralValue.Cmp(collateralRewardValue) < 0 {
+			projDebtValue := new(big.Int).Mul(totalCollateralValue, big.NewInt(100))
+			projDebtValue.Div(projDebtValue, big.NewInt(int64(100+penalty)))
+			projDebt := new(big.Int).Div(projDebtValue, liqPoolPrice)
+			if projDebt.Sign() == 0 {
+				return errors.New("liquidation not economically viable: collateral insufficient to cover minimum debt after penalty")
+			}
+		}
+	}
+
 	// Collect collateral from pools (primary pool first, then others).
 	// audit-fix H-DEFI-1: Convert collateralNeededValue to each pool's asset units
 	// using the price oracle. Previously, collateralNeeded was in the primary pool's
