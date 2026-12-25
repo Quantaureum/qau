@@ -487,9 +487,17 @@ func (t *UDPTransport) handlePong(from *net.UDPAddr, payload []byte) {
 
 	t.pendingMu.Lock()
 	req, exists := t.pending[reqID]
-	if exists {
-		delete(t.pending, reqID)
+	if !exists {
+		t.pendingMu.Unlock()
+		return
 	}
+	// GHSA-xwvp-f45j-9xvq (H-08): verify the source address BEFORE
+	// consuming the pending request or invoking its callback.
+	if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
+		t.pendingMu.Unlock()
+		return
+	}
+	delete(t.pending, reqID)
 	t.pendingMu.Unlock()
 
 	// AUDIT N-19 (ported from node 8245a07): when wire authentication is
@@ -498,32 +506,24 @@ func (t *UDPTransport) handlePong(from *net.UDPAddr, payload []byte) {
 	// unchanged.
 	echo := t.capturePongCookie(from, payload[4:])
 
-	if exists && req.callback != nil {
+	// R32-P1-08 FIX (2026-07-28): Verify the PONG's RecipientID matches our
+	// local node ID before invoking any callback. The PONG echoes back the
+	// PING sender's node ID (our localNode.ID()). If this doesn't match our
+	// local node ID, the PONG was meant for a different node (replay /
+	// cross-node attack) and must be rejected.
+	nodeID := t.extractNodeID(echo)
+	if t.localNode != nil && !nodeID.IsEmpty() && nodeID != t.localNode.ID() {
+		udpLog.Warn("handlePong: PONG RecipientID mismatch — rejecting (possible replay)",
+			map[string]any{"from": from.String()})
+		return
+	}
+	if req.callback != nil {
 		safeCallback(req.callback, echo, nil)
 	}
 
 	// SECURITY FIX H-4: Only update node activity if the pong corresponds
-	// to a pending ping request from the expected address. This prevents an
-	// attacker from forging pong packets to keep fake nodes "alive" in the
-	// routing table.
-	if t.table != nil && exists {
-		if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
-			// Pong from unexpected address — reject to prevent activity spoofing.
-			return
-		}
-		// R32-P1-08 FIX (2026-07-28): Verify the PONG's RecipientID matches
-		// our local node ID. The PONG echoes back the PING sender's node ID
-		// (our localNode.ID()). If this doesn't match our local node ID, the
-		// PONG was meant for a different node (replay/cross-node attack) and
-		// must be rejected. Without this check, an attacker who captures a
-		// PONG meant for node A could replay it to node B to falsely mark
-		// a remote node as "active" in B's routing table.
-		nodeID := t.extractNodeID(echo)
-		if t.localNode != nil && !nodeID.IsEmpty() && nodeID != t.localNode.ID() {
-			udpLog.Warn("handlePong: PONG RecipientID mismatch — rejecting (possible replay)",
-				map[string]any{"from": from.String()})
-			return
-		}
+	// to a pending ping request from the expected address.
+	if t.table != nil {
 		if !nodeID.IsEmpty() {
 			t.table.UpdateNodeActivity(nodeID)
 		}
@@ -767,28 +767,28 @@ func (t *UDPTransport) handleNeighbors(from *net.UDPAddr, payload []byte) {
 
 	t.pendingMu.Lock()
 	req, exists := t.pending[reqID]
-	if exists {
-		delete(t.pending, reqID)
+	if !exists {
+		t.pendingMu.Unlock()
+		return
 	}
+	// GHSA-xwvp-f45j-9xvq (H-08): verify the source address BEFORE
+	// consuming the pending request or invoking its callback.
+	if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
+		t.pendingMu.Unlock()
+		return
+	}
+	delete(t.pending, reqID)
 	t.pendingMu.Unlock()
 
 	nodes := decodeUDPNeighbors(payload[4:])
-	if exists && req.callback != nil {
+	if req.callback != nil {
 		safeCallback(req.callback, nodes, nil)
 	}
 
 	// SECURITY FIX H-4: Only add nodes from neighbors responses that
 	// correspond to a pending findNode request AND originate from the expected
-	// address. Previously, any unsolicited neighbors packet could inject
-	// arbitrary nodes into the routing table, enabling eclipse attacks.
-	// This is the P2P equivalent of "ping signature verification": we verify
-	// the response is for a request we actually sent to this peer.
-	if t.table != nil && exists {
-		// Verify the response comes from the address we sent the request to.
-		if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
-			// Response from unexpected address — reject to prevent injection.
-			return
-		}
+	// address.
+	if t.table != nil {
 
 		// R32-P1-07 FIX (2026-07-28): Defense against Eclipse attacks via
 		// malicious NEIGHBORS responses. Two layers of validation:
