@@ -586,6 +586,23 @@ func (sm *StateManager) executeContractCall(tx *RollupTransaction, txValue *big.
 	return gasUsed
 }
 
+// simulationStateAvailable reports whether SimulateBatch can resolve a state
+// base for prevStateRoot: an archived historical snapshot, the live state
+// root, or an empty/genesis state. Fraud-proof verification uses this to
+// distinguish "cannot verify here" (proof rejected, fail-closed) from "the
+// batch's own transactions fail to execute" (fraud confirmed).
+func (sm *StateManager) simulationStateAvailable(prevStateRoot types.Hash) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if _, ok := sm.stateHistory[prevStateRoot]; ok {
+		return true
+	}
+	if len(sm.accountStates) == 0 {
+		return true
+	}
+	return sm.computeStateRoot() == prevStateRoot
+}
+
 // SimulateBatch executes a batch against a historical state snapshot (indexed
 // by prevStateRoot) WITHOUT mutating the live state. This is the fraud-proof
 // verification path: it computes what the post-state root WOULD be if txs were
