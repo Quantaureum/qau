@@ -19,6 +19,7 @@ import (
 
 	logging "github.com/quantaureum/qau/log"
 
+	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/qaudb/db"
 	"github.com/quantaureum/qau/types"
 )
@@ -886,6 +887,45 @@ func (sm *SlashingManager) RecordVote(vote *Vote) (*SlashingEvidence, error) {
 	return nil, nil
 }
 
+// voteSigningEpoch derives the epoch at which a vote was signed. Attestation
+// votes carry their target epoch; block vote heights advance one per slot.
+func voteSigningEpoch(v *Vote) uint64 {
+	if v == nil {
+		return 0
+	}
+	if v.Type == VoteTypeAttestation && v.TargetEpoch > 0 {
+		return v.TargetEpoch
+	}
+	return SlotToEpoch(v.Height)
+}
+
+// resolveVotePublicKey returns the effective signing public key for a vote,
+// honoring on-chain session-key rotation and epoch-bounded revocation (R131)
+// the same way attestation and census verification do. Revoked identities
+// fail closed; pre-rotation epochs keep the base identity key.
+func (sm *SlashingManager) resolveVotePublicKey(v *Vote) (*crypto.PublicKey, error) {
+	if v == nil {
+		return nil, ErrSlashingEvidenceInvalid
+	}
+	epoch := voteSigningEpoch(v)
+	if sm.qpos != nil {
+		if sm.qpos.IsValidatorRevokedAtEpoch(v.ValidatorAddr, epoch) {
+			return nil, ErrSlashingEvidenceInvalid
+		}
+		if sessionPK, ok := sm.qpos.EffectiveSessionPubKey(v.ValidatorAddr, epoch); ok {
+			pk, err := crypto.PublicKeyFromBytes(sessionPK)
+			if err != nil {
+				return nil, ErrSlashingEvidenceInvalid
+			}
+			return pk, nil
+		}
+	}
+	if sm.validatorMgr == nil {
+		return nil, fmt.Errorf("validator manager not configured")
+	}
+	return sm.validatorMgr.GetPublicKey(v.ValidatorAddr)
+}
+
 // VerifyDoubleSigningEvidence verifies that double signing evidence is valid
 func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidence) error {
 	if evidence == nil || evidence.Reason != SlashingReasonDoubleSigning {
@@ -957,14 +997,19 @@ func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidenc
 	if sm.validatorMgr == nil {
 		return fmt.Errorf("validator manager not configured")
 	}
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	// Audit run-15: resolve the effective signing key per vote so evidence
+	// signed with a rotated session key verifies, mirroring attestation and
+	// census verification.
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
 		return err
 	}
-
-	// Verify both signatures
 	if !vote1.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
+		return err
 	}
 	if !vote2.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
@@ -2471,14 +2516,18 @@ func (sm *SlashingManager) VerifySurroundVoteEvidence(evidence *SlashingEvidence
 		return ErrSlashingEvidenceInvalid
 	}
 
-	// Get validator's public key and verify signatures
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	// Get validator's effective signing key and verify signatures (audit
+	// run-15: session-key-aware, matching attestation verification).
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
 		return err
 	}
-
 	if !vote1.Verify(pubKey) {
 		return ErrInvalidVoteSignature
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
+		return err
 	}
 	if !vote2.Verify(pubKey) {
 		return ErrInvalidVoteSignature
@@ -2621,12 +2670,19 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		}
 	}
 
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	// Audit run-15: session-key-aware signer key resolution.
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
-
-	if !vote1.Verify(pubKey) || !vote2.Verify(pubKey) {
+	if !vote1.Verify(pubKey) {
+		return ErrSlashingEvidenceInvalid
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
+		return ErrSlashingEvidenceInvalid
+	}
+	if !vote2.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
 	}
 
@@ -2663,7 +2719,8 @@ func (sm *SlashingManager) VerifyInvalidVRFEvidence(evidence *SlashingEvidence) 
 	// Verify*Evidence functions. Without this, an attacker can forge
 	// SlashingReasonInvalidVRF evidence with a fabricated Vote1 signature
 	// to slash an innocent validator.
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote.ValidatorAddr)
+	// Audit run-15: session-key-aware signer key resolution.
+	pubKey, err := sm.resolveVotePublicKey(vote)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
