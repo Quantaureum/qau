@@ -4355,10 +4355,13 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			// AUDIT (2026 security review) BRDG §7.1 FIX: Read both maps under q.mu.RLock()
 			// to prevent data race with concurrent writers.
 			q.mu.RLock()
-			_, justRetried := q.lastRetryTime[msg.ID]
+			lastRetry, justRetried := q.lastRetryTime[msg.ID]
 			attempts := q.retryAttempts[msg.ID]
 			q.mu.RUnlock()
-			if justRetried && attempts > 0 {
+			// GHSA-xwvp H-17: only defer retry during the computed backoff
+			// window; previously any message with attempts>0 was skipped forever
+			// because the map entry stayed present.
+			if attempts > 0 && (!justRetried || time.Since(lastRetry) < q.computeBackoff(attempts)) {
 				continue
 			}
 

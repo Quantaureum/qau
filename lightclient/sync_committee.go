@@ -117,6 +117,13 @@ func (v *SyncCommitteeVerifier) VerifyBlockHeader(header *encoding.BlockHeader) 
 		return fmt.Errorf("%w: bitfield length %d exceeds maximum %d for committee size %d",
 			ErrInvalidSyncCommitteeBits, len(bitfield), maxBitfieldLen, committeeSize)
 	}
+	// Reject set bits beyond the committee membership in the final byte.
+	for i := committeeSize; i < len(bitfield)*8; i++ {
+		if isBitSet(bitfield, i) {
+			return fmt.Errorf("%w: bitfield has set bit %d beyond committee size %d",
+				ErrInvalidSyncCommitteeBits, i, committeeSize)
+		}
+	}
 
 	// AUDIT (2026) CRIT-02: Fail-closed when signatures/bits are empty
 	// but committee is configured. Previously returned nil (valid).
@@ -246,6 +253,10 @@ func parseConcatenatedSignatures(aggregatedSig []byte, bitfield []byte, committe
 	if len(aggregatedSig) < expectedLen {
 		// Try variable-length parsing
 		return parseVariableLengthSignatures(aggregatedSig, participantCount)
+	}
+	if len(aggregatedSig) != expectedLen {
+		// Reject trailing signature bytes rather than silently ignoring them.
+		return nil
 	}
 
 	signatures := make([][]byte, 0, participantCount)
