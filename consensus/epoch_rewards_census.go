@@ -196,25 +196,28 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// Process attestations in this epoch
 	for slot := startSlot; slot <= endSlot; slot++ {
 		for _, att := range attSource(slot) {
-			// audit-fix  count participating stake only once per validator
-			// to avoid inflating the metric when a validator attests in multiple slots.
-			if !participated[att.ValidatorIndex] {
-				participated[att.ValidatorIndex] = true
-				if att.ValidatorIndex < len(validators) {
-					rewards.ParticipatingStake.Add(
-						rewards.ParticipatingStake, validators[att.ValidatorIndex].Stake)
-				}
+			// GHSA-xwvp Medium: inactive validators must never earn epoch
+			// rewards or count toward participating stake from a census entry.
+			if att.ValidatorIndex < 0 || att.ValidatorIndex >= len(validators) {
+				continue
 			}
-
-			// CONS-FIX: skip reward for validators already rewarded
-			// this epoch. Also skip slashed validators — they must not
-			// receive any reward for the epoch in which they were slashed
-			// (the slash penalty already reduced their stake).
-			if rewarded[att.ValidatorIndex] {
+			if !validators[att.ValidatorIndex].Active {
 				continue
 			}
 			if _, isSlashed := slashed[att.ValidatorIndex]; isSlashed {
-				rewarded[att.ValidatorIndex] = true // mark to avoid re-checking
+				rewarded[att.ValidatorIndex] = true
+				continue
+			}
+			// audit-fix count participating stake only once per validator
+			// to avoid inflating the metric when a validator attests in multiple slots.
+			if !participated[att.ValidatorIndex] {
+				participated[att.ValidatorIndex] = true
+				rewards.ParticipatingStake.Add(
+					rewards.ParticipatingStake, validators[att.ValidatorIndex].Stake)
+			}
+
+			// CONS-FIX: skip reward for validators already rewarded this epoch.
+			if rewarded[att.ValidatorIndex] {
 				continue
 			}
 			rewarded[att.ValidatorIndex] = true
@@ -252,6 +255,9 @@ func (q *QPOS) computeEpochRewardsUnlocked(epoch uint64, attSource func(slot uin
 	// Calculate penalties for non-participating validators
 	for i, v := range validators {
 		if !v.Active {
+			continue
+		}
+		if _, isSlashed := slashed[i]; isSlashed {
 			continue
 		}
 

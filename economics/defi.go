@@ -3747,6 +3747,7 @@ func (yfm *YieldFarmingManager) GetPendingReward(farmID string, user types.Addre
 		rewardPerShare := new(big.Rat).SetInt(reward)
 		rewardPerShare.Quo(rewardPerShare, new(big.Rat).SetInt(farm.TotalStaked))
 		accRewardPerShare.Add(accRewardPerShare, rewardPerShare)
+		accRewardPerShare = roundRewardShareToFixed(accRewardPerShare)
 	}
 
 	// pending = stake.Amount * accRewardPerShare - stake.RewardDebt (exact rational)
@@ -3814,6 +3815,21 @@ func (yfm *YieldFarmingManager) GetUserStake(farmID string, user types.Address) 
 // we still advance LastRewardBlock to currentBlock so a subsequent
 // status change (resume) does not retroactively credit rewards for the
 // paused period. This mirrors the TotalStaked==0 branch's behavior.
+const rewardShareFractionBits = 128
+
+// roundRewardShareToFixed rounds a rational reward-per-share value to a fixed
+// 2^-128 fractional grid. The resulting denominator always divides 2^128, so
+// repeated accrual cannot grow denominators unboundedly.
+func roundRewardShareToFixed(r *big.Rat) *big.Rat {
+	if r == nil {
+		return new(big.Rat)
+	}
+	scale := new(big.Int).Lsh(big.NewInt(1), rewardShareFractionBits)
+	scaled := new(big.Int).Mul(r.Num(), scale)
+	scaled.Quo(scaled, r.Denom())
+	return new(big.Rat).SetFrac(scaled, scale)
+}
+
 func (yfm *YieldFarmingManager) updateFarm(farm *YieldFarm) {
 	if yfm.currentBlock <= farm.LastRewardBlock {
 		return
@@ -3898,6 +3914,10 @@ func (yfm *YieldFarmingManager) updateFarm(farm *YieldFarm) {
 	rewardPerShare.Quo(rewardPerShare, new(big.Rat).SetInt(farm.TotalStaked))
 
 	farm.AccRewardPerShare.Add(farm.AccRewardPerShare, rewardPerShare)
+	// GHSA-xwvp Medium: snap the accumulator to fixed 2^-128 precision so
+	// repeated accumulation over varying TotalStaked values cannot grow the
+	// rational denominator without bound.
+	farm.AccRewardPerShare = roundRewardShareToFixed(farm.AccRewardPerShare)
 	// Advance LastRewardBlock to currentBlock (not effectiveBlock) so the
 	// post-EndBlock gap is not re-credited on the next call.
 	farm.LastRewardBlock = yfm.currentBlock
