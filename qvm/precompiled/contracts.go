@@ -13,6 +13,8 @@ import (
 
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	bn254 "github.com/consensys/gnark-crypto/ecc/bn254"
+	"github.com/consensys/gnark-crypto/ecc/bn254/fp"
+	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/quantaureum/qau/crypto"
 	k1 "github.com/quantaureum/qau/qvm/secp256k1"
 	"github.com/quantaureum/qau/types"
@@ -509,13 +511,8 @@ func (c *bn256Add) Run(input []byte) ([]byte, error) {
 	return encodeBN256G1(&sum), nil
 }
 
-// bn256P is the prime for BN256 curve
-var bn256P = new(big.Int).SetBytes([]byte{
-	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-	0xFF, 0xFF, 0xFF, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF,
-	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-})
+// bn256P is the BN254 base-field prime (EIP-196/197).
+var bn256P = fp.Modulus()
 
 type bn256ScalarMul struct{}
 
@@ -550,16 +547,8 @@ func (c *bn256ScalarMul) Run(input []byte) ([]byte, error) {
 	return encodeBN256G1(&res), nil
 }
 
-// bn256N is the order of the BN256 curve (referenced by external gas/curve
-// helpers and kept as the canonical group-order constant).
-var bn256N = new(big.Int).SetBytes([]byte{
-	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-	0xFF, 0xFF, 0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6,
-	0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
-})
-
-var _ = bn256N // retained constant; group-order value documented above
+// bn256N is the BN254 scalar-field / subgroup order.
+var bn256N = fr.Modulus()
 
 type bn256Pairing struct{}
 
@@ -575,7 +564,13 @@ func (c *bn256Pairing) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn256Pairing) Run(input []byte) ([]byte, error) {
-	if len(input) == 0 || len(input)%192 != 0 {
+	if len(input) == 0 {
+		// EIP-197: empty input is a valid empty product (identity in GT).
+		output := make([]byte, 32)
+		output[31] = 1
+		return output, nil
+	}
+	if len(input)%192 != 0 {
 		return nil, fmt.Errorf("bn256Pairing: invalid input length %d, must be multiple of 192", len(input))
 	}
 
@@ -602,32 +597,40 @@ func (c *bn256Pairing) Run(input []byte) ([]byte, error) {
 		g2yA1 := new(big.Int).SetBytes(pair[128:160])
 		g2yA0 := new(big.Int).SetBytes(pair[160:192])
 
-		// Set G1 affine point
-		g1Points[i].X.SetBigInt(g1x)
-		g1Points[i].Y.SetBigInt(g1y)
-
-		// Validate G1 point is on curve and not infinity
-		if !g1Points[i].IsOnCurve() {
-			return nil, fmt.Errorf("bn256Pairing: G1 point %d not on curve", i)
+		// GHSA-xwvp-f45j-9xvq (C-07): reject non-canonical coordinates before
+		// gnark's SetBigInt can reduce them modulo the BN254 prime.
+		for _, coord := range []*big.Int{g1x, g1y, g2xA1, g2xA0, g2yA1, g2yA0} {
+			if coord.Cmp(bn256P) >= 0 {
+				return nil, fmt.Errorf("bn256Pairing: coordinate not a canonical field element at pair %d", i)
+			}
 		}
-		// Check that G1 point is in the correct subgroup
-		if !g1Points[i].IsInSubGroup() {
-			return nil, fmt.Errorf("bn256Pairing: G1 point %d not in subgroup", i)
+
+		// Treat all-zero G1/G2 encodings as the point at infinity per EIP-196/197.
+		g1Inf := g1x.Sign() == 0 && g1y.Sign() == 0
+		if !g1Inf {
+			g1Points[i].X.SetBigInt(g1x)
+			g1Points[i].Y.SetBigInt(g1y)
+			if !g1Points[i].IsOnCurve() {
+				return nil, fmt.Errorf("bn256Pairing: G1 point %d not on curve", i)
+			}
+			if !g1Points[i].IsInSubGroup() {
+				return nil, fmt.Errorf("bn256Pairing: G1 point %d not in subgroup", i)
+			}
 		}
 
 		// Set G2 affine point (fp2 coordinates)
-		g2Points[i].X.A0.SetBigInt(g2xA0)
-		g2Points[i].X.A1.SetBigInt(g2xA1)
-		g2Points[i].Y.A0.SetBigInt(g2yA0)
-		g2Points[i].Y.A1.SetBigInt(g2yA1)
-
-		// Validate G2 point is on curve and not infinity
-		if !g2Points[i].IsOnCurve() {
-			return nil, fmt.Errorf("bn256Pairing: G2 point %d not on curve", i)
-		}
-		// Check that G2 point is in the correct subgroup
-		if !g2Points[i].IsInSubGroup() {
-			return nil, fmt.Errorf("bn256Pairing: G2 point %d not in subgroup", i)
+		g2Inf := g2xA1.Sign() == 0 && g2xA0.Sign() == 0 && g2yA1.Sign() == 0 && g2yA0.Sign() == 0
+		if !g2Inf {
+			g2Points[i].X.A0.SetBigInt(g2xA0)
+			g2Points[i].X.A1.SetBigInt(g2xA1)
+			g2Points[i].Y.A0.SetBigInt(g2yA0)
+			g2Points[i].Y.A1.SetBigInt(g2yA1)
+			if !g2Points[i].IsOnCurve() {
+				return nil, fmt.Errorf("bn256Pairing: G2 point %d not on curve", i)
+			}
+			if !g2Points[i].IsInSubGroup() {
+				return nil, fmt.Errorf("bn256Pairing: G2 point %d not in subgroup", i)
+			}
 		}
 	}
 
