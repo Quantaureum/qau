@@ -639,16 +639,16 @@ func decodeAccount(data []byte, acc *Account) error {
 // reverted section would persist into the receipt. Both cause consensus
 // divergence between proposer and verifiers.
 type stateSnapshot struct {
-	dirtyAccounts    map[types.Address]*Account
-	dirtyStorage     map[types.Address]map[types.Hash]types.Hash
-	storageCache     map[storageCacheKey]types.Hash
+	dirtyAccounts map[types.Address]*Account
+	dirtyStorage  map[types.Address]map[types.Hash]types.Hash
+	storageCache  map[storageCacheKey]types.Hash
 	// AUDIT (run-18): value of each slot at the start of the CURRENT
 	// transaction (before its first write), for EIP-2200 original-value gas.
 	txOriginalStorage map[storageCacheKey]types.Hash
-	accessList       *accessList
-	logs             []*Log
-	selfDestructs    map[types.Address]struct{}
-	transientStorage *transientStorage
+	accessList        *accessList
+	logs              []*Log
+	selfDestructs     map[types.Address]struct{}
+	transientStorage  *transientStorage
 	// STATE- (2026-07-21): capture the beneficiary map so a
 	// sub-call revert restores the correct beneficiary for every
 	// selfdestruct that survived the revert. Previously the snapshot
@@ -3265,7 +3265,7 @@ func (s *StateDB) Snapshot() int {
 		// reverted section would persist after revert, potentially causing
 		// consensus divergence if a future code path writes dirty values to
 		// the cache (defense-in-depth).
-		storageCache: s.deepCopyStorageCacheLocked(),
+		storageCache:      s.deepCopyStorageCacheLocked(),
 		txOriginalStorage: make(map[storageCacheKey]types.Hash),
 		// STATE- (2026-07-20): Capture per-tx EIP-2929 access list,
 		// logs, selfdestructs, and EIP-1153 transient storage so a sub-call
