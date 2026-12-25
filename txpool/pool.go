@@ -934,6 +934,18 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 			var ch types.Hash
 			copy(ch[:], tx.Data)
 			if regErr := p.commitReveal.RegisterCommitment(ch, tx.From); regErr != nil {
+				// Roll back the pool insertion so a failed commitment
+				// registration cannot leave an unselectable tx behind.
+				delete(p.all, hash)
+				delete(p.txTimestamps, hash)
+				p.priced.Remove(hash)
+				p.evictionHeap.Remove(hash)
+				if pendingList, ok := p.pending[tx.From]; ok {
+					pendingList.Remove(tx.Nonce)
+					if pendingList.Len() == 0 {
+						delete(p.pending, tx.From)
+					}
+				}
 				errs[i] = regErr
 				continue
 			}

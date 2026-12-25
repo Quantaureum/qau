@@ -3342,7 +3342,10 @@ func (qfs *QTDFinalityState) ReceiveSealAnnouncement(slot uint64, blockHash type
 	// memberStakes bypass" attack vectors. Unknown indices in a threshold
 	// signature set indicate either a malformed message, a peer running
 	// different epoch state, or an active attack — all must be rejected.
-	if memberStakes != nil {
+	if memberStakes == nil {
+		return false
+	}
+	{
 		seen := make(map[int]bool, len(sealers))
 		for _, idx := range sealers {
 			if seen[idx] {
@@ -3363,7 +3366,7 @@ func (qfs *QTDFinalityState) ReceiveSealAnnouncement(slot uint64, blockHash type
 
 	// If we have weight info, verify the sealers' cumulative stake meets
 	// the threshold. This prevents minority-stake finalization via P2P.
-	if requiredWeight != nil && memberStakes != nil {
+	if requiredWeight != nil {
 		sealerWeight := computeSealerWeight(sealers, memberStakes)
 		if sealerWeight.Cmp(requiredWeight) < 0 {
 			return false
