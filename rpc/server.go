@@ -622,8 +622,9 @@ func (s *Server) authenticateFromContext(ctx context.Context, method string) *Er
 	timestamp, _ := ctx.Value(contextKeyTimestamp{}).(string)
 	clientIP, _ := ctx.Value(contextKeyClientIP{}).(string)
 
-	// Build minimal HTTP request for auth validation
-	r := &http.Request{}
+	// Build minimal HTTP request for auth validation. Header must be
+	// initialized or r.Header.Set panics on non-HTTP transports.
+	r := &http.Request{Header: make(http.Header)}
 	if apiKey != "" {
 		r.Header.Set("X-API-Key", apiKey)
 	}
@@ -1491,7 +1492,7 @@ func (s *Server) handleRequest(ctx context.Context, req *Request) *Response {
 				signature, _ := ctx.Value(contextKeySignature{}).(string)
 				timestamp, _ := ctx.Value(contextKeyTimestamp{}).(string)
 				clientIP, _ := ctx.Value(contextKeyClientIP{}).(string)
-				r := &http.Request{}
+				r := &http.Request{Header: make(http.Header)}
 				if apiKey != "" {
 					r.Header.Set("X-API-Key", apiKey)
 				}

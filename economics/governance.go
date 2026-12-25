@@ -2037,14 +2037,20 @@ func (gm *GovernanceManager) FinalizeProposal(proposalID uint64, totalVotePower 
 	if proposal.Type == ProposalTypeEmergency && gm.config.EmergencyPassThreshold > 0 {
 		passThreshold = gm.config.EmergencyPassThreshold
 	}
-	passRequired := new(big.Int).Mul(votesExcludingAbstain, big.NewInt(int64(passThreshold)))
-	passRequired.Div(passRequired, big.NewInt(10000))
-
-	if proposal.YesVotes.Cmp(passRequired) >= 0 {
-		proposal.Status = ProposalStatusPassed
-	} else {
+	// GHSA-xwvp medium: require at least one yes vote and compare the exact
+	// rational threshold instead of floor rounding passRequired to zero.
+	if proposal.YesVotes == nil || proposal.YesVotes.Sign() <= 0 {
 		proposal.Status = ProposalStatusRejected
 		gm.releaseDepositLocked(proposal)
+	} else {
+		lhs := new(big.Int).Mul(proposal.YesVotes, big.NewInt(10000))
+		rhs := new(big.Int).Mul(votesExcludingAbstain, big.NewInt(int64(passThreshold)))
+		if lhs.Cmp(rhs) >= 0 {
+			proposal.Status = ProposalStatusPassed
+		} else {
+			proposal.Status = ProposalStatusRejected
+			gm.releaseDepositLocked(proposal)
+		}
 	}
 
 	if err := gm.saveUnlocked(); err != nil {

@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quantaureum/qau/crypto"
@@ -73,6 +74,7 @@ type MultisigAPI struct {
 	// wallets (via different salts), they must pass the explicit walletAddr
 	// in `from`. Production code SHOULD always pass walletAddr.
 	callerToWallet map[types.Address]types.Address
+	callerMu       sync.RWMutex
 }
 
 // SetChainInfo wires the chain information provider into the MultisigAPI.
@@ -833,7 +835,9 @@ func (api *MultisigAPI) RegisterWallet(ctx context.Context, params json.RawMessa
 	// lets CreateProposal compute the V2 wallet address when `from` is the
 	// caller, so the canonical V2 proposal hash and the V2 on-chain shadow
 	// call both reference the same V2 wallet instance.
+	api.callerMu.Lock()
 	api.callerToWallet[addr] = walletAddr
+	api.callerMu.Unlock()
 	// R38-P0-01: shadow-call the V2 (0x67) on-chain precompile with the
 	// authenticated caller = the RPC-supplied wallet owner (`addr`). The
 	// precompile will derive the same walletAddr from (chainID, caller,
@@ -995,14 +999,22 @@ func (api *MultisigAPI) CreateProposal(ctx context.Context, params json.RawMessa
 	walletAddr := fromAddr
 	callerAddr := fromAddr
 	if walletConfig == nil {
-		if derived, ok := api.callerToWallet[fromAddr]; ok {
+		api.callerMu.RLock()
+		derived, ok := api.callerToWallet[fromAddr]
+		api.callerMu.RUnlock()
+		if ok {
 			walletAddr = derived
 			walletConfig = api.multisigStore.GetWallet(derived)
 		}
-	} else if v2Addr, ok := api.callerToWallet[fromAddr]; ok {
-		// `from` is a caller with a V2 wallet → use the V2 address as the
-		// canonical walletAddr for the proposal hash.
-		walletAddr = v2Addr
+	} else {
+		api.callerMu.RLock()
+		v2Addr, ok := api.callerToWallet[fromAddr]
+		api.callerMu.RUnlock()
+		if ok {
+			// `from` is a caller with a V2 wallet → use the V2 address as the
+			// canonical walletAddr for the proposal hash.
+			walletAddr = v2Addr
+		}
 	}
 	if walletConfig == nil {
 		return nil, NewErrorWithData(ErrCodeInvalidParams, "wallet not registered",

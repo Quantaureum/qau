@@ -515,6 +515,16 @@ func (e *TxExecutor) Execute(tx *encoding.Transaction, state StateDB, blockCtx *
 	//     break EIP-1559 semantics; the current split (pool lower-bound vs
 	//     executor actual-fee) is intentional and matches go-ethereum's
 	//     EffectiveGasTipValue / EffectiveGasPrice convention.
+	// Reject negative fee fields even on execution paths that bypass the
+	// txpool (e.g., block replay / direct execution).
+	if (tx.GasPrice != nil && tx.GasPrice.Sign() < 0) ||
+		(tx.MaxFeePerGas != nil && tx.MaxFeePerGas.Sign() < 0) ||
+		(tx.MaxPriorityFeePerGas != nil && tx.MaxPriorityFeePerGas.Sign() < 0) ||
+		(tx.MaxFeePerBlobGas != nil && tx.MaxFeePerBlobGas.Sign() < 0) {
+		receipt.Error = "negative fee fields are not allowed"
+		receipt.GasUsed = 0
+		return receipt
+	}
 	effectiveGasPrice := tx.GasPrice
 	// I22-010 FIX: effectiveGasPrice can be nil if both tx.GasPrice and
 	// blockCtx.BaseFee are nil (e.g., a legacy tx with no gas price set).
@@ -1284,6 +1294,9 @@ func (e *TxExecutor) effectiveGasPrice(baseFee, maxFeePerGas, maxPriorityFeePerG
 		return nil
 	}
 	if maxFeePerGas.Cmp(baseFee) < 0 {
+		return nil
+	}
+	if maxPriorityFeePerGas != nil && maxPriorityFeePerGas.Sign() < 0 {
 		return nil
 	}
 	tip := maxPriorityFeePerGas

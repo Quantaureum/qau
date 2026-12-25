@@ -244,6 +244,12 @@ func (api *BlobAPI) SendBlobTransaction(ctx context.Context, req SendBlobTxReque
 			return types.Hash{}, fmt.Errorf("invalid maxFeePerBlobGas")
 		}
 	}
+	if maxFeePerGas.Sign() < 0 || maxPriorityFee.Sign() < 0 || maxFeePerBlobGas.Sign() < 0 {
+		return types.Hash{}, fmt.Errorf("negative fee fields are not allowed")
+	}
+	if maxPriorityFee.Cmp(maxFeePerGas) > 0 {
+		return types.Hash{}, fmt.Errorf("maxPriorityFeePerGas exceeds maxFeePerGas")
+	}
 
 	var data []byte
 	if req.Data != "" {
