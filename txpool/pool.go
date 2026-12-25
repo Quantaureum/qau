@@ -1337,7 +1337,10 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 		}
 
 		if gasUsed+chosen.tx.GasLimit > gasLimit {
-			break
+			// GHSA-xwvp-f45j-9xvq (C-02): do not halt selection on one
+			// oversized/high-priority transaction; try lower-ranked txs
+			// that still fit the remaining block gas budget.
+			continue
 		}
 
 		selected = append(selected, chosen.tx)

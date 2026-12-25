@@ -3429,6 +3429,12 @@ func (bp *BlockProducer) buildBlock(
 			if receipt.GasUsed == 0 && receipt.Error != "" {
 				bpDebugLog("Dropping pre-execution failure tx: hash=%s, error=%s\n",
 					hex.EncodeToString(tx.Hash().Bytes())[:16], receipt.Error)
+				// GHSA-xwvp-f45j-9xvq (C-02): evict zero-cost pre-execution
+				// failures so they do not stay at the head of the pool and
+				// repeatedly occupy selection across blocks.
+				if bp.node.txPool != nil {
+					bp.node.txPool.Remove(tx.Hash())
+				}
 				continue
 			}
 
