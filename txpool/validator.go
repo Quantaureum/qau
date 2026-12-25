@@ -11,6 +11,7 @@ import (
 
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/encoding"
+	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -235,6 +236,13 @@ func (v *TxValidator) validateBasicFields(tx *encoding.Transaction) error {
 		if !enabled {
 			return errors.New("privacy transactions are not enabled on this node")
 		}
+	}
+
+	// GHSA-xwvp-f45j-9xvq (H-14): Solidity/EVM contract deployment is
+	// disabled at the RPC/txpool boundary; only QASM native bytecode is
+	// supported on-chain.
+	if tx.Type == encoding.TxTypeCreate && qvm.IsEVMBytecode(tx.Data) {
+		return errors.New("EVM contract deployment is disabled; deploy QASM bytecode instead")
 	}
 
 	// Check transaction size

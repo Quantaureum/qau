@@ -15,7 +15,6 @@ import (
 	"sync"
 
 	"github.com/quantaureum/qau/encoding"
-	"github.com/quantaureum/qau/evmcompat"
 	"github.com/quantaureum/qau/privacy"
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
@@ -989,8 +988,9 @@ func (pe *ParallelExecutor) executeContractCreate(tx *encoding.Transaction, stat
 	// QVM bytecode that starts with SLOAD (0x60) as EVM bytecode.
 	initCode := tx.Data
 	if len(initCode) > 0 && qvm.IsEVMBytecode(initCode) {
-		compatLayer := evmcompat.NewEVMCompatLayer(evmcompat.DefaultEVMCompatConfig())
-		translated, _, err := compatLayer.TranslateBytecode(initCode)
+		// GHSA-xwvp-f45j-9xvq (H-14): share the sequential executor's
+		// translator so both paths accept/reject identical bytecode.
+		translated, err := qvm.TranslateEVMBytecode(initCode)
 		if err != nil {
 			// R122-STEP6 fail-closed: EVM bytecode that cannot be translated
 			// is NOT executed natively — the QVM interpreter would

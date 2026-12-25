@@ -1452,10 +1452,13 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	evmCompatible := false
 	if len(initCode) > 0 && IsEVMBytecode(initCode) {
 		translated, err := TranslateEVMBytecode(initCode)
-		if err == nil {
-			execInitCode = translated
-			evmCompatible = true
+		if err != nil {
+			// GHSA-xwvp-f45j-9xvq (H-14): never execute raw EVM bytes as QVM.
+			env.stateDB.RevertToSnapshot(snapshot)
+			return env.stack.Push(AddressToWord(Address{}))
 		}
+		execInitCode = translated
+		evmCompatible = true
 	}
 
 	// Create execution context for init code
