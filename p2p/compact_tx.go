@@ -28,6 +28,10 @@ import (
 // 3. Node A responds with full tx data
 // 4. Node B adds to txpool and re-broadcasts hash to its peers
 
+// run-11 FIX: hard cap on the encoded TxHashResponse built for a single
+// request, independent of the 1000-hash decode limit.
+const maxTxHashResponseBytes = 1 << 20
+
 // TxHashAnnounce is a batch of transaction hashes announced to peers.
 type TxHashAnnounce struct {
 	Hashes [][]byte // 32-byte hashes
@@ -359,11 +363,17 @@ func (m *CompactTxManager) HandleTxHashRequest(req *TxHashRequest) *TxHashRespon
 	}
 
 	var txs [][]byte
+	totalBytes := 4
 	for _, hash := range req.Hashes {
 		txData := m.GetTx(hash)
-		if txData != nil {
-			txs = append(txs, txData)
+		if txData == nil {
+			continue
 		}
+		if totalBytes+4+len(txData) > maxTxHashResponseBytes {
+			break
+		}
+		totalBytes += 4 + len(txData)
+		txs = append(txs, txData)
 	}
 	if len(txs) == 0 {
 		return nil
