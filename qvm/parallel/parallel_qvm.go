@@ -327,7 +327,7 @@ func (pq *ParallelQVM) validateResults() bool {
 
 	// Build final write set: map[addr][key] -> Version of last writer
 	// CRIT-2 FIX: Now stores full Version including Value for comparison
-	finalWrites := make(map[types.Address]map[types.Hash]Version)
+	finalWrites := make(map[types.Address]map[stateResourceKey]Version)
 
 	for txIdx, result := range pq.results {
 		if result == nil || !result.Success {
@@ -346,7 +346,7 @@ func (pq *ParallelQVM) validateResults() bool {
 		// Record all writes from this transaction with their versions
 		for addr, keys := range result.WriteSet {
 			if finalWrites[addr] == nil {
-				finalWrites[addr] = make(map[types.Hash]Version)
+				finalWrites[addr] = make(map[stateResourceKey]Version)
 			}
 			for key, value := range keys {
 				// CRIT-2 FIX: Store Version with Value for comparison
@@ -479,7 +479,7 @@ func (pq *ParallelQVM) valuesEqual(v1, v2 any) bool {
 // getFinalWriteVersion finds the Version that should have been visible when txIdx read this key.
 // Returns Version{TxIndex: -1} if no prior write exists (read from base state).
 // We need to find the LAST transaction before txIdx that wrote to this key.
-func (pq *ParallelQVM) getFinalWriteVersion(addr types.Address, key types.Hash, txIdx int, finalWrites map[types.Address]map[types.Hash]Version) Version {
+func (pq *ParallelQVM) getFinalWriteVersion(addr types.Address, key stateResourceKey, txIdx int, finalWrites map[types.Address]map[stateResourceKey]Version) Version {
 	lastWriter := Version{TxIndex: -1}
 
 	// Scan all results to find the last writer before txIdx
@@ -617,8 +617,8 @@ func (pq *ParallelQVM) executeCall(index int, call *ContractCall, state StateDB)
 		Index:        index,
 		Success:      false,
 		StateChanges: NewStateChanges(),
-		ReadSet:      make(map[types.Address]map[types.Hash]Version),
-		WriteSet:     make(map[types.Address]map[types.Hash]any),
+		ReadSet:      make(map[types.Address]map[stateResourceKey]Version),
+		WriteSet:     make(map[types.Address]map[stateResourceKey]any),
 		Incarnation:  incarnation, // FIX: record incarnation for stale result detection
 	}
 
