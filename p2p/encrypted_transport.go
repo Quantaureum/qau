@@ -453,6 +453,33 @@ func newAEAD(key []byte) (cipher.AEAD, error) {
 // post-quantum cryptography. The legacy format (without PoW) has been removed
 // from the server — a powNonce of 0 will cause the server to reject the
 // handshake (unless DevMode bypasses PoW verification on both sides).
+const clientHandshakeTranscriptDomain = "qau-encrypted-handshake-v2"
+
+// clientHandshakeTranscript builds the signed client handshake transcript:
+// domain || kyberPub || powNonce || timestamp. Binding all three prevents
+// replaying a captured handshake after the 30s replay-cache TTL and binds the
+// signature to the PoW nonce and freshness timestamp (GHSA-xwvp H-09).
+func clientHandshakeTranscript(kyberPub []byte, powNonce uint64, timestamp int64) []byte {
+	out := make([]byte, 0, len(clientHandshakeTranscriptDomain)+len(kyberPub)+16)
+	out = append(out, []byte(clientHandshakeTranscriptDomain)...)
+	out = append(out, kyberPub...)
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], powNonce)
+	out = append(out, buf[:]...)
+	binary.BigEndian.PutUint64(buf[:], uint64(timestamp)) // #nosec G115 -- unix seconds are positive
+	out = append(out, buf[:]...)
+	return out
+}
+
+func isHandshakeTimestampFresh(timestamp, now int64) bool {
+	const maxSkew = 5 * 60
+	diff := now - timestamp
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= maxSkew
+}
+
 func performClientHandshake(conn net.Conn, nodeKey *crypto.KeyPair, localID, remoteID PeerID, powNonce uint64) (net.Conn, error) {
 	kyberPub, kyberPriv, err := kyber768.GenerateKeyPair(rand.Reader)
 	if err != nil {
@@ -464,9 +491,11 @@ func performClientHandshake(conn net.Conn, nodeKey *crypto.KeyPair, localID, rem
 		return nil, fmt.Errorf("failed to marshal Kyber public key: %w", err)
 	}
 
-	sig, err := crypto.Sign(nodeKey.Private, kyberPubBytes)
+	handshakeTimestamp := time.Now().Unix()
+	transcript := clientHandshakeTranscript(kyberPubBytes, powNonce, handshakeTimestamp)
+	sig, err := crypto.Sign(nodeKey.Private, transcript)
 	if err != nil {
-		return nil, fmt.Errorf("failed to sign Kyber public key: %w", err)
+		return nil, fmt.Errorf("failed to sign handshake transcript: %w", err)
 	}
 
 	pubBytes := nodeKey.Public.Bytes()
@@ -474,13 +503,17 @@ func performClientHandshake(conn net.Conn, nodeKey *crypto.KeyPair, localID, rem
 	// AUDIT (2026) P2P-05: PoW nonce is now mandatory. The server rejects
 	// handshakes without it (legacy format removed). Callers MUST pass a valid
 	// non-zero powNonce computed via generatePoWNonce or the host's cached nonce.
-	msg := make([]byte, 0, len(kyberPubBytes)+crypto.Dilithium3SignatureSize+crypto.Dilithium3PublicKeySize+8)
+	// GHSA-xwvp H-09: append a fresh timestamp too so replays expire.
+	msg := make([]byte, 0, len(kyberPubBytes)+crypto.Dilithium3SignatureSize+crypto.Dilithium3PublicKeySize+16)
 	msg = append(msg, kyberPubBytes...)
 	msg = append(msg, sig...)
 	msg = append(msg, pubBytes...)
 	nonceBytes := make([]byte, 8)
 	binary.BigEndian.PutUint64(nonceBytes, powNonce)
 	msg = append(msg, nonceBytes...)
+	tsBytes := make([]byte, 8)
+	binary.BigEndian.PutUint64(tsBytes, uint64(handshakeTimestamp)) // #nosec G115 -- unix seconds are positive
+	msg = append(msg, tsBytes...)
 
 	if err := writeHandshakeMessage(conn, msg); err != nil {
 		return nil, err
@@ -721,7 +754,7 @@ func performServerHandshake(conn net.Conn, nodeKey *crypto.KeyPair, devMode bool
 	// rather than allocating and then failing the exact-match length
 	// check below. We tolerate ±8 bytes (the PoW nonce) for forward
 	// compatibility with future handshake extensions.
-	expectedLenWithPow := kyber768.PublicKeySize + crypto.Dilithium3SignatureSize + crypto.Dilithium3PublicKeySize + 8
+	expectedLenWithPow := kyber768.PublicKeySize + crypto.Dilithium3SignatureSize + crypto.Dilithium3PublicKeySize + 16
 	expectedLenLegacy := kyber768.PublicKeySize + crypto.Dilithium3SignatureSize + crypto.Dilithium3PublicKeySize
 	minHandshakeLen := expectedLenLegacy
 	if length < uint32(minHandshakeLen) {
@@ -751,7 +784,12 @@ func performServerHandshake(conn net.Conn, nodeKey *crypto.KeyPair, devMode bool
 	kyberPubBytes := msg[:kyber768.PublicKeySize]
 	sig := msg[kyber768.PublicKeySize : kyber768.PublicKeySize+crypto.Dilithium3SignatureSize]
 	dilithiumPubBytes := msg[kyber768.PublicKeySize+crypto.Dilithium3SignatureSize : expectedLenLegacy]
-	powNonceBytes := msg[expectedLenLegacy:]
+	powNonceBytes := msg[expectedLenLegacy : expectedLenLegacy+8]
+	handshakeTimestampBytes := msg[expectedLenLegacy+8:]
+	handshakeTimestamp := int64(binary.BigEndian.Uint64(handshakeTimestampBytes)) // #nosec G115 -- unix seconds
+	if !isHandshakeTimestampFresh(handshakeTimestamp, time.Now().Unix()) {
+		return nil, errors.New("handshake timestamp outside freshness window")
+	}
 
 	// AUDIT (2026) P2P-05: Derive the peer's node ID from the Dilithium
 	// public key and verify PoW BEFORE the expensive Dilithium signature
@@ -830,7 +868,8 @@ func performServerHandshake(conn net.Conn, nodeKey *crypto.KeyPair, devMode bool
 	// P2P-003: We verify the signature is valid for the self-presented key, but
 	// intentionally do NOT check the key against an expected PeerID here. See
 	// the performServerHandshake doc comment — peer admission is enforced above.
-	if !crypto.Verify(pubKey, kyberPubBytes, sig) {
+	transcript := clientHandshakeTranscript(kyberPubBytes, powNonce, handshakeTimestamp)
+	if !crypto.Verify(pubKey, transcript, sig) {
 		return nil, errors.New("handshake signature verification failed")
 	}
 
@@ -1010,70 +1049,26 @@ func encryptedDial(addr string, nodeKey *crypto.KeyPair, localID PeerID, powNonc
 }
 
 func (c *encryptedConn) RotateKeys() error {
-	// R12-P2P-001 FIX: Document that RotateKeys performs a full re-handshake
-	// via performClientHandshake, which uses the encrypted Dilithium key
-	// exchange. The handshake is NOT plaintext — it uses authenticated
-	// key agreement. However, the new keys are not verified against the
-	// old keys (no key continuity check). A MITM could intercept the
-	// re-handshake if they can break the Dilithium signature scheme.
-	// This is acceptable because:
-	// 1. The handshake is signed with the node's Dilithium key
-	// 2. Key continuity is enforced at the protocol layer (enode verification)
-	// 3. The re-handshake happens over the existing encrypted connection
-	// P2P4-001 FIX: Acquire both locks BEFORE performing the handshake to
-	// prevent concurrent Read/Write operations from interleaving with
-	// handshake data on the underlying TCP connection. Previously, the
-	// handshake ran without locks, risking stream corruption.
+	// GHSA-xwvp-f45j-9xvq (H-09): an in-place re-handshake on an established
+	// connection writes raw handshake bytes into the peer's AES-GCM stream,
+	// corrupting the connection and desynchronizing nonces. Close and zero
+	// this connection instead so the host reconnect path performs a fresh,
+	// authenticated handshake.
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	newConn, err := performClientHandshake(c.Conn, c.nodeKey, c.localID, c.remoteID, c.powNonce)
-	if err != nil {
-		// P2-ROTATEKEYS-ZEROIZE FIX (R29, 2026-07-26): Previously, on handshake
-		// failure, only c.Conn.Close() was called — the underlying TCP connection
-		// was closed, but the OLD session keys (c.sendKey, c.recvKey) and cipher
-		// objects remained in the encryptedConn struct in heap memory. An attacker
-		// who could dump memory or trigger a cold-boot attack could extract the
-		// old session keys and decrypt previously-recorded traffic (AES-256-GCM
-		// is symmetric, so knowing sendKey/recvKey is sufficient to decrypt all
-		// traffic encrypted under those keys).
-		//
-		// We cannot call c.Close() here because RotateKeys already holds
-		// c.writeMu and c.readMu (acquired at the top of the function), and
-		// c.Close() tries to acquire the same locks — calling it would deadlock.
-		// Instead, we inline the same zeroization logic that c.Close() uses:
-		// zeroize the raw key bytes, nil out the slice headers (so the backing
-		// array becomes eligible for GC), and nil out the cipher objects (so
-		// the internal AES-GCM state derived from the keys is also released).
-		//
-		// This mirrors the success-path zeroization below (P1-06) — both paths
-		// now guarantee that old key material is wiped before the function
-		// returns, regardless of whether the re-handshake succeeded.
-		zeroize(c.sendKey)
-		zeroize(c.recvKey)
-		c.sendKey = nil
-		c.recvKey = nil
-		c.sendCipher = nil
-		c.recvCipher = nil
-		zeroize(c.readBuf) // P3-READBUF-ZEROIZE: clear plaintext before nil
-		c.readBuf = nil
-		c.Conn.Close()
-		return fmt.Errorf("key rotation re-handshake failed: %w", err)
-	}
-	enc := newConn.(*encryptedConn)
-	// SECURITY (P1-06): Zeroize old key material before replacing
 	zeroize(c.sendKey)
 	zeroize(c.recvKey)
-	c.sendCipher = enc.sendCipher
-	c.recvCipher = enc.recvCipher
-	c.sendKey = enc.sendKey
-	c.recvKey = enc.recvKey
-	c.writeNonce = 0
-	c.readNonce = 0
+	c.sendKey = nil
+	c.recvKey = nil
+	c.sendCipher = nil
+	c.recvCipher = nil
+	zeroize(c.readBuf)
 	c.readBuf = nil
-	return nil
+	c.Conn.Close()
+	return errors.New("encryptedConn: in-place key rotation is unsupported; connection closed for a fresh handshake")
 }
 
 // NeedsKeyRotation returns true if either read or write nonce has exceeded
