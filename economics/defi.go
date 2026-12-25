@@ -2739,8 +2739,15 @@ func (lm *LendingManager) Liquidate(poolID string, liquidator, borrower types.Ad
 	maxCloseValue.Div(maxCloseValue, big.NewInt(100))
 	if debtValue.Cmp(maxCloseValue) > 0 {
 		actualDebt = new(big.Int).Div(maxCloseValue, liqPoolPrice)
-		debtValue = maxCloseValue
 	}
+	// GHSA-xwvp-f45j-9xvq (C-10): a capped actualDebt that truncates to zero
+	// must not keep a positive debtValue and seize collateral for free.
+	if actualDebt.Sign() <= 0 {
+		return errors.New("liquidation debt amount rounds to zero: refusing zero-cost collateral seizure")
+	}
+	// Keep debtValue and collateral reward consistent with the actual debt
+	// that will be repaid (especially after close-factor truncation).
+	debtValue = new(big.Int).Mul(actualDebt, liqPoolPrice)
 
 	// Calculate collateral reward VALUE (in USD/base currency units).
 	// collateralRewardValue = debtValue * (100 + penalty) / 100
@@ -2772,90 +2779,73 @@ func (lm *LendingManager) Liquidate(poolID string, liquidator, borrower types.Ad
 	collateralNeededValue := new(big.Int).Set(collateralRewardValue)
 	liquidatedCollateralValue := big.NewInt(0)
 	// ECON-R13-CRIT-003 (2026-07-21): track per-asset seized amounts so we
-	// can credit them to the liquidator after the loop completes. Without
-	// this, seized collateral was deleted from the borrower but never
-	// transferred to anyone — it just vanished.
+	// can credit them to the liquidator after the loop completes.
 	seizedByAsset := make(map[string]*big.Int)
 
-	// Seize from primary pool first
-	primaryCollateral := pool.Supplies[borrower]
-	if primaryCollateral != nil && primaryCollateral.Sign() > 0 {
-		primaryPrice := prices[pool.Asset]
-		if primaryPrice != nil && primaryPrice.Sign() > 0 {
-			primaryCollateralValue := new(big.Int).Mul(primaryCollateral, primaryPrice)
-			seizeValue := collateralNeededValue
-			if seizeValue.Cmp(primaryCollateralValue) > 0 {
-				seizeValue = new(big.Int).Set(primaryCollateralValue)
-			}
-			if seizeValue.Sign() > 0 {
-				// Convert seize value back to token amount: seizeTokens = seizeValue / price
-				seizeTokens := new(big.Int).Div(seizeValue, primaryPrice)
-				if seizeTokens.Sign() > 0 {
-					if seizeTokens.Cmp(primaryCollateral) > 0 {
-						seizeTokens = new(big.Int).Set(primaryCollateral)
-					}
-					pool.Supplies[borrower].Sub(pool.Supplies[borrower], seizeTokens)
-					// audit-fix H-DEFI-2: update TotalSupply when seizing collateral
-					pool.TotalSupply.Sub(pool.TotalSupply, seizeTokens)
-					if pool.Supplies[borrower].Sign() == 0 {
-						delete(pool.Supplies, borrower)
-					}
-					actualSeizeValue := new(big.Int).Mul(seizeTokens, primaryPrice)
-					liquidatedCollateralValue.Add(liquidatedCollateralValue, actualSeizeValue)
-					collateralNeededValue.Sub(collateralNeededValue, actualSeizeValue)
-					// ECON-R13-CRIT-003: track for liquidator credit.
-					if existing, ok := seizedByAsset[pool.Asset]; ok {
-						existing.Add(existing, seizeTokens)
-					} else {
-						seizedByAsset[pool.Asset] = new(big.Int).Set(seizeTokens)
-					}
-				}
-			}
+	type stagedSeizure struct {
+		pool   *LendingPool
+		tokens *big.Int
+	}
+	seizures := make([]stagedSeizure, 0)
+	// GHSA-xwvp-f45j-9xvq (C-10): stage all collateral seizures without
+	// mutating pool state, so any later validation error leaves borrower
+	// supplies and TotalSupply untouched. Pools are visited in sorted ID
+	// order below for deterministic cross-pool seizure.
+	stageSeize := func(p *LendingPool, price *big.Int) {
+		if p == nil || p.Supplies == nil {
+			return
+		}
+		available := p.Supplies[borrower]
+		if available == nil || available.Sign() <= 0 {
+			return
+		}
+		if price == nil || price.Sign() <= 0 {
+			return
+		}
+		availableValue := new(big.Int).Mul(available, price)
+		seizeValue := new(big.Int).Set(collateralNeededValue)
+		if seizeValue.Cmp(availableValue) > 0 {
+			seizeValue.Set(availableValue)
+		}
+		if seizeValue.Sign() <= 0 {
+			return
+		}
+		seizeTokens := new(big.Int).Div(seizeValue, price)
+		if seizeTokens.Sign() <= 0 {
+			return
+		}
+		if seizeTokens.Cmp(available) > 0 {
+			seizeTokens.Set(available)
+		}
+		actualSeizeValue := new(big.Int).Mul(seizeTokens, price)
+		seizures = append(seizures, stagedSeizure{pool: p, tokens: seizeTokens})
+		liquidatedCollateralValue.Add(liquidatedCollateralValue, actualSeizeValue)
+		collateralNeededValue.Sub(collateralNeededValue, actualSeizeValue)
+		if existing, ok := seizedByAsset[p.Asset]; ok {
+			existing.Add(existing, seizeTokens)
+		} else {
+			seizedByAsset[p.Asset] = new(big.Int).Set(seizeTokens)
 		}
 	}
 
-	// If more collateral needed, seize from other pools with price conversion
+	// Seize from primary pool first, then remaining pools in deterministic
+	// sorted order if more collateral is needed.
+	stageSeize(pool, prices[pool.Asset])
 	if collateralNeededValue.Sign() > 0 {
-		for _, p := range lm.pools {
-			if p == pool || collateralNeededValue.Sign() <= 0 {
+		poolIDs := make([]string, 0, len(lm.pools))
+		for id := range lm.pools {
+			poolIDs = append(poolIDs, id)
+		}
+		sort.Strings(poolIDs)
+		for _, id := range poolIDs {
+			if collateralNeededValue.Sign() <= 0 {
+				break
+			}
+			p := lm.pools[id]
+			if p == pool {
 				continue
 			}
-			otherCollateral := p.Supplies[borrower]
-			if otherCollateral == nil || otherCollateral.Sign() <= 0 {
-				continue
-			}
-			otherPrice := prices[p.Asset]
-			if otherPrice == nil || otherPrice.Sign() <= 0 {
-				continue
-			}
-			otherCollateralValue := new(big.Int).Mul(otherCollateral, otherPrice)
-			seizeValue := collateralNeededValue
-			if seizeValue.Cmp(otherCollateralValue) > 0 {
-				seizeValue = new(big.Int).Set(otherCollateralValue)
-			}
-			if seizeValue.Sign() > 0 {
-				seizeTokens := new(big.Int).Div(seizeValue, otherPrice)
-				if seizeTokens.Sign() > 0 {
-					if seizeTokens.Cmp(otherCollateral) > 0 {
-						seizeTokens = new(big.Int).Set(otherCollateral)
-					}
-					p.Supplies[borrower].Sub(p.Supplies[borrower], seizeTokens)
-					// audit-fix H-DEFI-2: update TotalSupply when seizing collateral
-					p.TotalSupply.Sub(p.TotalSupply, seizeTokens)
-					if p.Supplies[borrower].Sign() == 0 {
-						delete(p.Supplies, borrower)
-					}
-					actualSeizeValue := new(big.Int).Mul(seizeTokens, otherPrice)
-					liquidatedCollateralValue.Add(liquidatedCollateralValue, actualSeizeValue)
-					collateralNeededValue.Sub(collateralNeededValue, actualSeizeValue)
-					// ECON-R13-CRIT-003: track for liquidator credit.
-					if existing, ok := seizedByAsset[p.Asset]; ok {
-						existing.Add(existing, seizeTokens)
-					} else {
-						seizedByAsset[p.Asset] = new(big.Int).Set(seizeTokens)
-					}
-				}
-			}
+			stageSeize(p, prices[p.Asset])
 		}
 	}
 
@@ -2878,6 +2868,20 @@ func (lm *LendingManager) Liquidate(poolID string, liquidator, borrower types.Ad
 		// to 0, the position is not economically liquidatable — reject it.
 		if actualDebt.Sign() == 0 {
 			return errors.New("liquidation not economically viable: collateral insufficient to cover minimum debt after penalty")
+		}
+		if liquidatorBal.Cmp(actualDebt) < 0 {
+			return fmt.Errorf("insufficient liquidator balance after adjustment: have %s %s, need %s to cover debt",
+				liquidatorBal.String(), pool.Asset, actualDebt.String())
+		}
+	}
+
+	// All validation passed: commit the staged collateral seizures atomically.
+	for _, seizure := range seizures {
+		supply := seizure.pool.Supplies[borrower]
+		supply.Sub(supply, seizure.tokens)
+		seizure.pool.TotalSupply.Sub(seizure.pool.TotalSupply, seizure.tokens)
+		if supply.Sign() == 0 {
+			delete(seizure.pool.Supplies, borrower)
 		}
 	}
 
