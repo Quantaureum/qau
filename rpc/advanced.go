@@ -503,11 +503,12 @@ func (api *API) Call(ctx context.Context, params json.RawMessage) (any, *Error) 
 		}
 
 		req := &ContractCallRequest{
-			From:  from,
-			To:    to,
-			Value: value,
-			Data:  data,
-			Gas:   gasLimit,
+			From:    from,
+			To:      to,
+			Value:   value,
+			Data:    data,
+			Gas:     gasLimit,
+			Context: ctx,
 		}
 
 		result, err := api.contractCaller.Call(req)
