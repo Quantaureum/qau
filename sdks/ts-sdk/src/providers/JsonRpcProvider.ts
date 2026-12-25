@@ -55,6 +55,18 @@ export interface JsonRpcProviderOptions {
   retryDelay?: number;
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '::1') {
+    return true;
+  }
+  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) {
+    return false;
+  }
+  return m.slice(1).every((octet) => Number(octet) <= 255);
+}
+
 /**
  * JSON-RPC Provider for connecting to Quantaureum nodes
  */
@@ -122,12 +134,8 @@ export class JsonRpcProvider implements Provider {
       );
     }
 
-    // Warn about insecure HTTP connections (except localhost)
-    if (
-      parsedUrl.protocol === 'http:' &&
-      !parsedUrl.hostname.includes('localhost') &&
-      !parsedUrl.hostname.includes('127.0.0.1')
-    ) {
+    // Warn about insecure HTTP connections (except loopback hosts)
+    if (parsedUrl.protocol === 'http:' && !isLoopbackHostname(parsedUrl.hostname)) {
       // HIGH-10 FIX: Throw error in production builds instead of just warning
       if (process.env['NODE_ENV'] === 'production') {
         throw new ValidationError(

@@ -149,8 +149,16 @@ export class Wallet implements Signer {
     provider?: Provider,
   ): Wallet {
     const w = new Wallet(kp.privateKey, kp.publicKey, provider);
-    Object.defineProperty(w, '_mnemonic', { value: mnemonic, writable: false });
-    Object.defineProperty(w, '_path', { value: path, writable: false });
+    Object.defineProperty(w, '_mnemonic', {
+      value: mnemonic,
+      writable: false,
+      configurable: true,
+    });
+    Object.defineProperty(w, '_path', {
+      value: path,
+      writable: false,
+      configurable: true,
+    });
     return w;
   }
 
@@ -175,6 +183,9 @@ export class Wallet implements Signer {
    * Get the HD derivation path (if available)
    */
   get path(): string | null {
+    if (this.#destroyed) {
+      return null;
+    }
     return (this as unknown as { _path?: string })._path ?? this.#path;
   }
 
@@ -273,8 +284,16 @@ export class Wallet implements Signer {
     this.#ensureNotDestroyed();
     const w = new Wallet(this.#privateKey, this.#publicKeyBytes, provider);
     if (this.mnemonic && this.path) {
-      Object.defineProperty(w, '_mnemonic', { value: this.mnemonic, writable: false });
-      Object.defineProperty(w, '_path', { value: this.path, writable: false });
+      Object.defineProperty(w, '_mnemonic', {
+        value: this.mnemonic,
+        writable: false,
+        configurable: true,
+      });
+      Object.defineProperty(w, '_path', {
+        value: this.path,
+        writable: false,
+        configurable: true,
+      });
     }
     return w;
   }
@@ -305,9 +324,19 @@ export class Wallet implements Signer {
     if (this.#destroyed) {
       return;
     }
-    this.#privateKey.fill(0);
-    delete (this as { _mnemonic?: string })._mnemonic;
     this.#destroyed = true;
+    this.#privateKey.fill(0);
+    const self = this as unknown as { _mnemonic?: string; _path?: string };
+    try {
+      delete self._mnemonic;
+    } catch {
+      self._mnemonic = undefined;
+    }
+    try {
+      delete self._path;
+    } catch {
+      self._path = undefined;
+    }
   }
 
   /**
