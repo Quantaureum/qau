@@ -1449,6 +1449,32 @@ func (ws *WebSocketServer) writeControlFrame(conn *WSConn, opcode byte, payload 
 }
 
 // handleMessage handles a WebSocket message
+// wsBatchExceedsLimit scans a top-level JSON array and stops as soon as the
+// element count exceeds MaxWSBatchSize, before allocating the full Request
+// slice (GHSA-xwvp medium).
+func wsBatchExceedsLimit(msg []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(msg))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return false
+	}
+	count := 0
+	for dec.More() {
+		count++
+		if count > MaxWSBatchSize {
+			return true
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
 func (ws *WebSocketServer) handleMessage(conn *WSConn, msg []byte) {
 	// audit-fix MEDIUM: skip empty messages produced by control-frame
 	// (ping/pong) handling in readMessage. These are heartbeat bookkeeping
@@ -1458,6 +1484,11 @@ func (ws *WebSocketServer) handleMessage(conn *WSConn, msg []byte) {
 	}
 
 	// Try batch
+	if wsBatchExceedsLimit(msg) {
+		ws.sendError(conn, nil, NewError(ErrCodeInvalidRequest,
+			fmt.Sprintf("batch size exceeds limit of %d", MaxWSBatchSize)))
+		return
+	}
 	var batch []Request
 	if err := json.Unmarshal(msg, &batch); err == nil && len(batch) > 0 {
 		// Reject oversized batches to prevent resource exhaustion
@@ -2388,11 +2419,19 @@ func (ws *WebSocketServer) sendError(conn *WSConn, id any, err *Error) {
 	// Prevents leakage of internal details (file paths, stack traces, DB errors)
 	// through WebSocket error responses. Client-facing error codes (InvalidRequest,
 	// Unauthorized, etc.) keep their descriptive messages for usability.
-	sanitizedMsg := err.Message
-	if err.Code == ErrCodeInternal {
-		sanitizedMsg = sanitizeErrorMessage(err.Code)
+	if err == nil {
+		return
 	}
-	sanitizedErr := &Error{Code: err.Code, Message: sanitizedMsg, Data: err.Data}
+	sanitizedErr := err
+	if ws.rpcServer != nil {
+		sanitizedErr = ws.rpcServer.sanitizeError(err)
+	} else {
+		sanitizedMsg := err.Message
+		if err.Code <= ErrCodeInternal {
+			sanitizedMsg = sanitizeErrorMessage(err.Code)
+		}
+		sanitizedErr = &Error{Code: err.Code, Message: sanitizedMsg}
+	}
 	resp := &Response{JSONRPC: JSONRPCVersion, Error: sanitizedErr, ID: id}
 	data, marshalErr := json.Marshal(resp)
 	if marshalErr != nil {
