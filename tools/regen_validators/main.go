@@ -174,7 +174,6 @@ func main() {
 		}
 		fmt.Printf("  Node-loadable key written (0600): %s\n", rawKeyFile)
 		fmt.Println()
-		rawKey = ""
 
 		newValidators = append(newValidators, ValidatorEntry{
 			Address:   addrStr,

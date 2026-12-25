@@ -2036,8 +2036,6 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		alm.mu.Unlock()
 		return fmt.Errorf("lock %s is not failed (status=%d); only failed locks can be refunded", lockID, lock.Status)
 	}
-	refundToken = lock.TokenAddress
-	refundOwner = lock.Owner
 	// Verify the burn proof's ChainID matches lock.TargetChain.
 	if proof.ChainID != lock.TargetChain {
 		alm.mu.Unlock()

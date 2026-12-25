@@ -1072,7 +1072,10 @@ func decodeUDPNeighbors(data []byte) []*enode.Node {
 	}
 	nodes := make([]*enode.Node, 0, count)
 	offset := 2
-	for i := uint16(0); i < count && offset+38 <= len(data); i++ {
+	for i := uint16(0); i < count; i++ {
+		if len(data)-offset < 38 {
+			break
+		}
 		var id enode.ID
 		copy(id[:], data[offset:offset+32])
 		ip := net.IPv4(data[offset+32], data[offset+33], data[offset+34], data[offset+35])

@@ -2422,7 +2422,7 @@ func (ws *WebSocketServer) sendError(conn *WSConn, id any, err *Error) {
 	if err == nil {
 		return
 	}
-	sanitizedErr := err
+	var sanitizedErr *Error
 	if ws.rpcServer != nil {
 		sanitizedErr = ws.rpcServer.sanitizeError(err)
 	} else {
