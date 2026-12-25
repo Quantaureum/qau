@@ -1565,6 +1565,12 @@ func (alm *AssetLockManager) refundFailedLockLegacy(ctx context.Context, lockID 
 	if lock.Owner == (types.Address{}) {
 		return fmt.Errorf("refund refused: lock %s has zero owner", lock.ID)
 	}
+	// GHSA-xwvp-f45j-9xvq (C-13): only a confirmed source-chain lock can be
+	// refunded. Pending/never-confirmed locks have LockedAt == 0 or no lock
+	// transaction hash and must not release source-chain reserves.
+	if lock.LockedAt <= 0 || strings.TrimSpace(lock.LockTxHash) == "" {
+		return fmt.Errorf("refund refused: lock %s has no confirmed source-chain lock evidence (lockedAt=%d lockTxHash=%q)", lock.ID, lock.LockedAt, lock.LockTxHash)
+	}
 
 	// BRIDGE-H06 (R30, 2026-07-27) FIX: A lock whose last good status was
 	// Minted requires a verified BurnProof before the refund may proceed.

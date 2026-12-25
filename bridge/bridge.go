@@ -279,6 +279,10 @@ type BridgeMessage struct {
 	// internal-lane messages (their authority is the lock state machine's
 	// pre-gates; see the design comment on submitInternalLifecycleMessage).
 	internalLifecycle bool
+	// adapterSubmitted is set by handleBridgeEvent after the source adapter
+	// signs and submits the event, preventing a duplicate SubmitMessage call
+	// from submitMessageWithLane (GHSA-xwvp C-13).
+	adapterSubmitted bool
 }
 
 // MessageType represents the type of bridge message
@@ -2536,7 +2540,10 @@ func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMe
 		return fmt.Errorf("no adapter found for source chain: %s", msg.SourceChain)
 	}
 
-	_, err := adapter.SubmitMessage(ctx, msg)
+	var err error
+	if !msg.adapterSubmitted {
+		_, err = adapter.SubmitMessage(ctx, msg)
+	}
 	if err != nil {
 		// BRIDGE-H01 FIX (R30, 2026-07-27): Roll back in-memory state on adapter
 		// failure so the same nonce can be retried. Without this, failed
@@ -3749,6 +3756,9 @@ func (q *QuantumBridge) handleBridgeEvent(msg *BridgeMessage) error {
 		if _, err := adapter.SubmitMessage(q.ctx, msg); err != nil {
 			return fmt.Errorf("failed to sign bridge event message: %w", err)
 		}
+		// Mark as already submitted so submitMessageWithLane does not invoke
+		// adapter.SubmitMessage a second time for the same event.
+		msg.adapterSubmitted = true
 	}
 	return q.SubmitMessage(q.ctx, msg)
 }
