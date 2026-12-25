@@ -189,6 +189,14 @@ type MultiSigRosterProvider interface {
 	GetSignerRoster(walletAddress types.Address) ([][]byte, error)
 }
 
+// MultiSigThresholdProvider optionally supplies the authoritative wallet
+// threshold for a registered MultiSig wallet. When a roster provider also
+// implements this interface, the block validator rejects any transaction
+// whose MultiSigRequiredSigs differs from the on-chain wallet threshold.
+type MultiSigThresholdProvider interface {
+	GetSignerThreshold(walletAddress types.Address) (int, error)
+}
+
 // KeyVersionValidator checks if a block's signing key version is valid.
 // audit-fix C-5: CRITICAL - interface for consensus-layer key version validation
 // to reject blocks signed with revoked or not-yet-active keys during rotation.
@@ -2544,6 +2552,17 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 			if len(roster) == 0 {
 				return fmt.Errorf("block tx %d: MultiSig wallet %x is not registered with the on-chain multisig registry (fail-closed)",
 					si.index, si.tx.From[:8])
+			}
+			if tp, ok := provider.(MultiSigThresholdProvider); ok {
+				threshold, terr := tp.GetSignerThreshold(si.tx.From)
+				if terr != nil {
+					return fmt.Errorf("block tx %d: MultiSigThresholdProvider.GetSignerThreshold(%x): %w",
+						si.index, si.tx.From[:8], terr)
+				}
+				if threshold <= 0 || si.tx.MultiSigRequiredSigs != threshold {
+					return fmt.Errorf("block tx %d: MultiSig required_sigs %d does not match authoritative wallet threshold %d",
+						si.index, si.tx.MultiSigRequiredSigs, threshold)
+				}
 			}
 			if err := encoding.VerifyMultiSigAuthorization(si.tx, roster); err != nil {
 				return fmt.Errorf("block tx %d: MultiSig authorization failed: %w", si.index, err)

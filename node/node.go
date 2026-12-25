@@ -12251,6 +12251,17 @@ func (a *multisigRosterProviderAdapter) GetSignerRoster(addr types.Address) ([][
 	return roster, nil
 }
 
+// GetSignerThreshold implements core.MultiSigThresholdProvider so the block
+// validator can reject transactions that claim a lower threshold than the
+// on-chain wallet configuration.
+func (a *multisigRosterProviderAdapter) GetSignerThreshold(addr types.Address) (int, error) {
+	wallet := a.store.GetWallet(addr)
+	if wallet == nil {
+		return 0, nil
+	}
+	return wallet.Threshold, nil
+}
+
 // forkRuleProviderAdapter wraps *upgrade.ForkManager and implements
 // core.ForkRuleProvider so BlockValidator enforces fork-gated consensus rules.
 //
