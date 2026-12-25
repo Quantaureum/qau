@@ -5,14 +5,15 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -635,6 +636,25 @@ func (h *Handler) isAuthenticated(r *http.Request, bodyBytes []byte) bool {
 	return true
 }
 
+// graphqlHMACSignature computes the framed HMAC-SHA256 used by GraphQL
+// request authentication. Every field is domain-separated and length-prefixed.
+func graphqlHMACSignature(apiKey, timestamp, nonce string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(apiKey))
+	writeFrame := func(label string, data []byte) {
+		mac.Write([]byte(label))
+		mac.Write([]byte{0})
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(data))) // #nosec G115 -- slice lengths are non-negative ints
+		mac.Write(n[:])
+		mac.Write(data)
+	}
+	writeFrame("domain", []byte("qau-graphql-hmac-v2"))
+	writeFrame("timestamp", []byte(timestamp))
+	writeFrame("nonce", []byte(nonce))
+	writeFrame("body", body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // verifyHMAC validates the X-Timestamp, X-Nonce, and X-Signature headers
 // against the supplied API key (used as the HMAC secret). Returns true only
 // when all three checks pass:
@@ -655,9 +675,10 @@ func (h *Handler) verifyHMAC(r *http.Request, body []byte, apiKey string) bool {
 		return false
 	}
 
-	// Parse timestamp (unix seconds).
-	var ts int64
-	if _, err := fmt.Sscanf(timestampStr, "%d", &ts); err != nil {
+	// Parse timestamp (unix seconds) strictly: reject trailing bytes, signs,
+	// or other non-canonical forms that fmt.Sscanf("%d") used to accept.
+	ts, err := strconv.ParseInt(timestampStr, 10, 64)
+	if err != nil || strconv.FormatInt(ts, 10) != timestampStr {
 		log.Printf("[SECURITY] GraphQL HMAC rejected: invalid timestamp format")
 		return false
 	}
@@ -691,12 +712,9 @@ func (h *Handler) verifyHMAC(r *http.Request, body []byte, apiKey string) bool {
 		return false
 	}
 
-	// Compute expected signature: HMAC-SHA256(timestamp || nonce || body, apiKey).
-	mac := hmac.New(sha256.New, []byte(apiKey))
-	mac.Write([]byte(timestampStr))
-	mac.Write([]byte(nonce))
-	mac.Write(body)
-	expectedSig := hex.EncodeToString(mac.Sum(nil))
+	// GHSA-xwvp-f45j-9xvq (H-05): use domain-separated, length-prefixed HMAC
+	// framing so bytes cannot be shifted between timestamp, nonce, and body.
+	expectedSig := graphqlHMACSignature(apiKey, timestampStr, nonce, body)
 
 	if !hmac.Equal([]byte(expectedSig), []byte(providedSig)) {
 		log.Printf("[SECURITY] GraphQL HMAC rejected: signature mismatch")
