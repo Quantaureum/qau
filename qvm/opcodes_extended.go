@@ -769,12 +769,13 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 		isNewAccount,
 		isCold,
 	)
+	parentGas, _ := splitCallGas(callGas, hasValue)
 
 	// QV-02 FIX (R45): Verify callCost does not exceed available gas before
 	// consuming, consistent with opCall (call.go:239-245 FIX).
 	// CalculateCallGas may return math.MaxUint64 on overflow.
 	if callCost > availableAfterFixed {
-		return env.stack.PushUint64(0)
+		return ErrOutOfGas
 	}
 
 	if err := env.gas.Consume(callCost); err != nil {
@@ -882,7 +883,7 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	}
 
 	// Deduct callGas from parent BEFORE the sub-call.
-	if err := env.gas.Consume(callGas); err != nil {
+	if err := env.gas.Consume(parentGas); err != nil {
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		// Roll back value transfer on OOG.
 		env.stateDB.RevertToSnapshot(snapshot)
@@ -894,7 +895,7 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	// read-only flag instead of a hardcoded false. AUTHCALL inside a
 	// STATICCALL chain runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, effectiveCaller, env.ctx.Origin, value, precompiled.CallKindCall); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, parentGas, outOffset, outSize, env.ctx.ReadOnly, effectiveCaller, env.ctx.Origin, value, precompiled.CallKindCall); executed {
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
 		} else {
@@ -917,7 +918,7 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	}
 
 	// Return unused gas from sub-call to parent.
-	returnCallGas(env, callGas, result)
+	returnCallGas(env, parentGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {

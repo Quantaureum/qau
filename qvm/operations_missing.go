@@ -529,6 +529,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	}
 
 	callCost, callGas := CalculateCallGas(env.gasTable, availableAfterFixed, gas, hasValue, isNewAccount, isCold)
+	parentGas, _ := splitCallGas(callGas, hasValue)
 
 	// AUDIT-FULL QV-07 (2026-08-14): Verify callCost does not exceed available
 	// gas before consuming, mirroring the  fix in opCall (and QV-06 in
@@ -536,7 +537,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	// without this check Consume() would fail with a confusing "out of gas"
 	// instead of a clean revert-style failure.
 	if callCost > availableAfterFixed {
-		return env.stack.PushUint64(0)
+		return ErrOutOfGas
 	}
 
 	if err := env.gas.Consume(callCost); err != nil {
@@ -694,7 +695,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	// call.go and every other restore point in this function. PopActiveAddress()
 	// only pops the top entry and is inconsistent with the savedActiveLen guard
 	// captured before PushActiveAddress (which may have grown the slice).
-	if err := env.gas.Consume(callGas); err != nil {
+	if err := env.gas.Consume(parentGas); err != nil {
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		env.stateDB.RevertToSnapshot(snapshot)
 		return env.stack.PushUint64(0)
@@ -708,7 +709,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	// read-only flag instead of a hardcoded false. CALLCODE inside a
 	// STATICCALL chain runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCallCode); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, parentGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCallCode); executed {
 		// R5-P3-2 FIX: Use the success return value instead of Peek-ing the stack.
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
@@ -724,7 +725,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	result := i.Execute(callCtx, env.stateDB)
 
 	// Return unused gas
-	returnCallGas(env, callGas, result)
+	returnCallGas(env, parentGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {
