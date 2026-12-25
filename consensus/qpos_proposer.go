@@ -279,6 +279,12 @@ func (q *QPOS) ChainStartsAfterEpoch(epoch uint64) bool {
 	return q.firstBlockEpoch.Load() > epoch
 }
 
+// proposerShuffleStoreHook, when non-nil, is invoked in the lock gap between
+// releasing the read lock and acquiring the write lock on the shuffle
+// cache-miss path. It exists only so tests can deterministically interleave
+// an epoch-state invalidation with the cache store.
+var proposerShuffleStoreHook func()
+
 func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error) {
 	// QR-21: fail closed for an epoch whose hardened VDF seed is unavailable.
 	// The defer covers the first call too — epochSeedLocked pins the epoch
@@ -377,6 +383,7 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// VRF accumulator into the seed (audit R4-CORE-01 fix), making
 		// proposers unpredictable while remaining deterministic across nodes
 		// and immune to last-proposer grind (VRF output is ungrindable).
+		seedBefore, _ := q.epochSeedLocked(epoch)
 		computed, coldStart := q.computeDeterministicShuffleForEpoch(epoch, n)
 		shuffledCopy = make([]int, len(computed))
 		copy(shuffledCopy, computed)
@@ -397,6 +404,9 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// the first computation of a cold-start epoch marks it so subsequent
 		// IsProposerScheduleReadyForSlot checks refuse to act on the fallback
 		// shuffle.
+		if proposerShuffleStoreHook != nil {
+			proposerShuffleStoreHook()
+		}
 		q.mu.Lock()
 		// Freshness re-validation under the write lock: a concurrent
 		// AddStakingValidator / RemoveStakingValidator mutates the set in
@@ -409,7 +419,14 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// re-derive it and recompute the shuffle under this lock before
 		// storing (computeDeterministicShuffleForEpoch is safe to call under
 		// the write lock — GetCommitteeForSlot already does).
-		if cur := q.validators; cur == nil || cur.ValidatorCount() != n {
+		//
+		// RUN-13: Also re-validate the shuffle seed. A concurrent
+		// SetEpochVRFAccumulator can commit a new accumulator for epoch-2
+		// and delete shuffleCache[epoch] in the lock gap; without the seed
+		// check the stale-seed permutation computed above would be stored
+		// back into the just-invalidated cache entry.
+		liveSeed, _ := q.epochSeedLocked(epoch)
+		if cur := q.validators; cur == nil || cur.ValidatorCount() != n || liveSeed != seedBefore {
 			if cur == nil || cur.ValidatorCount() == 0 {
 				q.mu.Unlock()
 				return nil, ErrNotProposer
