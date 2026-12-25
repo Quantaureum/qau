@@ -291,8 +291,12 @@ func (a *jitEnvAdapter) AddLog(log *jit.Log) {
 	})
 }
 
-func (a *jitEnvAdapter) SetReturnData(data []byte)  { a.env.returnData = data }
-func (a *jitEnvAdapter) ReturnData() []byte         { return a.env.returnData }
+func (a *jitEnvAdapter) SetReturnData(data []byte) { a.env.output = data }
+func (a *jitEnvAdapter) ReturnData() []byte        { return a.env.output }
+func (a *jitEnvAdapter) SetLastReturnData(data []byte) {
+	a.lastReturnData = data
+	a.env.returnData = data
+}
 func (a *jitEnvAdapter) SetReverted(v bool)         { a.env.reverted = v }
 func (a *jitEnvAdapter) SetErr(err error)           { a.env.err = err }
 func (a *jitEnvAdapter) Err() error                 { return a.env.err }

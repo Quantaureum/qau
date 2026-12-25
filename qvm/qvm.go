@@ -320,6 +320,7 @@ func (i *Interpreter) Execute(ctx *ExecutionContext, stateDB StateDB) *Execution
 		pc:          0,
 		logs:        make([]*Log, 0),
 		returnData:  nil,
+		output:      nil,
 		blockHashes: ctx.BlockHashes,
 		// R34-QVM-P0-001 FIX: Initialize callDepth from ctx.Depth to ensure
 		// consistent depth tracking across nested calls. Previously callDepth

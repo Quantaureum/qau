@@ -590,6 +590,7 @@ type VMEnvironment interface {
 	AddLog(log *Log)
 	SetReturnData(data []byte)
 	ReturnData() []byte
+	SetLastReturnData(data []byte)
 	SetReverted(v bool)
 	SetErr(err error)
 	Err() error
@@ -2786,7 +2787,7 @@ func makeCallOp() MicroOp {
 		}
 
 		// Store return data
-		env.SetReturnData(returnData)
+		env.SetLastReturnData(returnData)
 
 		// Copy return data to output memory
 		if outSize > 0 && len(returnData) > 0 {
@@ -2946,7 +2947,7 @@ func makeCallCodeOp() MicroOp {
 			env.Gas().Return(gas - gasUsed)
 		}
 
-		env.SetReturnData(returnData)
+		env.SetLastReturnData(returnData)
 
 		if outSize > 0 && len(returnData) > 0 {
 			copySize := outSize
@@ -3071,7 +3072,7 @@ func makeDelegateCallOp() MicroOp {
 			env.Gas().Return(gas - gasUsed)
 		}
 
-		env.SetReturnData(returnData)
+		env.SetLastReturnData(returnData)
 
 		if outSize > 0 && len(returnData) > 0 {
 			copySize := outSize
@@ -3194,7 +3195,7 @@ func makeStaticCallOp() MicroOp {
 			env.Gas().Return(gas - gasUsed)
 		}
 
-		env.SetReturnData(returnData)
+		env.SetLastReturnData(returnData)
 
 		if outSize > 0 && len(returnData) > 0 {
 			copySize := outSize

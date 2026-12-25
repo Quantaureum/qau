@@ -1506,6 +1506,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		jumpDests:   i.analyzeJumpDests(execInitCode),
 		logs:        make([]*Log, 0),
 		returnData:  nil,
+		output:      nil,
 		blockHashes: env.blockHashes,
 		// R35-P0-01 FIX: Initialize callDepth from initCtx.Depth so that
 		// reentrancy protection (callDepth >= 1) works correctly inside
@@ -1673,11 +1674,11 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		// On panic, createResult.ReturnData is nil — propagate that so
 		// we don't store stale/garbage data as deployed code.
 		if initEnv.reverted || initEnv.err != nil {
-			initEnv.returnData = createResult.ReturnData
+			initEnv.output = createResult.ReturnData
 		}
 	}
 	if env.tracer != nil {
-		env.tracer.CaptureExit(initEnv.returnData, initEnv.gas.Used(), initEnv.err)
+		env.tracer.CaptureExit(initEnv.output, initEnv.gas.Used(), initEnv.err)
 	}
 
 	// Calculate gas used by child execution
@@ -1711,7 +1712,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	}
 
 	// Get deployed code
-	deployedCode := initEnv.returnData
+	deployedCode := initEnv.output
 
 	// R38-P1-07 FIX (deployment-failure path): Every branch from here on
 	// runs AFTER the constructor executed successfully (the err/reverted

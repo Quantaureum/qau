@@ -331,16 +331,17 @@ func (e *mockEnv) GetBlockHash(blockNum uint64) Hash {
 	}
 	return Hash{}
 }
-func (e *mockEnv) AddLog(log *Log)            { e.logs = append(e.logs, log) }
-func (e *mockEnv) SetReturnData(data []byte)  { e.returnData = data }
-func (e *mockEnv) ReturnData() []byte         { return e.returnData }
-func (e *mockEnv) SetReverted(v bool)         { e.reverted = v }
-func (e *mockEnv) SetErr(err error)           { e.err = err }
-func (e *mockEnv) Err() error                 { return e.err }
-func (e *mockEnv) PC() uint64                 { return e.pc }
-func (e *mockEnv) SetPC(pc uint64)            { e.pc = pc }
-func (e *mockEnv) JumpDests() map[uint64]bool { return e.jumpDests }
-func (e *mockEnv) ReadOnly() bool             { return false }
+func (e *mockEnv) AddLog(log *Log)               { e.logs = append(e.logs, log) }
+func (e *mockEnv) SetReturnData(data []byte)     { e.returnData = data }
+func (e *mockEnv) ReturnData() []byte            { return e.returnData }
+func (e *mockEnv) SetLastReturnData(data []byte) { e.lastReturnData = data }
+func (e *mockEnv) SetReverted(v bool)            { e.reverted = v }
+func (e *mockEnv) SetErr(err error)              { e.err = err }
+func (e *mockEnv) Err() error                    { return e.err }
+func (e *mockEnv) PC() uint64                    { return e.pc }
+func (e *mockEnv) SetPC(pc uint64)               { e.pc = pc }
+func (e *mockEnv) JumpDests() map[uint64]bool    { return e.jumpDests }
+func (e *mockEnv) ReadOnly() bool                { return false }
 
 // audit fix: transient-storage methods
 func (e *mockEnv) GetTransientState(addr Address, key Hash) Hash   { return Hash{} }
