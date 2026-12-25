@@ -127,7 +127,7 @@ type jsonRollupAccount struct {
 // stateHistorySnapshot is the JSON-friendly form of the per-state-root
 // account snapshots used by fraud-proof simulation.
 type stateHistorySnapshot struct {
-	Order    []types.Hash                              `json:"order"`
+	Order    []types.Hash                             `json:"order"`
 	Accounts map[string]map[string]*jsonRollupAccount `json:"accounts"`
 }
 

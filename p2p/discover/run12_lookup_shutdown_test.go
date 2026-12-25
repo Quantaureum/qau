@@ -10,7 +10,7 @@ import (
 )
 
 // TestRun12LookupShutdownDoesNotDeadlockAfterCancel verifies that shutdown
-// returns after the lookup context is cancelled even when an in-flight query
+// returns after the lookup context is canceled even when an in-flight query
 // goroutine loses the select race. Before the run-12 fix the query goroutine
 // could exit through ctx.Done without sending on reply, leaving shutdown
 // blocked forever on <-it.reply and stalling the discovery refresh loop.

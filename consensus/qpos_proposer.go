@@ -509,7 +509,6 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 					// under q.mu instead of q.validators, which may have been
 					// replaced by updateValidatorSet after the lock was released.
 					proposer = validators.GetValidatorByIndex(altIdx)
-					proposerIdx = altIdx
 					break
 				}
 			}
