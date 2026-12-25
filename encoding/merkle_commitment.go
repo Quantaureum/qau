@@ -144,6 +144,18 @@ func generateMerkleProof(tree [][32]byte, leafIndex, leafCount int) [][]byte {
 // attacker-supplied proofs.
 const maxMerkleProofLen = 64
 
+// merkleProofDepth returns the exact proof length for a tree with leafCount
+// leaves padded to the next power of two.
+func merkleProofDepth(leafCount int) int {
+	padded := nextPowerOf2(leafCount)
+	depth := 0
+	for padded > 1 {
+		depth++
+		padded >>= 1
+	}
+	return depth
+}
+
 // verifyMerkleProof verifies a Merkle inclusion proof.
 // root is the expected Merkle root.
 // leafHash is the hash of the leaf being proven.
@@ -164,6 +176,11 @@ func verifyMerkleProof(root [32]byte, leafHash [32]byte, leafIndex, leafCount in
 		return false
 	}
 	if len(proof) > maxMerkleProofLen {
+		return false
+	}
+	// GHSA-xwvp-f45j-9xvq (H-16): require the exact tree depth; extra or
+	// truncated sibling paths must not be accepted.
+	if len(proof) != merkleProofDepth(leafCount) {
 		return false
 	}
 	// Each sibling must be exactly 32 bytes (SHA-256 output size).
@@ -309,6 +326,9 @@ func verifyMerkleProofGetRoot(leafHash [32]byte, leafIndex, leafCount int, proof
 		return false
 	}
 	if len(proof) > maxMerkleProofLen {
+		return false
+	}
+	if len(proof) != merkleProofDepth(leafCount) {
 		return false
 	}
 	for _, sib := range proof {

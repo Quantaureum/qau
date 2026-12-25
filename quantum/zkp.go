@@ -506,6 +506,18 @@ func (rps *RangeProofSystem) GenerateRangeProof(value *big.Int, lowerBound, uppe
 	rps.mu.Lock()
 	defer rps.mu.Unlock()
 
+	// GHSA-xwvp-f45j-9xvq (H-16): nil and out-of-field inputs must fail
+	// cleanly rather than panicking or silently reducing modulo the field.
+	if value == nil || lowerBound == nil || upperBound == nil {
+		return nil, errors.New("range proof generation failed: nil value or bound")
+	}
+	fieldMod := ecc.BLS12_381.ScalarField()
+	if lowerBound.Sign() < 0 || upperBound.Sign() < 0 || value.Sign() < 0 {
+		return nil, errors.New("range proof generation failed: negative value or bound")
+	}
+	if lowerBound.Cmp(fieldMod) >= 0 || upperBound.Cmp(fieldMod) >= 0 || value.Cmp(fieldMod) >= 0 {
+		return nil, errors.New("range proof generation failed: input outside scalar field")
+	}
 	if value.Cmp(lowerBound) < 0 || value.Cmp(upperBound) > 0 {
 		// FIX: Do not leak the actual value or bounds in the error message.
 		return nil, fmt.Errorf("range proof generation failed: value out of range")
@@ -603,10 +615,16 @@ func (rps *RangeProofSystem) VerifyRangeProof(proof *RangeProof) bool {
 	// L15-011 FIX: Reject nil/empty commitment to prevent verification bypass.
 	// An empty commitment would decode to big.Int(0), which could
 	// trivially pass the circuit check in some configurations.
-	if len(proof.Commitment) == 0 {
+	if len(proof.Commitment) == 0 || proof.LowerBound == nil || proof.UpperBound == nil {
 		return false
 	}
-
+	fieldMod := ecc.BLS12_381.ScalarField()
+	if proof.LowerBound.Sign() < 0 || proof.UpperBound.Sign() < 0 {
+		return false
+	}
+	if proof.LowerBound.Cmp(fieldMod) >= 0 || proof.UpperBound.Cmp(fieldMod) >= 0 {
+		return false
+	}
 	if proof.LowerBound.Cmp(proof.UpperBound) >= 0 {
 		return false
 	}
@@ -621,6 +639,9 @@ func (rps *RangeProofSystem) VerifyRangeProof(proof *RangeProof) bool {
 	}
 
 	commitment := new(big.Int).SetBytes(proof.Commitment)
+	if commitment.Cmp(fieldMod) >= 0 {
+		return false
+	}
 	// R38-P3 FIX: Zero commitment after use to prevent memory residue.
 	defer commitment.SetInt64(0)
 
