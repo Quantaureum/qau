@@ -204,6 +204,7 @@ type QTDSession struct {
 	// round2Revealed records participants whose one-time masking vector y_i
 	// has already been consumed by Round2Reveal (GHSA-xwvp C-16).
 	round2Revealed map[int]bool
+	revealedData   map[int]*Round2Reveal
 
 	// PlanA2-Threshold: circl-format public key bytes (rho+t1) for tr computation
 	pkBytes   []byte
@@ -269,6 +270,7 @@ func NewQTDSession(message []byte, participants []int, threshold int, shares map
 		wShares:           make(map[int][]byte),
 		wComputed:         make(map[int][]byte),
 		round2Revealed:    make(map[int]bool),
+		revealedData:      make(map[int]*Round2Reveal),
 		zShares:           make(map[int][]byte),
 		createdAt:         time.Now(),
 		timeout:           DefaultSessionTimeout,
@@ -355,6 +357,7 @@ func NewGMQTDSession(message []byte, participants []int, threshold int, shares m
 		wShares:           make(map[int][]byte),
 		wComputed:         make(map[int][]byte),
 		round2Revealed:    make(map[int]bool),
+		revealedData:      make(map[int]*Round2Reveal),
 		zShares:           make(map[int][]byte),
 		createdAt:         time.Now(),
 		timeout:           DefaultSessionTimeout,
@@ -880,6 +883,16 @@ func (s *QTDSession) Round2Reveal(participantID int) (*Round2Reveal, error) {
 	// remove the masking vector before returning so a second call cannot
 	// reuse y_i under a different challenge and linearly reveal s1_i.
 	s.round2Revealed[participantID] = true
+	// Retain an internal copy so manager-level callers can sanitize an already
+	// generated reveal without recomputing y_i under a fresh challenge.
+	cached := &Round2Reveal{
+		ParticipantID: reveal.ParticipantID,
+		WShare:        append([]byte(nil), reveal.WShare...),
+		ZShare:        append([]byte(nil), reveal.ZShare...),
+		Z0Share:       append([]byte(nil), reveal.Z0Share...),
+		Nonce:         append([]byte(nil), reveal.Nonce...),
+	}
+	s.revealedData[participantID] = cached
 	SecurelyZeroMemory(yBytes)
 	delete(s.wShares, participantID)
 	for i := range y {
@@ -890,6 +903,25 @@ func (s *QTDSession) Round2Reveal(participantID int) (*Round2Reveal, error) {
 	// Callers SHOULD zero it after sending to the aggregator using
 	// qtd.ZeroRevealSecrets(reveal) once the reveal is no longer needed.
 	return reveal, nil
+}
+
+// Round2RevealForParticipant returns a defensive copy of a reveal already
+// produced for participantID in this session, without invoking Round2Reveal
+// again (which would consume the one-time masking vector).
+func (s *QTDSession) Round2RevealForParticipant(participantID int) (*Round2Reveal, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rev, ok := s.revealedData[participantID]
+	if !ok || rev == nil {
+		return nil, false
+	}
+	return &Round2Reveal{
+		ParticipantID: rev.ParticipantID,
+		WShare:        append([]byte(nil), rev.WShare...),
+		ZShare:        append([]byte(nil), rev.ZShare...),
+		Z0Share:       append([]byte(nil), rev.Z0Share...),
+		Nonce:         append([]byte(nil), rev.Nonce...),
+	}, true
 }
 
 // computeZ0Contribution computes the combined z0 contribution:
@@ -1610,6 +1642,15 @@ func (s *QTDSession) Cleanup() {
 	for k, v := range s.zShares {
 		SecurelyZeroMemory(v)
 		delete(s.zShares, k)
+	}
+	for k, r := range s.revealedData {
+		if r != nil {
+			SecurelyZeroMemory(r.WShare)
+			SecurelyZeroMemory(r.ZShare)
+			SecurelyZeroMemory(r.Z0Share)
+			SecurelyZeroMemory(r.Nonce)
+		}
+		delete(s.revealedData, k)
 	}
 	// L5-014 FIX: Also zero sensitive byte slices in round1Commitments
 	// and round2Reveals. Z0Share contains the combined z0 contribution
