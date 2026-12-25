@@ -2808,8 +2808,11 @@ func (s *Syncer) applyBlockInternal(blk *encoding.Block, skipStateRootValidation
 	// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as block
 	// production and node replay.
 	executor.SetQVMRefundFixActivationHeight(s.qvmRefundFixActivationHeight)
-	// R123-GHSA-m3h2: same permanently-slashed withdraw gate as block production.
-	if s.qpos != nil {
+	// R123-GHSA-m3h2 / GHSA-xwvp-f45j-9xvq (C-03): same height-indexed
+	// permanently-slashed withdraw gate as block production and replay.
+	if s.blockStore != nil && s.blockStore.GetDB() != nil {
+		executor.SetUnstakeLedgerPermanentSlashLookup(makePermanentSlashLookup(s.blockStore.GetDB()))
+	} else if s.qpos != nil {
 		executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
 			return s.qpos.IsPermanentlySlashedAddress(addr)
 		})

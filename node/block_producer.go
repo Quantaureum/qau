@@ -3367,9 +3367,13 @@ func (bp *BlockProducer) buildBlock(
 		// GHSA-qxc5-mcj7-wpwv: same QVM SSTORE refund activation height as
 		// sync/validation and node replay.
 		executor.SetQVMRefundFixActivationHeight(bp.node.config.QVMRefundFixActivationHeight)
-		// R123-GHSA-m3h2: block withdraw-unstake claims from permanently
-		// slashed accounts (slashing only reduces in-memory validator stake).
-		if bp.qpos != nil {
+		// R123-GHSA-m3h2 / GHSA-xwvp-f45j-9xvq (C-03): block withdraw-unstake
+		// claims from permanently slashed accounts using height-indexed
+		// persisted slashing records, matching restart replay. Fall back to
+		// in-memory QPOS only when no block store is configured (tests).
+		if bp.node.blockStore != nil && bp.node.blockStore.GetDB() != nil {
+			executor.SetUnstakeLedgerPermanentSlashLookup(makePermanentSlashLookup(bp.node.blockStore.GetDB()))
+		} else if bp.qpos != nil {
 			executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, _ uint64) bool {
 				return bp.qpos.IsPermanentlySlashedAddress(addr)
 			})
