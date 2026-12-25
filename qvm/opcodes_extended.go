@@ -834,6 +834,9 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr),
 		Input:         input,
 		Gas:           callGas,

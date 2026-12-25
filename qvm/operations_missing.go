@@ -677,9 +677,12 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 		Coinbase:      env.ctx.Coinbase,
 		GasLimit:      env.ctx.GasLimit,
 		ChainID:       env.ctx.ChainID,
-		BaseFee:       env.ctx.BaseFee,           // QVM- propagate BASEFEE opcode value
-		BlobBaseFee:   env.ctx.BlobBaseFee,       // QVM- propagate BLOBBASEFEE opcode value
-		PrevRandao:    env.ctx.PrevRandao,        // QVM- propagate PREVRANDAO opcode value
+		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
+		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
+		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr), // Use target's code
 		Input:         input,
 		Gas:           callGas,
@@ -1487,6 +1490,9 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          execInitCode,
 		Input:         initCode,
 		OriginalCode:  initCode,

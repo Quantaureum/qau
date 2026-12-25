@@ -448,6 +448,9 @@ func (i *Interpreter) opCall(env *Environment) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr),
 		Input:         input,
 		Gas:           callGas,
@@ -950,6 +953,9 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr),
 		Input:         input,
 		Gas:           callGas,
@@ -1264,9 +1270,12 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 		Coinbase:      env.ctx.Coinbase,
 		GasLimit:      env.ctx.GasLimit,
 		ChainID:       env.ctx.ChainID,
-		BaseFee:       env.ctx.BaseFee,           // QVM- propagate BASEFEE opcode value
-		BlobBaseFee:   env.ctx.BlobBaseFee,       // QVM- propagate BLOBBASEFEE opcode value
-		PrevRandao:    env.ctx.PrevRandao,        // QVM- propagate PREVRANDAO opcode value
+		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
+		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
+		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr), // Use target's code
 		Input:         input,
 		Gas:           callGas,
