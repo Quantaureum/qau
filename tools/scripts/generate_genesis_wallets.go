@@ -14,6 +14,7 @@ import (
 
 	"github.com/quantaureum/qau/accounts"
 	"github.com/quantaureum/qau/crypto"
+	"golang.org/x/term"
 )
 
 type ColdWalletPublic struct {
@@ -57,16 +58,25 @@ func main() {
 	fmt.Println("=" + strings.Repeat("=", 60))
 	fmt.Println()
 
-	// read the password
-	if len(os.Args) < 2 {
-		fmt.Println("Usage: go run generate_genesis_wallets.go <password>")
-		fmt.Println("The password must be at least 12 characters")
+	// Read the password from the terminal without echo. Never accept it as a
+	// command-line argument (visible in process listings/shell history).
+	fmt.Print("Enter keystore password (min 12 chars): ")
+	pwBytes, err := term.ReadPassword(int(os.Stdin.Fd())) // #nosec G115 -- stdin fd is a small positive int
+	fmt.Println()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: failed to read password: %v\n", err)
 		os.Exit(1)
 	}
-	password := os.Args[1]
-	if len(password) < 12 {
+	if len(pwBytes) < 12 {
+		for i := range pwBytes {
+			pwBytes[i] = 0
+		}
 		fmt.Println("Error: the password must be at least 12 characters")
 		os.Exit(1)
+	}
+	password := string(pwBytes)
+	for i := range pwBytes {
+		pwBytes[i] = 0
 	}
 
 	// create the output directory

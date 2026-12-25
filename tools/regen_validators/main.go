@@ -11,6 +11,7 @@ import (
 
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/types"
+	"golang.org/x/term"
 )
 
 type Genesis struct {
@@ -41,17 +42,24 @@ type ValidatorEntry struct {
 // command-line argument to avoid exposure via /proc/<pid>/cmdline.
 func readPassword() ([]byte, error) {
 	if pwd := os.Getenv("QAU_KEYSTORE_PASSWORD"); pwd != "" {
+		if len(pwd) < 8 {
+			return nil, fmt.Errorf("password must be at least 8 characters")
+		}
 		return []byte(pwd), nil
 	}
 	fmt.Print("Enter encryption password: ")
-	var pwd string
-	if _, err := fmt.Scanln(&pwd); err != nil {
+	pwd, err := term.ReadPassword(int(os.Stdin.Fd())) // #nosec G115 -- stdin fd is a small positive int
+	fmt.Println()
+	if err != nil {
 		return nil, fmt.Errorf("failed to read password: %w", err)
 	}
 	if len(pwd) < 8 {
+		for i := range pwd {
+			pwd[i] = 0
+		}
 		return nil, fmt.Errorf("password must be at least 8 characters")
 	}
-	return []byte(pwd), nil
+	return pwd, nil
 }
 
 func main() {
@@ -100,9 +108,8 @@ func main() {
 	newValidators := make([]ValidatorEntry, 0, 3)
 
 	fmt.Println("=====================================================")
-	fmt.Println("  SECURITY WARNING: Raw private keys (dilithium3:hex)")
-	fmt.Println("  are printed to STDOUT for deployment. Redirect to a")
-	fmt.Println("  secure file if needed, then DELETE after deployment.")
+	fmt.Println("  SECURITY: raw private keys are written to 0600 .key files")
+	fmt.Println("  in the output directory (never printed). DELETE after deployment.")
 	fmt.Println("  Encrypted keystores are saved to .keystore files.")
 	fmt.Println("=====================================================")
 
@@ -157,10 +164,17 @@ func main() {
 		fmt.Printf("  Address: %s\n", addrStr)
 		fmt.Printf("  Public key first 16: %s\n", pubKeyHex[:16])
 
-		// Print the dilithium3:hex format to STDOUT for deployment (not to disk)
+		// Write the node-loadable raw key to an owner-only file instead of
+		// printing it to stdout. Delete the file after deployment.
 		rawKey := "dilithium3:" + hex.EncodeToString(keyPair.Private.Bytes()) + hex.EncodeToString(keyPair.Public.Bytes())
-		fmt.Printf("  Raw key (for deployment, handle with care):\n%s\n", rawKey)
+		rawKeyFile := filepath.Join(outputDir, fmt.Sprintf("validator%d.key", i))
+		if err := os.WriteFile(rawKeyFile, []byte(rawKey+"\n"), 0600); err != nil {
+			fmt.Fprintf(os.Stderr, "Failed to write raw key file: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("  Node-loadable key written (0600): %s\n", rawKeyFile)
 		fmt.Println()
+		rawKey = ""
 
 		newValidators = append(newValidators, ValidatorEntry{
 			Address:   addrStr,
@@ -208,7 +222,7 @@ func main() {
 	fmt.Println("  Validator keystores saved to: testnet/keys/")
 	fmt.Println()
 	fmt.Println("  Deploy instructions:")
-	fmt.Println("  1. Use the raw keys from STDOUT above to create validator.key on each server")
+	fmt.Println("  1. Copy the 0600 validatorN.key files to each server (delete after deployment)")
 	fmt.Println("  2. Copy testnet/keys/validator1.pub to the first validator host (for reference)")
 	fmt.Println("  3. Copy updated genesis.json to all servers: /etc/quantaureum/genesis.json")
 	fmt.Println("  4. Delete /var/lib/quantaureum/tss_group_key.bin on all servers")
