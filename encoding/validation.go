@@ -42,8 +42,8 @@ func ValidateBlockHeaderData(data []byte) error {
 			return fmt.Errorf("%w: failed to decode tag: %v", ErrMalformedMessage, err)
 		}
 
-		// Validate field number is in expected range
-		if fieldNum < 1 || fieldNum > 25 {
+		// Validate field number is in expected range (fields 1-35).
+		if fieldNum < 1 || fieldNum > 35 {
 			// Unknown field - skip it but don't fail
 			if err := buf.Skip(wireType); err != nil {
 				return fmt.Errorf("%w: failed to skip unknown field %d: %v", ErrMalformedMessage, fieldNum, err)
@@ -91,12 +91,51 @@ func ValidateBlockHeaderData(data []byte) error {
 				return fmt.Errorf("%w: field %d expected %d bytes, got %d", ErrInvalidAddress, fieldNum, types.AddressLength, len(data))
 			}
 
-		case fieldHeaderVRFProof, fieldHeaderSignature:
+		case fieldHeaderVRFProof, fieldHeaderSignature, fieldHeaderAttestations,
+			fieldHeaderSyncCommitteeSig, fieldHeaderSyncCommitteeBits,
+			fieldHeaderDAAttestation, fieldHeaderDABlobCommitments,
+			fieldHeaderQTDSignature, fieldHeaderExecutiveSealers,
+			fieldHeaderQTDGroupKey, fieldHeaderQTDGroupKeyProof:
 			if wireType != WireBytes {
 				return fmt.Errorf("%w: field %d expected bytes, got wire type %d", ErrMalformedMessage, fieldNum, wireType)
 			}
 			if _, err := buf.DecodeBytes(); err != nil {
 				return fmt.Errorf("%w: failed to decode bytes for field %d: %v", ErrMalformedMessage, fieldNum, err)
+			}
+
+		case fieldHeaderRANDAOReveal, fieldHeaderReviewAttestationRoot, fieldHeaderVRFAccumulator:
+			if wireType != WireBytes {
+				return fmt.Errorf("%w: field %d expected bytes, got wire type %d", ErrMalformedMessage, fieldNum, wireType)
+			}
+			raw, err := buf.DecodeBytes()
+			if err != nil {
+				return fmt.Errorf("%w: failed to decode bytes for field %d: %v", ErrMalformedMessage, fieldNum, err)
+			}
+			if len(raw) != types.HashLength {
+				return fmt.Errorf("%w: field %d expected %d bytes, got %d", ErrInvalidHash, fieldNum, types.HashLength, len(raw))
+			}
+
+		case fieldHeaderBaseFee:
+			if wireType != WireBytes {
+				return fmt.Errorf("%w: field %d expected bytes, got wire type %d", ErrMalformedMessage, fieldNum, wireType)
+			}
+			raw, err := buf.DecodeBytes()
+			if err != nil {
+				return fmt.Errorf("%w: failed to decode bytes for field %d: %v", ErrMalformedMessage, fieldNum, err)
+			}
+			if len(raw) > 32 {
+				return fmt.Errorf("%w: field %d exceeds 32-byte limit (got %d)", ErrMalformedMessage, fieldNum, len(raw))
+			}
+
+		case fieldHeaderSlot, fieldHeaderEpoch, fieldHeaderJustifiedEpoch, fieldHeaderFinalizedEpoch,
+			fieldHeaderChainID, fieldHeaderGasUsed, fieldHeaderGasLimit,
+			fieldHeaderExcessBlobGas, fieldHeaderBlobGasUsed, fieldHeaderKeyVersion,
+			fieldHeaderFinalityType:
+			if wireType != WireVarint {
+				return fmt.Errorf("%w: field %d expected varint, got wire type %d", ErrMalformedMessage, fieldNum, wireType)
+			}
+			if _, err := buf.DecodeVarint(); err != nil {
+				return fmt.Errorf("%w: failed to decode varint for field %d: %v", ErrMalformedMessage, fieldNum, err)
 			}
 		}
 	}
