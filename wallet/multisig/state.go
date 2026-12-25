@@ -296,14 +296,20 @@ func (s *MultisigStateStore) AddSignature(proposalHash types.Hash, signerIndex i
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if walletConfig == nil {
-		return fmt.Errorf("wallet config required for signature verification (R31-MED-3)")
-	}
-
 	proposal, ok := s.proposals[proposalHash]
 	if !ok {
 		return fmt.Errorf("proposal not found")
 	}
+	// Use the authoritative stored wallet configuration; never trust a
+	// caller-supplied config to define the signer set.
+	storedConfig := s.wallets[proposal.WalletAddr]
+	if storedConfig == nil {
+		return fmt.Errorf("wallet config not registered for proposal wallet")
+	}
+	if walletConfig == nil {
+		return fmt.Errorf("wallet config required for signature verification (R31-MED-3)")
+	}
+	walletConfig = storedConfig
 	if proposal.Status == ProposalStatusExecuted {
 		return fmt.Errorf("proposal already executed")
 	}
@@ -460,12 +466,16 @@ func (s *MultisigStateStore) MarkExpired(proposals map[types.Hash]*Proposal) {
 			proposals[hash] = p
 		}
 	}
+	expiredHashes := make([]types.Hash, 0, len(proposals))
+	for hash := range proposals {
+		expiredHashes = append(expiredHashes, hash)
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Warn("multisig: panic in MarkExpired delayed delete", "count", len(proposals), "recover", r)
+				slog.Warn("multisig: panic in MarkExpired delayed delete", "count", len(expiredHashes), "recover", r)
 			}
 		}()
 		timer := time.NewTimer(30 * time.Second)
@@ -476,7 +486,7 @@ func (s *MultisigStateStore) MarkExpired(proposals map[types.Hash]*Proposal) {
 			return
 		}
 		s.mu.Lock()
-		for hash := range proposals {
+		for _, hash := range expiredHashes {
 			if p, ok := s.proposals[hash]; ok && p.Status == ProposalStatusExpired {
 				delete(s.proposals, hash)
 			}
@@ -748,8 +758,15 @@ func (s *MultisigStateStore) DeserializeWalletBinary(data []byte) (*WalletConfig
 	// Signers count (8 bytes)
 	signerCount := binary.BigEndian.Uint64(data[off : off+8])
 	off += 8
+	const maxWalletSigners = 1024
+	if signerCount == 0 || signerCount > maxWalletSigners {
+		return nil, fmt.Errorf("invalid signer count: %d (max %d)", signerCount, maxWalletSigners)
+	}
+	if uint64(len(data)-off) < signerCount*8 {
+		return nil, fmt.Errorf("truncated signer table: count %d exceeds remaining %d bytes", signerCount, len(data)-off)
+	}
 
-	config.Signers = make([]SignerInfo, 0, signerCount)
+	config.Signers = make([]SignerInfo, 0, int(signerCount))
 	for i := uint64(0); i < signerCount; i++ {
 		// Public key length (4 bytes)
 		if off+4 > len(data) {
