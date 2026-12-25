@@ -435,15 +435,30 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 		}
 	}
 
-	// Convert to values
-	gas := gasWord.ToUint64()
+	// Convert to values with 256->64-bit overflow checks on memory/gas operands.
+	gas, err := gasWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 	var addr Address
 	copy(addr[:], addrWord[12:])
 	value := valueWord.ToBigInt()
-	inOffset := inOffsetWord.ToUint64()
-	inSize := inSizeWord.ToUint64()
-	outOffset := outOffsetWord.ToUint64()
-	outSize := outSizeWord.ToUint64()
+	inOffset, err := inOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	inSize, err := inSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outOffset, err := outOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outSize, err := outSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 
 	// L10-020: Prevent calls to the zero address (0x0), a reserved address.
 	// AUDIT-FULL H-4 (2026-08-14): now gas-aware via the shared helper.
