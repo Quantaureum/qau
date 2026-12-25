@@ -292,12 +292,19 @@ func ipToSubnet(ip string) string {
 	if parsed == nil {
 		return ip
 	}
-	ip4 := parsed.To4()
-	if ip4 == nil {
+	if ip4 := parsed.To4(); ip4 != nil {
+		ip4[3] = 0
+		return ip4.String()
+	}
+	// IPv6: aggregate to the /64 prefix so one operator's /64 allocation shares
+	// a single Sybil quota bucket (audit run-21).
+	ip16 := parsed.To16()
+	if ip16 == nil {
 		return ip
 	}
-	ip4[3] = 0
-	return ip4.String()
+	masked := make(net.IP, net.IPv6len)
+	copy(masked, ip16[:8])
+	return masked.String() + "/64"
 }
 
 // ReleaseIPConnection releases a connection from an IP address
