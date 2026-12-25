@@ -99,6 +99,7 @@ func TestRun09_BatchSubmitHeightPersistedAcrossRestart(t *testing.T) {
 
 	bm2.SetL1ChallengeBlocks(10)
 	bm2.SetL1CurrentHeight(submitHeight + 10)
+	elapseChallengeDeadline(bm2, batch.Index)
 	if err := bm2.FinalizeBatch(batch.Index); err != nil {
 		t.Fatalf("FinalizeBatch after restart failed: %v", err)
 	}

@@ -262,8 +262,17 @@ func (bm *BatchManager) FinalizeBatch(index uint64) error {
 	// out a shorter wall-clock deadline. Fix-closed: require SubmitHeight
 	// > 0 when L1 mode is active. Wall-clock fallback is ONLY allowed
 	// when L1 mode is not configured (l1ChallengeBlocks == 0).
+	//
+	// AUDIT (run-16): The L1-height counter is advanced per batch anchor (not
+	// per real L1 block), so the height gate alone can open after
+	// l1ChallengeBlocks further anchors. Require the wall-clock
+	// ChallengeDeadline to have elapsed as well; both gates must be open.
 	if batch.SubmitHeight > 0 {
 		if bm.l1CurrentHeight < batch.SubmitHeight+bm.l1ChallengeBlocks {
+			bm.mu.Unlock()
+			return ErrChallengePeriodNotOver
+		}
+		if time.Now().Unix() < batch.ChallengeDeadline {
 			bm.mu.Unlock()
 			return ErrChallengePeriodNotOver
 		}

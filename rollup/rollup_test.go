@@ -1531,6 +1531,7 @@ func TestGetSubmittedBatchIndices(t *testing.T) {
 	bm.SetL1ChallengeBlocks(100)
 	bm.SetBatchAnchor(1, 1000)
 	bm.SetL1CurrentHeight(1100) // 1100 >= 1000 + 100
+	elapseChallengeDeadline(bm, 1)
 	if err := bm.FinalizeBatch(1); err != nil {
 		t.Fatalf("FinalizeBatch(1) failed: %v", err)
 	}
@@ -1609,8 +1610,10 @@ func TestTryFinalizeBatches_L1Height(t *testing.T) {
 		t.Errorf("expected Submitted (challenge window open), got %d", status)
 	}
 
-	// Advance L1 height to 1100 → challenge window closed.
+	// Advance L1 height to 1100 and elapse the wall-clock deadline →
+	// challenge window closed.
 	bm.SetL1CurrentHeight(1100)
+	elapseChallengeDeadline(bm, 0)
 	engine.tryFinalizeBatches()
 	if status, _ := bm.GetBatchStatus(0); status != BatchStatusFinalized {
 		t.Errorf("expected Finalized (challenge window closed), got %d", status)
@@ -1696,6 +1699,7 @@ func TestTryFinalizeBatches_WithdrawalHook(t *testing.T) {
 	bm.SetL1ChallengeBlocks(100)
 	bm.SetBatchAnchor(0, 1000)
 	bm.SetL1CurrentHeight(1100)
+	elapseChallengeDeadline(bm, 0)
 
 	if wp.wasCalled() {
 		t.Error("WithdrawalProcessor should not be called before finalization")
