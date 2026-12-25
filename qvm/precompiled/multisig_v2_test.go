@@ -216,27 +216,32 @@ func TestR38P001_V2RegisterWallet_PersistsConfigForDerivedAddress(t *testing.T) 
 	var walletAddr types.Address
 	copy(walletAddr[:], out)
 
-	// Slot 0 must hold the threshold in the low 4 bytes.
-	slot0 := db.GetState(walletAddr, stateKey(0))
+	// GHSA-xwvp C-06: wallet config lives under the 0x67 precompile's own
+	// domain-separated storage, not raw slots of the wallet address.
+	if db.GetState(walletAddr, stateKey(0)) != (types.Hash{}) {
+		t.Error("raw wallet slot 0 was written; wallet metadata must live under 0x67 storage")
+	}
+	regVal := db.GetState(multisigV2Address, v2WalletRegisteredKey(walletAddr))
+	if regVal[31] != 1 {
+		t.Errorf("registration flag wrong: %x", regVal)
+	}
+	// Threshold must be stored in 0x67 storage low 4 bytes.
+	slot0 := db.GetState(multisigV2Address, v2WalletSlotKey(walletAddr, 0))
 	gotThreshold := binary.BigEndian.Uint32(slot0[28:32])
 	if gotThreshold != 2 {
-		t.Errorf("slot 0 wrong: got threshold %d, want 2", gotThreshold)
+		t.Errorf("threshold wrong: got %d, want 2", gotThreshold)
 	}
-	// Slot 1 must hold the signerCount.
-	slot1 := db.GetState(walletAddr, stateKey(1))
+	// Signer count must be stored in 0x67 storage.
+	slot1 := db.GetState(multisigV2Address, v2WalletSlotKey(walletAddr, 1))
 	gotCount := binary.BigEndian.Uint32(slot1[28:32])
 	if gotCount != 2 {
-		t.Errorf("slot 1 wrong: got signerCount %d, want 2", gotCount)
+		t.Errorf("signer count wrong: got %d, want 2", gotCount)
 	}
-	// Slot 2..3 must hold the signers, sorted lexicographically: signer2 (bb...)
-	// comes before signer1 (aa...)? Actually sorted ascending → aa... first.
-	// types.DeriveMultisigV2Address normalizes to ascending lex order, so
-	// slot 2 = signer1 (aa...) and slot 3 = signer2 (bb...).
-	slot2 := db.GetState(walletAddr, stateKey(2))
+	slot2 := db.GetState(multisigV2Address, v2WalletSlotKey(walletAddr, 2))
 	var gotS0 types.Address
 	copy(gotS0[:], slot2[12:32])
 	if gotS0 != signer1 {
-		t.Errorf("slot 2 wrong: got %x, want %x", gotS0, signer1)
+		t.Errorf("signer slot 2 wrong: got %x, want %x", gotS0, signer1)
 	}
 }
 
