@@ -242,7 +242,19 @@ func (b *memoryL1Bridge) ProcessWithdrawal(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	wHash := computeWithdrawalHash(withdrawer, amount, batchIndex, txIndex, batchHash)
+	if txIndex < 0 {
+		return fmt.Errorf("%w: negative withdrawal tx index %d", ErrInvalidWithdrawalProof, txIndex)
+	}
+	// GHSA-xwvp-f45j-9xvq (C-11): replay identity must not depend on the
+	// caller-supplied batchHash. Bind the proof tree key to the canonical
+	// (withdrawer, txIndex) key and key replay protection only on committed
+	// batch/tx identity (withdrawer, amount, batchIndex, txIndex).
+	expectedTreeKey := ComputeWithdrawalTreeKey(withdrawer, txIndex)
+	if proof.TreeKey != expectedTreeKey {
+		return fmt.Errorf("%w: proof tree key %x does not match expected withdrawal tree key %x",
+			ErrInvalidWithdrawalProof, proof.TreeKey[:8], expectedTreeKey[:8])
+	}
+	wHash := computeWithdrawalHash(withdrawer, amount, batchIndex, txIndex)
 	if b.withdrawals[wHash] {
 		return ErrWithdrawalAlreadyProcessed
 	}
@@ -786,7 +798,7 @@ func (b *L2Bridge) ProcessFinalizedBatch(batch *Batch) error {
 			continue
 		}
 
-		wHash := computeWithdrawalHash(tx.From, tx.Value, batch.Index, txIdx, batch.BatchHash)
+		wHash := computeWithdrawalHash(tx.From, tx.Value, batch.Index, txIdx)
 		if existing, ok := b.withdrawals[wHash]; ok && existing.Processed {
 			continue
 		}
@@ -934,8 +946,9 @@ func computeDepositHash(depositor types.Address, amount *big.Int, nonce uint64) 
 	return hash
 }
 
-func computeWithdrawalHash(withdrawer types.Address, amount *big.Int, batchIndex uint64, txIndex int, batchHash types.Hash) types.Hash {
+func computeWithdrawalHash(withdrawer types.Address, amount *big.Int, batchIndex uint64, txIndex int) types.Hash {
 	h := sha256.New()
+	h.Write([]byte("quantaureum.rollup.withdrawal.replay.v2"))
 	h.Write(withdrawer[:])
 	h.Write(amount.Bytes())
 	buf := make([]byte, 8)
@@ -943,7 +956,6 @@ func computeWithdrawalHash(withdrawer types.Address, amount *big.Int, batchIndex
 	h.Write(buf)
 	binary.BigEndian.PutUint32(buf[:4], uint32(txIndex))
 	h.Write(buf[:4])
-	h.Write(batchHash[:])
 	var hash types.Hash
 	copy(hash[:], h.Sum(nil))
 	return hash
