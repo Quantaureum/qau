@@ -393,11 +393,18 @@ func (pm *PrivacyManager) ValidatePrivacyTransaction(tx *PrivacyTransaction) err
 		return fmt.Errorf("confidential tx verification failed: %w", err)
 	}
 
+	if len(tx.ConfidentialTx.Outputs) > 0 && tx.ConfidentialTx.NullifierProof == nil {
+		return fmt.Errorf("%w: confidential transaction with outputs requires a nullifier proof", confidential.ErrInvalidNullifierProof)
+	}
 	if tx.ConfidentialTx.NullifierProof != nil {
 		nfProof := tx.ConfidentialTx.NullifierProof
 
 		if pm.nullifiers[nfProof.Nullifier] {
 			return confidential.ErrDuplicateNullifier
+		}
+		// A chained nullifier may only extend an already-spent chain head.
+		if nfProof.PreviousNullifier != (types.Hash{}) && !pm.nullifiers[nfProof.PreviousNullifier] {
+			return fmt.Errorf("%w: previous nullifier is not a known spent nullifier", confidential.ErrInvalidNullifierProof)
 		}
 
 		if err := pm.verifyNullifierUniqueness(tx, nfProof.Nullifier); err != nil {
