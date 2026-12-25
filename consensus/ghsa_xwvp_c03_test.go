@@ -46,6 +46,23 @@ func TestGHSAXwvpC03PermanentSlashEvidenceRoundTripAndVerify(t *testing.T) {
 	if err := VerifyPermanentSlashEvidence(decoded[0], 1000, lookup); err != nil {
 		t.Fatalf("VerifyPermanentSlashEvidence: %v", err)
 	}
+	// Inline public key makes verification self-contained (no external lookup).
+	decodedWithKey, err := DecodePermanentSlashEvidence(encoded)
+	if err != nil {
+		t.Fatalf("Decode with key: %v", err)
+	}
+	decodedWithKey[0].ValidatorPubKey = kp.Public.Bytes()
+	encodedWithKey, err := EncodePermanentSlashEvidence(decodedWithKey)
+	if err != nil {
+		t.Fatalf("Encode with key: %v", err)
+	}
+	decodedInline, err := DecodePermanentSlashEvidence(encodedWithKey)
+	if err != nil {
+		t.Fatalf("Decode inline key: %v", err)
+	}
+	if err := VerifyPermanentSlashEvidence(decodedInline[0], 1000, nil); err != nil {
+		t.Fatalf("VerifyPermanentSlashEvidence inline key: %v", err)
+	}
 	// Wrong validator address must fail.
 	decoded[0].ValidatorAddr = types.Address{0xFF}
 	if err := VerifyPermanentSlashEvidence(decoded[0], 1000, lookup); err == nil {
