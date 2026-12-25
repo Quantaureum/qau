@@ -3951,6 +3951,19 @@ func (h *Host) readLoop(peer *Peer) {
 		msgType := header[0]
 		pureMsgType := msgType &^ MsgFlagCompressed
 
+		// AUDIT (run-21): enforce the per-type payload limit on the declared
+		// decompressed length before DecodeMessage allocates up to 16 MiB.
+		if msgType&MsgFlagCompressed != 0 {
+			if cerr := checkCompressedFrameSize(h.messageValidator, pureMsgType, payload); cerr != nil {
+				logging.Global().Warn("readLoop: compressed frame size check failed, disconnecting peer", map[string]any{
+					"peerID":  string(peer.ID),
+					"msgType": pureMsgType,
+					"error":   cerr.Error(),
+				})
+				return
+			}
+		}
+
 		{
 			// Host-level per-IP and per-peer rate budgets apply to ALL message
 			// types, including sync messages. The previous sync exemption let
@@ -4285,6 +4298,23 @@ func (h *Host) writeLoop(peer *Peer) {
 			peer.releaseLargeBytes(data)
 		}
 	}
+}
+
+// checkCompressedFrameSize rejects a compressed frame whose declared
+// decompressed length exceeds the per-type payload limit, before allocation.
+func checkCompressedFrameSize(v *MessageValidator, pureMsgType uint8, payload []byte) error {
+	decoded, err := DecompressedSize(payload)
+	if err != nil {
+		return err
+	}
+	maxSize, err := v.GetMaxSizeForType(pureMsgType)
+	if err != nil {
+		return err
+	}
+	if uint64(decoded) > maxSize {
+		return fmt.Errorf("decoded size %d exceeds per-type max %d", decoded, maxSize)
+	}
+	return nil
 }
 
 // releaseLargeBytes subtracts a drained/dropped message's byte-accounting from
