@@ -489,15 +489,14 @@ func (h *pedersenHasher) HashInternal(children [BranchingFactor]types.Hash) type
 	return comm.Hash()
 }
 
-func (h *pedersenHasher) HashExtension(stem [StemSize]byte, stemLen int, child types.Hash) types.Hash {
+func (h *pedersenHasher) HashExtension(stem [StemSize]byte, child types.Hash) types.Hash {
 	h.ensureBasis()
 
 	// R6-TRIE-1 FIX: scalars[0] = domain prefix (0x02)
 	scalars := make([]*big.Int, BranchingFactor+1)
 	scalars[0] = domainSepScalar(0x02)
-	scalars[1] = new(big.Int).SetUint64(uint64(stemLen))
-	scalars[2] = new(big.Int).SetBytes(stem[:])
-	scalars[3] = new(big.Int).SetBytes(child[:])
+	scalars[1] = new(big.Int).SetBytes(stem[:])
+	scalars[2] = new(big.Int).SetBytes(child[:])
 
 	comm, _ := h.basis.Commit(scalars)
 	return comm.Hash()

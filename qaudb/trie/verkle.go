@@ -14,7 +14,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
 	"sort"
 	"sync"
 
@@ -90,40 +89,20 @@ var (
 type NodeHasher interface {
 	HashLeaf(key, value []byte) types.Hash
 	HashInternal(children [BranchingFactor]types.Hash) types.Hash
-	HashExtension(stem [StemSize]byte, stemLen int, child types.Hash) types.Hash
+	HashExtension(stem [StemSize]byte, child types.Hash) types.Hash
 }
 
 // sha3Hasher implements NodeHasher using SHA3-256
 type sha3Hasher struct{}
 
-func hashLenPrefixed(h hash.Hash, data []byte) {
-	var lenBuf [8]byte
-	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data))) // #nosec G115 -- slice length is non-negative
-	h.Write(lenBuf[:])
-	h.Write(data)
-}
-
-// computeLeafHash is the canonical length-prefixed leaf hash. Length framing
-// prevents second-preimage re-partitioning between Key, Value, and suffix
-// entries (GHSA-xwvp-f45j-9xvq C-05).
-func computeLeafHash(key, value []byte, suffixValues map[byte][]byte) types.Hash {
+func (h *sha3Hasher) HashLeaf(key, value []byte) types.Hash {
 	hasher := sha3.New256()
 	hasher.Write([]byte{0x00}) // Leaf prefix
-	hashLenPrefixed(hasher, key)
-	hashLenPrefixed(hasher, value)
-	for suffix := 0; suffix < 256; suffix++ {
-		if val, ok := suffixValues[byte(suffix)]; ok {
-			hasher.Write([]byte{byte(suffix)})
-			hashLenPrefixed(hasher, val)
-		}
-	}
+	hasher.Write(key)
+	hasher.Write(value)
 	var hash types.Hash
 	copy(hash[:], hasher.Sum(nil))
 	return hash
-}
-
-func (h *sha3Hasher) HashLeaf(key, value []byte) types.Hash {
-	return computeLeafHash(key, value, nil)
 }
 
 func (h *sha3Hasher) HashInternal(children [BranchingFactor]types.Hash) types.Hash {
@@ -137,10 +116,9 @@ func (h *sha3Hasher) HashInternal(children [BranchingFactor]types.Hash) types.Ha
 	return hash
 }
 
-func (h *sha3Hasher) HashExtension(stem [StemSize]byte, stemLen int, child types.Hash) types.Hash {
+func (h *sha3Hasher) HashExtension(stem [StemSize]byte, child types.Hash) types.Hash {
 	hasher := sha3.New256()
 	hasher.Write([]byte{0x02}) // Extension prefix
-	hasher.Write([]byte{byte(stemLen)})
 	hasher.Write(stem[:])
 	hasher.Write(child[:])
 	var hash types.Hash
@@ -219,7 +197,18 @@ func NewLeafNode(key, value []byte) *LeafNode {
 // AUDIT (2026) R3-DATA-01: SuffixValues must be part of the hash to
 // prevent tampering with same-stem entries without affecting the root.
 func (n *LeafNode) recomputeHash() {
-	n.hash = computeLeafHash(n.Key, n.Value, n.SuffixValues)
+	hasher := sha3.New256()
+	hasher.Write([]byte{0x00}) // Leaf prefix
+	hasher.Write(n.Key)
+	hasher.Write(n.Value)
+	// Include suffix values in sorted order for determinism.
+	for suffix := 0; suffix < 256; suffix++ {
+		if val, ok := n.SuffixValues[byte(suffix)]; ok {
+			hasher.Write([]byte{byte(suffix)})
+			hasher.Write(val)
+		}
+	}
+	copy(n.hash[:], hasher.Sum(nil))
 }
 
 func (n *LeafNode) Hash() types.Hash {
@@ -499,7 +488,7 @@ func DecodeExtensionNode(data []byte) (*ExtensionNode, error) {
 		StemLen:   stemLen,
 		childHash: childHash,
 	}
-	node.hash = defaultHasher.HashExtension(stem, stemLen, childHash)
+	node.hash = defaultHasher.HashExtension(stem, childHash)
 	return node, nil
 }
 
@@ -509,7 +498,7 @@ func (n *ExtensionNode) recomputeHash() {
 	if n.Child != nil {
 		childHash = n.Child.Hash()
 	}
-	n.hash = defaultHasher.HashExtension(n.Stem, n.StemLen, childHash)
+	n.hash = defaultHasher.HashExtension(n.Stem, childHash)
 }
 
 // EmptyNode represents an empty/non-existent node
@@ -1010,7 +999,7 @@ func (p *VerkleProof) verifyInclusion(root types.Hash) bool {
 			if !bytes.Equal(stem[depth:depth+ext.StemLen], ext.Stem[:ext.StemLen]) {
 				return false
 			}
-			parent = defaultHasher.HashExtension(ext.Stem, ext.StemLen, child)
+			parent = defaultHasher.HashExtension(ext.Stem, child)
 			depth += ext.StemLen
 		} else {
 			// Internal level. The path index is stem[depth].
@@ -1110,7 +1099,7 @@ func (p *VerkleProof) verifyExclusion(root types.Hash) bool {
 			if !bytes.Equal(stem[depth:depth+ext.StemLen], ext.Stem[:ext.StemLen]) {
 				return false
 			}
-			parent = defaultHasher.HashExtension(ext.Stem, ext.StemLen, child)
+			parent = defaultHasher.HashExtension(ext.Stem, child)
 			depth += ext.StemLen
 		} else {
 			if depth >= StemSize {
@@ -1163,7 +1152,7 @@ func (p *VerkleProof) verifyExclusionEvidence(forkDepth int) bool {
 	case ExclusionTypeExtensionMismatch:
 		// Recompute the extension hash from ExtensionStem and
 		// ExtensionChild, verify it matches Path[last].
-		extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionStemLen, ev.ExtensionChild)
+		extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionChild)
 		if extHash != lastPath {
 			return false
 		}
