@@ -201,6 +201,9 @@ type QTDSession struct {
 
 	wShares   map[int][]byte
 	wComputed map[int][]byte
+	// round2Revealed records participants whose one-time masking vector y_i
+	// has already been consumed by Round2Reveal (GHSA-xwvp C-16).
+	round2Revealed map[int]bool
 
 	// PlanA2-Threshold: circl-format public key bytes (rho+t1) for tr computation
 	pkBytes   []byte
@@ -265,6 +268,7 @@ func NewQTDSession(message []byte, participants []int, threshold int, shares map
 		round2Reveals:     make(map[int]*Round2Reveal),
 		wShares:           make(map[int][]byte),
 		wComputed:         make(map[int][]byte),
+		round2Revealed:    make(map[int]bool),
 		zShares:           make(map[int][]byte),
 		createdAt:         time.Now(),
 		timeout:           DefaultSessionTimeout,
@@ -350,6 +354,7 @@ func NewGMQTDSession(message []byte, participants []int, threshold int, shares m
 		round2Reveals:     make(map[int]*Round2Reveal),
 		wShares:           make(map[int][]byte),
 		wComputed:         make(map[int][]byte),
+		round2Revealed:    make(map[int]bool),
 		zShares:           make(map[int][]byte),
 		createdAt:         time.Now(),
 		timeout:           DefaultSessionTimeout,
@@ -671,6 +676,9 @@ func (s *QTDSession) Round2Reveal(participantID int) (*Round2Reveal, error) {
 	if !s.round1Complete {
 		return nil, ErrRoundNotComplete
 	}
+	if s.round2Revealed[participantID] {
+		return nil, fmt.Errorf("qtd: round2 already revealed for participant %d", participantID)
+	}
 
 	// Retrieve stored y_i
 	yBytes, ok := s.wShares[participantID]
@@ -868,6 +876,16 @@ func (s *QTDSession) Round2Reveal(participantID int) (*Round2Reveal, error) {
 		Z0Share:       z0Bytes,
 		Nonce:         r1c.Nonce,
 	}
+	// GHSA-xwvp-f45j-9xvq (C-16): one-time consumption of y_i. Zero and
+	// remove the masking vector before returning so a second call cannot
+	// reuse y_i under a different challenge and linearly reveal s1_i.
+	s.round2Revealed[participantID] = true
+	SecurelyZeroMemory(yBytes)
+	delete(s.wShares, participantID)
+	for i := range y {
+		y[i].Zero()
+	}
+
 	// R47-QP-02 NOTE: Z0Share is now owned by the reveal struct.
 	// Callers SHOULD zero it after sending to the aggregator using
 	// qtd.ZeroRevealSecrets(reveal) once the reveal is no longer needed.
