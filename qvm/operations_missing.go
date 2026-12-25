@@ -1863,10 +1863,11 @@ func calculateMemoryGas(env *Environment, offset, size uint64) (uint64, error) {
 	return gas, nil
 }
 
-// AddressToWord converts an Address to a Word for stack push
+// AddressToWord converts an Address to a Word for stack push. EVM addresses
+// occupy the low 20 bytes of a 32-byte stack word (right-aligned).
 func AddressToWord(addr Address) Word {
 	var word Word
-	copy(word[:], addr[:])
+	copy(word[WordSize-len(addr):], addr[:])
 	return word
 }
 
