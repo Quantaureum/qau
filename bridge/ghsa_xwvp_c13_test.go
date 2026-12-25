@@ -17,6 +17,7 @@ type c13BurnAdapter struct {
 	verifyErr    error
 	verifyCalls  int
 	blockCalls   int
+	lastReq      *BurnVerificationRequest
 }
 
 func (a *c13BurnAdapter) GetTransactionBlockNumber(ctx context.Context, txHash string) (uint64, error) {
@@ -26,6 +27,7 @@ func (a *c13BurnAdapter) GetTransactionBlockNumber(ctx context.Context, txHash s
 
 func (a *c13BurnAdapter) VerifyBurnTransaction(ctx context.Context, req *BurnVerificationRequest) (bool, error) {
 	a.verifyCalls++
+	a.lastReq = req
 	return a.verifyResult, a.verifyErr
 }
 
@@ -54,6 +56,11 @@ func TestGHSAXwvpC13UnlockRequiresVerifiedBurnInclusion(t *testing.T) {
 		}
 		if adapter.blockCalls != 1 || adapter.verifyCalls != 1 {
 			t.Fatalf("burn verification calls: block=%d verify=%d, want 1/1", adapter.blockCalls, adapter.verifyCalls)
+		}
+		if adapter.lastReq == nil || adapter.lastReq.LockID != lock.ID ||
+			adapter.lastReq.Token != lock.TokenAddress || adapter.lastReq.Owner != lock.Owner ||
+			adapter.lastReq.Amount.Cmp(lock.Amount) != 0 {
+			t.Fatalf("burn verification request missing lock binding: %+v", adapter.lastReq)
 		}
 	})
 

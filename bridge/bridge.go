@@ -740,6 +740,10 @@ type BurnVerificationRequest struct {
 	FundingEpoch  uint64
 	Signature     []byte
 	Beneficiary   types.Address
+	// GHSA-xwvp C-13 context bound to the originating asset lock.
+	LockID string
+	Token  types.Address
+	Owner  types.Address
 }
 
 // ErrBurnVerificationNotSupported is returned by ChainAdapter implementations

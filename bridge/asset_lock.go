@@ -1180,6 +1180,9 @@ func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, bur
 		ChainID:     lock.TargetChain,
 		Amount:      new(big.Int).Set(lock.Amount),
 		Beneficiary: lock.Owner,
+		LockID:      lock.ID,
+		Token:       lock.TokenAddress,
+		Owner:       lock.Owner,
 	}
 	if lock.BurnProof != nil {
 		burnReq.ValidatorAddr = lock.BurnProof.ValidatorAddr
@@ -1960,6 +1963,14 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// of only receipt-status + contract-whitelist match. Each field is
 	// reproduced from BurnProof's struct so the request mirrors exactly
 	// what the caller of RefundFailedLockWithBurnProof attested to.
+	var refundToken types.Address
+	var refundOwner types.Address
+	alm.mu.RLock()
+	if l, ok := alm.locks[lockID]; ok && l != nil {
+		refundToken = l.TokenAddress
+		refundOwner = l.Owner
+	}
+	alm.mu.RUnlock()
 	burnReq := &BurnVerificationRequest{
 		TxHash:        canonicalTxHash,
 		ChainID:       proof.ChainID,
@@ -1968,6 +1979,9 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		FundingEpoch:  proof.FundingEpoch,
 		Signature:     proof.Signature,
 		Beneficiary:   proof.Beneficiary,
+		LockID:        lockID,
+		Token:         refundToken,
+		Owner:         refundOwner,
 	}
 	verified, err := adapter.VerifyBurnTransaction(ctx, burnReq)
 	if err != nil {
@@ -2022,6 +2036,8 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		alm.mu.Unlock()
 		return fmt.Errorf("lock %s is not failed (status=%d); only failed locks can be refunded", lockID, lock.Status)
 	}
+	refundToken = lock.TokenAddress
+	refundOwner = lock.Owner
 	// Verify the burn proof's ChainID matches lock.TargetChain.
 	if proof.ChainID != lock.TargetChain {
 		alm.mu.Unlock()
