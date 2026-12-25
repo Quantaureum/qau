@@ -161,7 +161,10 @@ type WSConn struct {
 	// L9-016 FIX: preserve auth/forwarding headers from the HTTP upgrade request
 	// so that WebSocket requests go through the same auth pipeline as HTTP.
 	header http.Header
-	mu     sync.Mutex
+	// run-11 FIX: client IP resolved at upgrade time via the trusted-proxy
+	// configuration. Empty falls back to the raw TCP peer address.
+	clientIP string
+	mu       sync.Mutex
 	// FIX: pongSem limits concurrent pong-response goroutines to 1
 	// per connection. Without this, a client can flood the server with ping
 	// frames, each spawning a new goroutine (each waiting up to 5s for the
@@ -435,6 +438,22 @@ func getClientIPFromConn(conn net.Conn) string {
 		return conn.RemoteAddr().String()
 	}
 	return host
+}
+
+// wsClientIP resolves the client IP for a WebSocket connection through the
+// backing RPC server's trusted-proxy configuration so that per-IP limits do
+// not collapse to the proxy address behind a reverse proxy.
+func (ws *WebSocketServer) wsClientIP(conn net.Conn, header http.Header) string {
+	if ws.rpcServer != nil {
+		ws.rpcServer.mu.RLock()
+		trusted := append([]string(nil), ws.rpcServer.trustedProxies...)
+		ws.rpcServer.mu.RUnlock()
+		if len(trusted) > 0 {
+			r := &http.Request{RemoteAddr: conn.RemoteAddr().String(), Header: header}
+			return getClientIPWithTrust(r, trusted)
+		}
+	}
+	return getClientIPFromConn(conn)
 }
 
 // NewWebSocketServer creates a new WebSocket server
@@ -800,8 +819,10 @@ func (ws *WebSocketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reader: bufrw.Reader,
 		// L9-016 FIX: clone headers from the upgrade request so auth/rate-limit
 		// checks on the WS transport can read API keys and forwarding headers.
-		header:  r.Header.Clone(),
-		pongSem: make(chan struct{}, 1), //  limit 1 concurrent pong goroutine
+		header: r.Header.Clone(),
+		// run-11 FIX: key per-IP limits on the trusted-proxy-aware client IP.
+		clientIP: ws.wsClientIP(conn, r.Header),
+		pongSem:  make(chan struct{}, 1), //  limit 1 concurrent pong goroutine
 		// AUDIT-FULL H-6: per-connection outbound queue (see comment on field).
 		sendCh: make(chan []byte, wsSendQueueSize),
 	}
@@ -841,7 +862,10 @@ func (ws *WebSocketServer) handleConnection(conn *WSConn) {
 	}()
 	// R50-RP-01 FIX: Per-IP connection limit to prevent a single attacker
 	// from exhausting all global connection slots.
-	clientIP := getClientIPFromConn(conn.conn)
+	clientIP := conn.clientIP
+	if clientIP == "" {
+		clientIP = getClientIPFromConn(conn.conn)
+	}
 	ws.connCountPerIPMu.Lock()
 	ipCount := ws.connCountPerIP[clientIP] + 1
 	if ipCount > int32(MaxWSConnectionsPerIP) {
