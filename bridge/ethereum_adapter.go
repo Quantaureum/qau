@@ -538,6 +538,16 @@ func (e *ExternalChainAdapter) SubmitMessage(ctx context.Context, msg *BridgeMes
 //	[HIGH] FIX: Returns error on panic during signing, preventing zeroed
 //
 // signature from being blindly assigned and returned as valid.
+// PublicKeyBytes returns the configured relayer public key bytes, if any.
+func (e *ExternalChainAdapter) PublicKeyBytes() []byte {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.relayerPublicKey == nil {
+		return nil
+	}
+	return e.relayerPublicKey.Bytes()
+}
+
 func (e *ExternalChainAdapter) SignMessage(ctx context.Context, msg *BridgeMessage) ([]byte, error) {
 	// AUDIT (2026 security review) R4-BRDG ( regression): Check for nil BEFORE
 	// dereferencing — same fix as SubmitMessage above.

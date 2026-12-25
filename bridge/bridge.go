@@ -3746,9 +3746,26 @@ func (q *QuantumBridge) handleBridgeEvent(msg *BridgeMessage) error {
 		if !exists {
 			return fmt.Errorf("no adapter found for source chain: %s", msg.SourceChain)
 		}
-		if _, err := adapter.SubmitMessage(q.ctx, msg); err != nil {
+		// AUDIT (run-21): sign the event locally instead of calling
+		// adapter.SubmitMessage, which both signs AND reserves the message
+		// with the adapter; q.SubmitMessage then calls adapter.SubmitMessage
+		// again and the duplicate reservation/nonce rejection made every
+		// event fail and permanently stopped the watcher.
+		signer, ok := adapter.(interface {
+			SignMessage(context.Context, *BridgeMessage) ([]byte, error)
+			PublicKeyBytes() []byte
+		})
+		if !ok {
+			return fmt.Errorf("adapter for source chain %s does not support event signing", msg.SourceChain)
+		}
+		if len(msg.QuantumPublicKey) == 0 {
+			msg.QuantumPublicKey = signer.PublicKeyBytes()
+		}
+		signature, err := signer.SignMessage(q.ctx, msg)
+		if err != nil {
 			return fmt.Errorf("failed to sign bridge event message: %w", err)
 		}
+		msg.QuantumSignature = signature
 	}
 	return q.SubmitMessage(q.ctx, msg)
 }

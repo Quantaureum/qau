@@ -641,6 +641,16 @@ func (q *QuantaureumChainAdapter) persistLastNoncesLocked() {
 //	[HIGH] FIX: Returns error on panic during signing, preventing zeroed
 //
 // signature from being blindly assigned and returned as valid.
+// PublicKeyBytes returns the configured validator public key bytes, if any.
+func (q *QuantaureumChainAdapter) PublicKeyBytes() []byte {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.validatorPublicKey == nil {
+		return nil
+	}
+	return q.validatorPublicKey.Bytes()
+}
+
 func (q *QuantaureumChainAdapter) SignMessage(ctx context.Context, msg *BridgeMessage) ([]byte, error) {
 	// AUDIT (2026 security review) BRDG- Same nil-deref regression as SubmitMessage.
 	// Check for nil BEFORE dereferencing the pointer to avoid panic when keys
