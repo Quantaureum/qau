@@ -404,6 +404,7 @@ func (n *Node) runTDilithium3ReshareRemoveCeremony(
 		}
 		if err := runner.Receive(tdilithium3ReshareDeltaDelivery{
 			RecipientPosition: wire.RecipientPosition,
+			AnchorPosition:    wire.AnchorPosition,
 			Delta: dilithium3v1.ReshareFoldDelta{
 				Source:    wire.SourceGroup,
 				Target:    wire.TargetGroup,

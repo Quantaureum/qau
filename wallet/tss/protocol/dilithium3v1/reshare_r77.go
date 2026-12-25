@@ -460,6 +460,20 @@ func (plan *ReshareRotationPlan) AssembleLocalComponents(
 		if !delta.Target.Contains(newPosition) {
 			return nil, fmt.Errorf("%w: delta of group %06b delivered to a non-member", ErrReshareRotationInput, uint16(delta.Target))
 		}
+		// Audit run-15: bind the delta to the plan's fold assignment for its
+		// target. Only the planned source group may feed a target group;
+		// otherwise a committee member could substitute an arbitrary
+		// RSA/RSS component and corrupt the rotated share.
+		plannedSource, hasFold := RSSGroupMask(0), false
+		for _, fold := range plan.FoldAssignments {
+			if fold.Target == delta.Target {
+				plannedSource, hasFold = fold.Source, true
+				break
+			}
+		}
+		if !hasFold || delta.Source != plannedSource {
+			return nil, fmt.Errorf("%w: delta source %06b does not match planned fold source %06b for target %06b", ErrReshareRotationInput, uint16(delta.Source), uint16(plannedSource), uint16(delta.Target))
+		}
 		if seen[delta.Target] {
 			continue
 		}
