@@ -5,7 +5,15 @@ import (
 	"github.com/quantaureum/qau/types"
 )
 
+// committeeCacheStoreHook, when non-nil, is invoked in the lock gap between
+// the committee computation and the write-locked cache store. Test-only.
+var committeeCacheStoreHook func()
+
 func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
+	return q.getCommitteeForSlot(slot, true)
+}
+
+func (q *QPOS) getCommitteeForSlot(slot uint64, retry bool) ([]*Validator, error) {
 	// R37-P3-25 FIX (2026-07-31): Capture q.validators under read lock to
 	// prevent TOCTOU race with updateValidatorSet. Previously the first
 	// access was unlocked, so a concurrent validator set update could swap
@@ -90,6 +98,9 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 	// R103-COMMITTEE-PARTITION: capture the cutover while we hold the lock
 	// (the partition branch below runs lock-free on the copied shuffle).
 	partitionCutover := q.weightedProposerCutover
+	// AUDIT (run-17): capture the shuffle seed used for this committee so the
+	// cache store below can reject a committee derived from a stale seed.
+	seedUsed, _ := q.epochSeedLocked(epoch)
 	q.mu.Unlock()
 
 	if len(shuffledCopy) == 0 {
@@ -125,6 +136,9 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 		return result, nil
 	}
 
+	if committeeCacheStoreHook != nil {
+		committeeCacheStoreHook()
+	}
 	q.mu.Lock()
 	// R38-P1-10 FIX (2026-08-01): Guard with pointer-equality check so we
 	// don't cache a committee computed for a validator set that has since
@@ -139,11 +153,17 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 	// clear landed between the write-lock block above and here, so also
 	// require the count to match the snapshot the committee was computed
 	// from.
-	if cur := q.validators; cur == vs && cur.ValidatorCount() == n {
+	liveSeed, _ := q.epochSeedLocked(epoch)
+	cachedOK := false
+	if cur := q.validators; cur == vs && cur.ValidatorCount() == n && liveSeed == seedUsed {
 		q.committeeCache[slot] = committee
 		q.evictStaleCommitteeCacheLocked()
+		cachedOK = true
 	}
 	q.mu.Unlock()
+	if !cachedOK && retry {
+		return q.getCommitteeForSlot(slot, false)
+	}
 
 	result := make([]*Validator, len(committee))
 	copy(result, committee)
