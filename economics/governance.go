@@ -2570,9 +2570,9 @@ func (gm *GovernanceManager) verifyProposalSignatureLocked(
 		// layer can pass exactly what it signed.)
 	}
 	changesJSON, _ := json.Marshal(changes)
-	authParams := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s",
-		proposerHex, uint8(proposalType), title, description, depositStr,
-		totalVotePowerStr, string(changesJSON))
+	authParams := CanonicalAuthParams(
+		proposerHex, strconv.Itoa(int(uint8(proposalType))), title, description,
+		depositStr, totalVotePowerStr, string(changesJSON))
 	message := []byte(fmt.Sprintf("QAU-%s|%d|%s|%s|%s|%s",
 		GovernanceProposalSignatureMethod, sig.ChainID, proposerHex,
 		sig.Nonce, sig.Deadline, authParams))

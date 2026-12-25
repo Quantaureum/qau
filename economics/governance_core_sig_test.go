@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,8 +41,8 @@ func signProposalMessage(t *testing.T, kp *crypto.KeyPair, chainID uint64, nonce
 	if deposit != nil {
 		depositStr = deposit.String()
 	}
-	authParams := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s",
-		proposerHex, uint8(ProposalTypeParameter), title, description,
+	authParams := CanonicalAuthParams(
+		proposerHex, strconv.Itoa(int(uint8(ProposalTypeParameter))), title, description,
 		depositStr, totalVotePower, string(changesJSON))
 	message := []byte(fmt.Sprintf("QAU-%s|%d|%s|%s|%s|%s",
 		GovernanceProposalSignatureMethod, chainID, proposerHex, nonce, deadline, authParams))
@@ -165,8 +166,8 @@ func TestGovernanceRPCAndCoreMessageFormatsAgree(t *testing.T) {
 	const totalVotePower = "55"
 
 	changesJSON, _ := json.Marshal(changes)
-	authParams := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s",
-		proposerHex, uint8(ProposalTypeParameter), title, description,
+	authParams := CanonicalAuthParams(
+		proposerHex, strconv.Itoa(int(uint8(ProposalTypeParameter))), title, description,
 		deposit.String(), totalVotePower, string(changesJSON))
 
 	// Core reconstruction (mirrors verifyProposalSignatureLocked step 5,
@@ -183,10 +184,12 @@ func TestGovernanceRPCAndCoreMessageFormatsAgree(t *testing.T) {
 	}
 
 	// The nil-deposit fallback must also agree.
+	nilAuth := CanonicalAuthParams(
+		proposerHex, strconv.Itoa(int(uint8(ProposalTypeParameter))), title, description,
+		"0", totalVotePower, string(changesJSON))
 	coreNil := fmt.Sprintf("QAU-%s|%d|%s|%s|%s|%s",
-		GovernanceProposalSignatureMethod, chainID, proposerHex, nonce, deadline,
-		fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s", proposerHex, uint8(ProposalTypeParameter), title, description, "0", totalVotePower, string(changesJSON)))
-	if !strings.Contains(coreNil, "|0|") {
+		GovernanceProposalSignatureMethod, chainID, proposerHex, nonce, deadline, nilAuth)
+	if !strings.Contains(coreNil, "1:0") {
 		t.Fatal("nil-deposit fallback does not use \"0\"")
 	}
 
