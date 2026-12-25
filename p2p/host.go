@@ -4293,8 +4293,29 @@ func (h *Host) writeLoop(peer *Peer) {
 // Called from writeLoop only; the cap itself lives in SendRaw.
 func (p *Peer) releaseLargeBytes(data []byte) {
 	const largeSendMsgBytes = 1 << 20 // must match SendRaw
+	if n := int64(len(data)); n <= largeSendMsgBytes {
+		return
+	} else {
+		for {
+			cur := p.queuedLargeBytes.Load()
+			next := cur - n
+			if next < 0 {
+				next = 0
+			}
+			if p.queuedLargeBytes.CompareAndSwap(cur, next) {
+				return
+			}
+		}
+	}
+}
+
+// chargeLargeBytes adds a large message's size to the per-peer byte backlog.
+// Every sendCh enqueue path must charge so that releaseLargeBytes stays
+// symmetric (audit run-18).
+func (p *Peer) chargeLargeBytes(data []byte) {
+	const largeSendMsgBytes = 1 << 20 // must match SendRaw
 	if n := int64(len(data)); n > largeSendMsgBytes {
-		p.queuedLargeBytes.Add(-n)
+		p.queuedLargeBytes.Add(n)
 	}
 }
 
@@ -5555,6 +5576,7 @@ func (h *Host) sendToPeer(peerID PeerID, data []byte) {
 	}
 	select {
 	case peer.sendCh <- data:
+		peer.chargeLargeBytes(data)
 	default:
 	}
 }
@@ -6570,6 +6592,7 @@ func (h *Host) BroadcastRaw(ctx context.Context, data []byte) error {
 		}
 		select {
 		case peer.sendCh <- data:
+			peer.chargeLargeBytes(data)
 		default:
 			// Channel full, skip
 		}
@@ -7184,6 +7207,7 @@ func (h *Host) SendBlockToPeer(peerID PeerID, data []byte) error {
 
 	select {
 	case peer.sendCh <- msg:
+		peer.chargeLargeBytes(msg)
 		return nil
 	default:
 		return fmt.Errorf("send channel full for peer %s", peerID)
@@ -7207,6 +7231,7 @@ func (h *Host) SendBatchToPeer(peerID PeerID, data []byte) error {
 
 	select {
 	case peer.sendCh <- msg:
+		peer.chargeLargeBytes(msg)
 		return nil
 	default:
 		return fmt.Errorf("send channel full for peer %s", peerID)
@@ -7266,6 +7291,7 @@ func (h *Host) SendRaw(peerID PeerID, data []byte) error {
 				}
 				select {
 				case peer.sendCh <- data:
+					peer.chargeLargeBytes(data)
 				default:
 				}
 			}(peerID, data)
@@ -7275,6 +7301,7 @@ func (h *Host) SendRaw(peerID PeerID, data []byte) error {
 
 	select {
 	case peer.sendCh <- data:
+		peer.chargeLargeBytes(data)
 		return nil
 	default:
 		return fmt.Errorf("send channel full for peer %s", peerID)
@@ -7313,6 +7340,7 @@ func (h *Host) broadcast(msgType uint8, data []byte) error {
 					time.Sleep(delay)
 					select {
 					case p.sendCh <- m:
+						p.chargeLargeBytes(m)
 					default:
 					}
 				}(peer, msgCopy)
@@ -7322,6 +7350,7 @@ func (h *Host) broadcast(msgType uint8, data []byte) error {
 		}
 		select {
 		case peer.sendCh <- msg:
+			peer.chargeLargeBytes(msg)
 			sent++
 		default:
 			skipped++
