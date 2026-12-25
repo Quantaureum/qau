@@ -41,6 +41,11 @@ type Persistence interface {
 	// Called once on engine startup.
 	LoadStateSnapshot() (states map[types.Address]*RollupAccount, stateRoots map[uint64]types.Hash, err error)
 
+	// run-12 FIX: persist and restore the historical pre-state snapshots used
+	// by fraud-proof verification, so they survive a restart.
+	SaveStateHistory(history map[types.Hash]map[types.Address]*RollupAccount, order []types.Hash) error
+	LoadStateHistory() (history map[types.Hash]map[types.Address]*RollupAccount, order []types.Hash, err error)
+
 	// SaveBatch persists a single batch (including its transactions).
 	// Called after SubmitBatch / FinalizeBatch / ChallengeBatch (status update).
 	SaveBatch(batch *Batch) error
@@ -119,11 +124,15 @@ type jsonRollupAccount struct {
 	Code     []byte                `json:"code"`
 }
 
-func (p *bboltPersistence) SaveStateSnapshot(states map[types.Address]*RollupAccount, stateRoots map[uint64]types.Hash) error {
-	snap := stateSnapshot{
-		Accounts:   make(map[string]*jsonRollupAccount, len(states)),
-		StateRoots: make(map[uint64]types.Hash, len(stateRoots)),
-	}
+// stateHistorySnapshot is the JSON-friendly form of the per-state-root
+// account snapshots used by fraud-proof simulation.
+type stateHistorySnapshot struct {
+	Order    []types.Hash                              `json:"order"`
+	Accounts map[string]map[string]*jsonRollupAccount `json:"accounts"`
+}
+
+func encodeAccounts(states map[types.Address]*RollupAccount) map[string]*jsonRollupAccount {
+	out := make(map[string]*jsonRollupAccount, len(states))
 	for addr, acc := range states {
 		if acc == nil {
 			continue
@@ -140,7 +149,56 @@ func (p *bboltPersistence) SaveStateSnapshot(states map[types.Address]*RollupAcc
 		for k, v := range acc.Storage {
 			jAcc.Storage[hex.EncodeToString(k[:])] = v
 		}
-		snap.Accounts[hex.EncodeToString(addr[:])] = jAcc
+		out[hex.EncodeToString(addr[:])] = jAcc
+	}
+	return out
+}
+
+func decodeAccounts(in map[string]*jsonRollupAccount) (map[types.Address]*RollupAccount, error) {
+	out := make(map[types.Address]*RollupAccount, len(in))
+	for addrHex, jAcc := range in {
+		if jAcc == nil {
+			continue
+		}
+		addrBytes, derr := hex.DecodeString(addrHex)
+		if derr != nil {
+			return nil, fmt.Errorf("decode address key %q: %w", addrHex, derr)
+		}
+		if len(addrBytes) != types.AddressLength {
+			return nil, fmt.Errorf("address key %q has wrong length %d (want %d)", addrHex, len(addrBytes), types.AddressLength)
+		}
+		var addr types.Address
+		copy(addr[:], addrBytes)
+		acc := &RollupAccount{
+			Nonce:    jAcc.Nonce,
+			Balance:  new(big.Int).Set(jAcc.Balance),
+			CodeHash: jAcc.CodeHash,
+			Storage:  make(map[types.Hash]types.Hash, len(jAcc.Storage)),
+		}
+		if jAcc.Code != nil {
+			acc.Code = append([]byte(nil), jAcc.Code...)
+		}
+		for slotHex, val := range jAcc.Storage {
+			slotBytes, derr := hex.DecodeString(slotHex)
+			if derr != nil {
+				return nil, fmt.Errorf("decode storage slot key %q: %w", slotHex, derr)
+			}
+			if len(slotBytes) != types.HashLength {
+				return nil, fmt.Errorf("storage slot key %q has wrong length %d (want %d)", slotHex, len(slotBytes), types.HashLength)
+			}
+			var slot types.Hash
+			copy(slot[:], slotBytes)
+			acc.Storage[slot] = val
+		}
+		out[addr] = acc
+	}
+	return out, nil
+}
+
+func (p *bboltPersistence) SaveStateSnapshot(states map[types.Address]*RollupAccount, stateRoots map[uint64]types.Hash) error {
+	snap := stateSnapshot{
+		Accounts:   encodeAccounts(states),
+		StateRoots: make(map[uint64]types.Hash, len(stateRoots)),
 	}
 	for k, v := range stateRoots {
 		snap.StateRoots[k] = v
@@ -167,44 +225,64 @@ func (p *bboltPersistence) LoadStateSnapshot() (map[types.Address]*RollupAccount
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return nil, nil, fmt.Errorf("unmarshal state snapshot: %w", err)
 	}
-	states := make(map[types.Address]*RollupAccount, len(snap.Accounts))
-	for addrHex, jAcc := range snap.Accounts {
-		if jAcc == nil {
-			continue
-		}
-		addrBytes, derr := hex.DecodeString(addrHex)
-		if derr != nil {
-			return nil, nil, fmt.Errorf("decode address key %q: %w", addrHex, derr)
-		}
-		if len(addrBytes) != types.AddressLength {
-			return nil, nil, fmt.Errorf("address key %q has wrong length %d (want %d)", addrHex, len(addrBytes), types.AddressLength)
-		}
-		var addr types.Address
-		copy(addr[:], addrBytes)
-		acc := &RollupAccount{
-			Nonce:    jAcc.Nonce,
-			Balance:  new(big.Int).Set(jAcc.Balance),
-			CodeHash: jAcc.CodeHash,
-			Storage:  make(map[types.Hash]types.Hash, len(jAcc.Storage)),
-		}
-		if jAcc.Code != nil {
-			acc.Code = append([]byte(nil), jAcc.Code...)
-		}
-		for slotHex, val := range jAcc.Storage {
-			slotBytes, derr := hex.DecodeString(slotHex)
-			if derr != nil {
-				return nil, nil, fmt.Errorf("decode storage slot key %q: %w", slotHex, derr)
-			}
-			if len(slotBytes) != types.HashLength {
-				return nil, nil, fmt.Errorf("storage slot key %q has wrong length %d (want %d)", slotHex, len(slotBytes), types.HashLength)
-			}
-			var slot types.Hash
-			copy(slot[:], slotBytes)
-			acc.Storage[slot] = val
-		}
-		states[addr] = acc
+	states, err := decodeAccounts(snap.Accounts)
+	if err != nil {
+		return nil, nil, err
 	}
 	return states, snap.StateRoots, nil
+}
+
+// SaveStateHistory persists the per-state-root account snapshots so fraud
+// proofs for in-window batches remain verifiable after a restart.
+func (p *bboltPersistence) SaveStateHistory(history map[types.Hash]map[types.Address]*RollupAccount, order []types.Hash) error {
+	snap := stateHistorySnapshot{
+		Order:    append([]types.Hash(nil), order...),
+		Accounts: make(map[string]map[string]*jsonRollupAccount, len(history)),
+	}
+	for root, states := range history {
+		snap.Accounts[hex.EncodeToString(root[:])] = encodeAccounts(states)
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("marshal state history: %w", err)
+	}
+	if err := p.db.Put([]byte("s:history"), data); err != nil {
+		return fmt.Errorf("persist state history: %w", err)
+	}
+	return nil
+}
+
+// LoadStateHistory restores the persisted historical state snapshots.
+func (p *bboltPersistence) LoadStateHistory() (map[types.Hash]map[types.Address]*RollupAccount, []types.Hash, error) {
+	data, err := p.db.Get([]byte("s:history"))
+	if err != nil {
+		if err == db.ErrKeyNotFound {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("load state history: %w", err)
+	}
+	var snap stateHistorySnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, nil, fmt.Errorf("unmarshal state history: %w", err)
+	}
+	history := make(map[types.Hash]map[types.Address]*RollupAccount, len(snap.Accounts))
+	for rootHex, jStates := range snap.Accounts {
+		rootBytes, derr := hex.DecodeString(rootHex)
+		if derr != nil {
+			return nil, nil, fmt.Errorf("decode state root key %q: %w", rootHex, derr)
+		}
+		if len(rootBytes) != types.HashLength {
+			return nil, nil, fmt.Errorf("state root key %q has wrong length %d (want %d)", rootHex, len(rootBytes), types.HashLength)
+		}
+		var root types.Hash
+		copy(root[:], rootBytes)
+		states, derr := decodeAccounts(jStates)
+		if derr != nil {
+			return nil, nil, derr
+		}
+		history[root] = states
+	}
+	return history, snap.Order, nil
 }
 
 // --- Batch ---
@@ -390,6 +468,15 @@ func (e *RollupEngine) RestoreState() error {
 	}
 	if states != nil {
 		e.stateManager.RestoreFromSnapshot(states, stateRoots)
+	}
+
+	// 1b. Restore historical pre-state snapshots used by fraud proofs.
+	history, historyOrder, err := e.persistence.LoadStateHistory()
+	if err != nil {
+		return fmt.Errorf("restore state history: %w", err)
+	}
+	if len(history) > 0 {
+		e.stateManager.RestoreHistory(history, historyOrder)
 	}
 
 	// 2. Restore batches.
