@@ -934,6 +934,11 @@ func (gs *GossipSub) deliverMessage(msg *Message) {
 			if gs.isRepeatDuplicateOrigin(msg.Topic, msg.ID, msg.From, gs.cfg.MessageDedupTTL) {
 				gs.scorer.RecordDuplicate(msg.From, msg.Topic)
 			}
+
+			// AUDIT (run-16): Record the duplicate forwarder in the
+			// deficit tracker so evaluateMissingForwards does not charge
+			// honest mesh peers that did forward the message.
+			gs.recordMeshDelivery(msg)
 			return // Already processed, skip
 		}
 	}
