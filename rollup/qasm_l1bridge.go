@@ -2,6 +2,7 @@
 package rollup
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/quantaureum/qau/types"
+	"golang.org/x/crypto/sha3"
 )
 
 // L1Bridge contract bytecode, assembled from contracts/L1Bridge.qasm.
@@ -32,10 +34,11 @@ import (
 //
 //	slot 0:                  owner (deployer)
 //	slot 1:                  liquidity (total locked QAU)
-//	slot batchIndex+0x1000:  finalized L2 state roots
-//	slot dsKey:              processed withdrawal markers
-//	  where dsKey = (batchIndex << 160) | withdrawer
-const L1BridgeBytecodeHex = "0x73100061110237110013100079110237100006100476303511000a02000310007510e04512ffffffff401712f7b6d1e534110050021712a6f2aea33411005d021712b4d3d1a034110071021712d0c4f1a734110093021712c5e4f2b8341100b5021600031610016010005110201000060316100160742010016110011000511020100006031673100060343511022502100475111000201024751b6110011000511020100006031673100060343511022502100475112000201024751b61100110005110201000060316104475112000206010a47534351102270210447510a0441004751710a045353511022b024115800000000000000000000000000000000000000000000000000000000000000041176010003435110229021064751101585110247511015451100475110134517c100211014010381000102093351102310210647511017851100475110174517c100211018010181101a01020933511023102100010c05110a47510e0510310a010c05030351101da02109f10c0501b211710081b231101a0501b471b1710081b241007211b164510014010c05010202210e42075100050171040511b1710605116161101a8021101b50103104050106050104051106051037c10021040104010801020933511022f0210805010005110c05010012010c05111015b010310005010e050343511022d021710011b61161001601024751b30110233021001601024751b211001617c1004751024751000100010001000901735110235021610011000511020100006030703070307030703070307030703070307"
+//	slot 0x01<<248 | batch:  finalized L2 state roots (batchIndex < 2^64)
+//	slot 0x02<<248 | batch:  withdrawal-tree roots (batchIndex < 2^64)
+//	slot keccak256(0x03<<248 || batchIndex || txIndex || withdrawer):
+//	                         processed withdrawal markers
+const L1BridgeBytecodeHex = "0x73100061110305110013100079110305100006100476303511000a02000310007510e04512ffffffff401712f7b6d1e534110050021712a6f2aea33411005d021712b4d3d1a034110071021712d0c4f1a7341100bb021712c5e4f2b83411010502160003161001601000511020100006031610016074201001611001100051102010000603167310006034351102c3021004751710c04535351102f902150100000000000000000000000000000000000000000000000000000000000000411024751b611001100051102010000603167310006034351102c3021004751710c04535351102f902150200000000000000000000000000000000000000000000000000000000000000411024751b611001100051102010000603161044751710c04535351102f902150200000000000000000000000000000000000000000000000000000000000000416010a47534351102c9021064751710204535351102ff02161004751710a04535351102d50216150300000000000000000000000000000000000000000000000000000000000000110200511044751102205110647511024051100475110260511080110200891760100034351102cf021064751101585110247511015451100475110134517c100211014010381000102093351102e70210647511017851100475110174517c100211018010181101a0102093351102e702100010c05110a47510e0510310a010c050303511027802109f10c0501b211710081b231101a0501b471b1710081b241007211b164510014010c05010202210e42075100050171040511b171060511616110246021102530103104050106050104051106051037c1002104010401080102093351102e10210805010005110c05010012010c0511101f9010310005010e05034351102db021710011b61161001601024751b301102ed021001601024751b211001617c10047510247510001000100010009017351102f3021610011000511020100006031000100007031000100007031000100007031000100007031000100007031000100007031000100007031000100007031000100007031000100007031000100007"
 
 // Function selectors (manually defined per QASM convention, NOT keccak256).
 // W-P1-6 Phase 4 (2026-07-14)
@@ -281,26 +284,37 @@ func BuildProcessWithdrawalCalldata(
 // This matches the QASM contract's recordFinalizedBatch storage logic.
 // Useful for direct eth_getStorageAt queries without going through eth_call.
 // W-P1-6 Phase 4 (2026-07-14)
+// l1BridgeDomainSlot builds a domain-separated integer storage slot. The
+// domain byte occupies the most significant byte and batchIndex is bounded to
+// uint64 (enforced by the QASM handler), so namespace ranges never overlap.
+func l1BridgeDomainSlot(domain byte, batchIndex uint64) *big.Int {
+	out := new(big.Int).Lsh(new(big.Int).SetUint64(uint64(domain)), 248)
+	return out.Or(out, new(big.Int).SetUint64(batchIndex))
+}
+
+// L1BridgeFinalizedRootSlot returns the storage slot holding the finalized L2
+// state root for a batch: slot = (0x01 << 248) | batchIndex.
 func L1BridgeFinalizedRootSlot(batchIndex uint64) *big.Int {
-	return new(big.Int).Add(big.NewInt(0x1000), new(big.Int).SetUint64(batchIndex))
+	return l1BridgeDomainSlot(0x01, batchIndex)
 }
 
 // L1BridgeWithdrawalRootSlot returns the storage slot holding the dedicated
-// withdrawal-tree root for a batch: slot = batchIndex + 0x2000.
+// withdrawal-tree root for a batch: slot = (0x02 << 248) | batchIndex.
 func L1BridgeWithdrawalRootSlot(batchIndex uint64) *big.Int {
-	return new(big.Int).Add(big.NewInt(0x2000), new(big.Int).SetUint64(batchIndex))
+	return l1BridgeDomainSlot(0x02, batchIndex)
 }
 
-// L1BridgeProcessedSlot computes the storage slot for the double-spend
-// marker: slot = (batchIndex << 160) | withdrawer.
-// This matches the QASM contract's processWithdrawal double-spend check.
-// Useful for checking if a withdrawal has been processed via eth_getStorageAt.
-// W-P1-6 Phase 4 (2026-07-14)
-func L1BridgeProcessedSlot(batchIndex uint64, withdrawer types.Address) *big.Int {
-	batchShifted := new(big.Int).Lsh(new(big.Int).SetUint64(batchIndex), 160)
-	withdrawerInt := new(big.Int).SetBytes(withdrawer[:])
-	out := new(big.Int).Or(batchShifted, withdrawerInt)
-	// Audit 2026-12-15: markers live in their own namespace (top bit set)
-	// and can no longer alias owner/liquidity/root slots.
-	return out.SetBit(out, 255, 1)
+// L1BridgeProcessedSlot computes the storage slot for the processed-withdrawal
+// marker: keccak256(domainWord || batchIndex || txIndex || withdrawer), with
+// domainWord = 0x03 << 248. Binding txIndex lets multiple withdrawals in the
+// same batch coexist, and hashing prevents integer-slot aliasing entirely.
+func L1BridgeProcessedSlot(batchIndex uint64, txIndex uint32, withdrawer types.Address) *big.Int {
+	var buf [128]byte
+	buf[0] = 0x03
+	binary.BigEndian.PutUint64(buf[32+24:64], batchIndex)
+	binary.BigEndian.PutUint32(buf[64+28:96], txIndex)
+	copy(buf[96+12:128], withdrawer[:])
+	h := sha3.NewLegacyKeccak256()
+	_, _ = h.Write(buf[:])
+	return new(big.Int).SetBytes(h.Sum(nil))
 }
