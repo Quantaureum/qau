@@ -96,6 +96,12 @@ var (
 	// (LoadVRFAccumulators is fail-closed-to-absent by design).
 	vrfAccPrefix = []byte("xvrf:") // epoch(8B BE) -> VRF accumulator hash
 
+	// run-14 heal gate: header height (8B BE) that produced the persisted
+	// accumulator for an epoch. Stored under its own prefix so existing
+	// accumulator values keep their exact 32-byte layout. Absent entries
+	// (legacy checkpoints) mean the producing height is unknown.
+	vrfAccHeightPrefix = []byte("xvrfh:") // epoch(8B BE) -> producing header height(8B BE)
+
 	// R107-FINALITY-PERSIST: the latest durable Casper FFG checkpoint.
 	// Epochs are stored as big-endian uint64 values followed by justified
 	// and finalized roots. A value-side version byte makes future schema
@@ -177,12 +183,34 @@ func (bs *BlockStore) GetDB() db.Database {
 // idempotent: re-importing the same canonical block re-persists the same
 // value, and re-importing a corrected fork writes the corrected value.
 func (bs *BlockStore) PutVRFAccumulator(epoch uint64, acc types.Hash) error {
+	return bs.PutVRFAccumulatorAtHeight(epoch, acc, 0)
+}
+
+// PutVRFAccumulatorAtHeight records the accumulator together with the height
+// of the header that produced it. The height is written atomically with the
+// value so the proposer-heal gate can compare a restored accumulator with a
+// parent header like-for-like after a restart. A height of 0 means unknown
+// and records no height entry, which keeps the heal gate closed for that
+// epoch (fail-closed).
+func (bs *BlockStore) PutVRFAccumulatorAtHeight(epoch uint64, acc types.Hash, height uint64) error {
 	if acc == (types.Hash{}) {
 		return nil
 	}
 	var epochKey [8]byte
 	binary.BigEndian.PutUint64(epochKey[:], epoch)
-	return bs.db.Put(append(vrfAccPrefix, epochKey[:]...), acc[:])
+	if height == 0 {
+		return bs.db.Put(append(vrfAccPrefix, epochKey[:]...), acc[:])
+	}
+	batch := bs.db.NewBatch()
+	if err := batch.Put(append(vrfAccPrefix, epochKey[:]...), acc[:]); err != nil {
+		return err
+	}
+	var heightVal [8]byte
+	binary.BigEndian.PutUint64(heightVal[:], height)
+	if err := batch.Put(append(vrfAccHeightPrefix, epochKey[:]...), heightVal[:]); err != nil {
+		return err
+	}
+	return batch.Write()
 }
 
 // PutVRFAccumulatorsBatch writes many per-epoch VRF accumulator checkpoints in
@@ -192,6 +220,13 @@ func (bs *BlockStore) PutVRFAccumulator(epoch uint64, acc types.Hash) error {
 // fsync while leaving the on-disk layout identical to the per-epoch API, so
 // LoadVRFAccumulators cannot tell which one wrote the entries.
 func (bs *BlockStore) PutVRFAccumulatorsBatch(accs map[uint64]types.Hash) error {
+	return bs.PutVRFAccumulatorsBatchAtHeight(accs, nil)
+}
+
+// PutVRFAccumulatorsBatchAtHeight is PutVRFAccumulatorsBatch plus the
+// producing header height for each epoch. Missing or zero heights store no
+// height entry (unknown, fail-closed).
+func (bs *BlockStore) PutVRFAccumulatorsBatchAtHeight(accs map[uint64]types.Hash, heights map[uint64]uint64) error {
 	if len(accs) == 0 {
 		return nil
 	}
@@ -205,8 +240,46 @@ func (bs *BlockStore) PutVRFAccumulatorsBatch(accs map[uint64]types.Hash) error 
 		if err := batch.Put(append(vrfAccPrefix, epochKey[:]...), acc[:]); err != nil {
 			return err
 		}
+		if h := heights[epoch]; h > 0 {
+			var heightVal [8]byte
+			binary.BigEndian.PutUint64(heightVal[:], h)
+			if err := batch.Put(append(vrfAccHeightPrefix, epochKey[:]...), heightVal[:]); err != nil {
+				return err
+			}
+		}
 	}
 	return batch.Write()
+}
+
+// LoadVRFAccumulatorHeights reads the producing header heights persisted
+// alongside the per-epoch accumulators. Epochs with no recorded height
+// (legacy checkpoints) are absent from the result; callers treat them as
+// unknown and fail the proposer-heal gate closed.
+func (bs *BlockStore) LoadVRFAccumulatorHeights() (map[uint64]uint64, error) {
+	out := make(map[uint64]uint64)
+	iter := bs.db.NewIterator(vrfAccHeightPrefix, nil)
+	for iter.Next() {
+		key := iter.Key()
+		if len(key) != len(vrfAccHeightPrefix)+8 {
+			continue
+		}
+		val := iter.Value()
+		if len(val) != 8 {
+			continue
+		}
+		height := binary.BigEndian.Uint64(val)
+		if height == 0 {
+			continue
+		}
+		epoch := binary.BigEndian.Uint64(key[len(vrfAccHeightPrefix):])
+		out[epoch] = height
+	}
+	if err := iter.Error(); err != nil {
+		iter.Release()
+		return nil, err
+	}
+	iter.Release()
+	return out, nil
 }
 
 // LoadVRFAccumulators reads every persisted per-epoch VRF accumulator

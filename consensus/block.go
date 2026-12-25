@@ -486,7 +486,9 @@ type QPOS struct {
 	// if the R52 block replay is skipped or interrupted. Kept as a callback
 	// (not a db handle) so the consensus package stays free of storage
 	// dependencies; nil = persistence disabled (tests / standalone QPOS).
-	vrfPersist func(epoch uint64, acc types.Hash)
+	// The height is the producing header's height (0 = unknown) so a restart
+	// can restore it alongside the value for the run-14 heal gate.
+	vrfPersist func(epoch uint64, acc types.Hash, height uint64)
 
 	// R38-P1-08 DEEP FIX (2026-08-02): Per-block-hash idempotency set
 	// recording which canonical block headers have already been replayed

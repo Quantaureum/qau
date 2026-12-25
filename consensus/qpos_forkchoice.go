@@ -874,7 +874,7 @@ func (q *QPOS) SetEpochVRFAccumulatorAtHeight(epoch uint64, accOnChain types.Has
 	// on-chain accumulator via the registered callback (node.go → block
 	// store). Invoked under q.mu; nil callback = persistence disabled.
 	if q.vrfPersist != nil {
-		q.vrfPersist(epoch, accOnChain)
+		q.vrfPersist(epoch, accOnChain, height)
 	}
 }
 
@@ -952,7 +952,7 @@ func (q *QPOS) GetEpochVRFAccumulatorHeight(epoch uint64) uint64 {
 // (under q.mu) after every authoritative SetEpochVRFAccumulator commit.
 // node.go registers it to durably record the accumulator in the block store.
 // Passing nil disables persistence.
-func (q *QPOS) SetVRFPersistCallback(fn func(epoch uint64, acc types.Hash)) {
+func (q *QPOS) SetVRFPersistCallback(fn func(epoch uint64, acc types.Hash, height uint64)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.vrfPersist = fn

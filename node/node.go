@@ -8188,16 +8188,17 @@ func (n *Node) startServices() error {
 			// the live block-import path keeps the per-epoch debounced write.
 			var lastPersistEpoch uint64
 			var lastPersistAcc types.Hash
+			var lastPersistHeight uint64
 			var replayingVRF atomic.Bool
-			qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash) {
+			qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash, height uint64) {
 				if n.blockStore == nil || replayingVRF.Load() {
 					return
 				}
-				if epoch == lastPersistEpoch && acc == lastPersistAcc {
+				if epoch == lastPersistEpoch && acc == lastPersistAcc && height == lastPersistHeight {
 					return
 				}
-				lastPersistEpoch, lastPersistAcc = epoch, acc
-				if err := n.blockStore.PutVRFAccumulator(epoch, acc); err != nil {
+				lastPersistEpoch, lastPersistAcc, lastPersistHeight = epoch, acc, height
+				if err := n.blockStore.PutVRFAccumulatorAtHeight(epoch, acc, height); err != nil {
 					nodeLog.Error("R58-VRF-PERSIST: failed to persist epoch %d accumulator: %v", epoch, err)
 				}
 			})
@@ -8222,6 +8223,16 @@ func (n *Node) startServices() error {
 			//     persisted entry is DISCARDED (fail-closed: cold-start guard
 			// R45 is safer than un-verifiable fork-local entropy).
 			persistedAccs, persistedErr := n.blockStore.LoadVRFAccumulators()
+			// run-14 heal gate: the producing header height must be restored
+			// alongside each accumulator, otherwise a fastboot-restored epoch
+			// looks "recorded at height 0" (<= every parent height) and
+			// re-enables the heal gate for mid-epoch parents. Legacy
+			// checkpoints without heights stay unknown (0) and fail closed.
+			persistedHeights, persistedHeightsErr := n.blockStore.LoadVRFAccumulatorHeights()
+			if persistedHeightsErr != nil {
+				nodeLog.Warn("R58-VRF-PERSIST: failed to load persisted VRF accumulator heights: %v (heal gate stays closed)", persistedHeightsErr)
+				persistedHeights = nil
+			}
 			loadedFromPersisted := false // R111-VRF-FASTBOOT: set when the checkpoint is proven fresh
 			if persistedErr != nil {
 				nodeLog.Warn("R58-VRF-PERSIST: failed to load persisted VRF accumulators: %v (R52 replay will rebuild)", persistedErr)
@@ -8274,16 +8285,12 @@ func (n *Node) startServices() error {
 							// re-persisting them verbatim is pure waste; the
 							// in-memory assignment is all this path needs.
 							replayingVRF.Store(true)
-							for e, acc := range persistedAccs {
-								if e <= tipEpoch {
-									qpos.SetEpochVRFAccumulator(e, acc)
-								}
-							}
+							restored := restoreFastbootVRFAccumulators(qpos, persistedAccs, persistedHeights, tipEpoch, continuousTip)
 							replayingVRF.Store(false)
 							if cleared := qpos.ClearColdStartEpochs(); cleared > 0 {
 								nodeLog.Info("FIX: cleared %d stale QPOS cold-start epoch flags after R52 rebuild (chain tip=%d)", cleared, continuousTip)
 							}
-							nodeLog.Info("R111-VRF-FASTBOOT: restored %d epoch accumulator(s) from persisted checkpoint (tip=%d epoch=%d) — skipped %d-block replay", len(persistedAccs), continuousTip, tipEpoch, continuousTip)
+							nodeLog.Info("R111-VRF-FASTBOOT: restored %d epoch accumulator(s) from persisted checkpoint (tip=%d epoch=%d) — skipped %d-block replay", restored, continuousTip, tipEpoch, continuousTip)
 							loadedFromPersisted = true
 						}
 					}
@@ -8298,6 +8305,7 @@ func (n *Node) startServices() error {
 					// so the map ends up holding the last on-chain value per epoch —
 					// exactly what the per-block callback used to write.
 					replayAccs := make(map[uint64]types.Hash)
+					replayHeights := make(map[uint64]uint64)
 					replayingVRF.Store(true)
 					for h := uint64(1); h <= continuousTip; h++ {
 						blk, err := n.blockStore.GetBlockByHeight(h)
@@ -8310,6 +8318,7 @@ func (n *Node) startServices() error {
 						// by re-XOR-ing VRF outputs (path-asymmetric → fork).
 						qpos.SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
 						replayAccs[blk.Header.Epoch] = blk.Header.VRFAccumulator
+						replayHeights[blk.Header.Epoch] = blk.Header.Height
 						if blk.Header.Epoch >= lastEpoch {
 							lastEpoch = blk.Header.Epoch
 							lastAcc = blk.Header.VRFAccumulator
@@ -8317,7 +8326,7 @@ func (n *Node) startServices() error {
 						count++
 					}
 					replayingVRF.Store(false)
-					if err := n.blockStore.PutVRFAccumulatorsBatch(replayAccs); err != nil {
+					if err := n.blockStore.PutVRFAccumulatorsBatchAtHeight(replayAccs, replayHeights); err != nil {
 						nodeLog.Error("R108-VRF-REPLAY-BATCH: failed to persist %d replayed epoch accumulator(s): %v", len(replayAccs), err)
 					}
 					nodeLog.Info("R52 FIX: Rebuilt VRF accumulator from %d canonical blocks (height 1..%d, lastOnChainEpoch=%d)", count, continuousTip, lastEpoch)

@@ -214,7 +214,9 @@ func (v *QPOSElectionVerifier) VerifyProposerWithHeal(proposer types.Address, sl
 // unlock the epoch. The comparison is now like-for-like: values compared only
 // when the stored accumulator was recorded at or below the parent's height;
 // when it was recorded at a later height in the same epoch the difference is
-// expected drift and heal stays disabled.
+// expected drift and heal stays disabled. A stored accumulator whose
+// producing height is unknown (0, e.g. a legacy checkpoint restored without a
+// height) also keeps the heal gate closed, because drift cannot be ruled out.
 func (v *QPOSElectionVerifier) LocalAccumulatorMatchesHeader(parent *encoding.BlockHeader) bool {
 	if v == nil || v.qpos == nil || parent == nil {
 		return true
@@ -222,7 +224,11 @@ func (v *QPOSElectionVerifier) LocalAccumulatorMatchesHeader(parent *encoding.Bl
 	if v.qpos.GetEpochVRFAccumulator(parent.Epoch) == parent.VRFAccumulator {
 		return true
 	}
-	return v.qpos.GetEpochVRFAccumulatorHeight(parent.Epoch) > parent.Height
+	height := v.qpos.GetEpochVRFAccumulatorHeight(parent.Epoch)
+	if height == 0 {
+		return true
+	}
+	return height > parent.Height
 }
 
 func (v *QPOSElectionVerifier) verifyProposer(proposer types.Address, slot, epoch uint64, allowHeal bool) error {
