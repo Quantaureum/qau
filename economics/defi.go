@@ -2804,10 +2804,38 @@ func (lm *LendingManager) Liquidate(poolID string, liquidator, borrower types.Ad
 	// this, seized collateral was deleted from the borrower but never
 	// transferred to anyone — it just vanished.
 	seizedByAsset := make(map[string]*big.Int)
+	// AUDIT (run-22): snapshot seized-pool balances so the post-loop viability
+	// error can roll back any seizure performed before it was detected.
+	savedSupplies := make(map[string]*big.Int)
+	savedTotals := make(map[string]*big.Int)
+	snapshotPool := func(sp *LendingPool) {
+		if _, seen := savedTotals[sp.Asset]; seen {
+			return
+		}
+		savedTotals[sp.Asset] = new(big.Int).Set(sp.TotalSupply)
+		if v := sp.Supplies[borrower]; v != nil {
+			savedSupplies[sp.Asset] = new(big.Int).Set(v)
+		}
+	}
+	rollbackSeizures := func() {
+		for _, sp := range lm.pools {
+			total, ok := savedTotals[sp.Asset]
+			if !ok {
+				continue
+			}
+			sp.TotalSupply.Set(total)
+			if supply, ok2 := savedSupplies[sp.Asset]; ok2 {
+				sp.Supplies[borrower] = new(big.Int).Set(supply)
+			} else {
+				delete(sp.Supplies, borrower)
+			}
+		}
+	}
 
 	// Seize from primary pool first
 	primaryCollateral := pool.Supplies[borrower]
 	if primaryCollateral != nil && primaryCollateral.Sign() > 0 {
+		snapshotPool(pool)
 		primaryPrice := prices[pool.Asset]
 		if primaryPrice != nil && primaryPrice.Sign() > 0 {
 			primaryCollateralValue := new(big.Int).Mul(primaryCollateral, primaryPrice)
@@ -2852,6 +2880,7 @@ func (lm *LendingManager) Liquidate(poolID string, liquidator, borrower types.Ad
 			if otherCollateral == nil || otherCollateral.Sign() <= 0 {
 				continue
 			}
+			snapshotPool(p)
 			otherPrice := prices[p.Asset]
 			if otherPrice == nil || otherPrice.Sign() <= 0 {
 				continue
@@ -2905,6 +2934,7 @@ func (lm *LendingManager) Liquidate(poolID string, liquidator, borrower types.Ad
 		// the liquidator at the expense of suppliers. When actualDebt rounds
 		// to 0, the position is not economically liquidatable — reject it.
 		if actualDebt.Sign() == 0 {
+			rollbackSeizures()
 			return errors.New("liquidation not economically viable: collateral insufficient to cover minimum debt after penalty")
 		}
 	}
