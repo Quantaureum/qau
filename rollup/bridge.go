@@ -415,6 +415,19 @@ type L2Bridge struct {
 	retryStopOnce  sync.Once
 	retryStartedMu sync.Mutex
 	retryStarted   bool
+
+	// batchManager receives state-root advances from atomic deposit credits.
+	// Optional: standalone StateManager tests have no batch manager.
+	batchManagerMu sync.RWMutex
+	batchManager   *BatchManager
+}
+
+// SetBatchManager wires the rollup batch manager so deposit state-root
+// transitions can be reflected in the next batch's PrevStateRoot.
+func (b *L2Bridge) SetBatchManager(bm *BatchManager) {
+	b.batchManagerMu.Lock()
+	defer b.batchManagerMu.Unlock()
+	b.batchManager = bm
 }
 
 // NewL2Bridge creates a new L2 bridge.
@@ -633,17 +646,34 @@ func (b *L2Bridge) ProcessDeposit(depositHash types.Hash) error {
 	l1Height := deposit.L1Height
 	b.mu.Unlock()
 
-	// Phase 2: unlocked — call stateManager.MintBalance OUTSIDE b.mu to avoid
-	// the lock-order inversion (b.mu → stateManager.mu) that could deadlock
-	// with a future reverse path (stateManager.mu → b.mu).
-	if err := b.stateManager.MintBalance(depositor, amount); err != nil {
-		// Rollback the pre-mark so the deposit can be retried later.
-		// MintBalance is atomic, so a failed call left stateManager state
-		// unchanged — clearing Minted is consistent with reality.
+	// Phase 2: unlocked — apply the deposit as an atomic state-root transition
+	// OUTSIDE b.mu to avoid the lock-order inversion (b.mu → stateManager.mu).
+	newRoot, creditErr := b.stateManager.CreditDeposit(depositHash, depositor, amount)
+	if creditErr != nil {
+		if creditErr == ErrDepositAlreadyMinted {
+			// The committed deposit marker already exists (e.g. the Minted
+			// flag persistence raced a restart). Treat as already minted and
+			// repair the durable flag instead of re-crediting.
+			b.mu.Lock()
+			deposit.Minted = true
+			b.mu.Unlock()
+			_ = b.l1Bridge.MarkDepositMinted(depositHash)
+			return ErrDepositAlreadyMinted
+		}
+		// Roll back the pre-mark so the deposit can be retried later.
 		b.mu.Lock()
 		deposit.Minted = false
 		b.mu.Unlock()
-		return fmt.Errorf("mint L2 balance: %w", err)
+		return fmt.Errorf("mint L2 balance: %w", creditErr)
+	}
+	b.batchManagerMu.RLock()
+	bm := b.batchManager
+	b.batchManagerMu.RUnlock()
+	if bm != nil {
+		if advErr := bm.AdvanceStateRoot(newRoot); advErr != nil {
+			log.Printf("[rollup-bridge] WARN: deposit %x advanced state root %x but failed to persist batch meta: %v",
+				depositHash[:8], newRoot[:8], advErr)
+		}
 	}
 
 	// Phase 3: success — Minted was already set in phase 1.

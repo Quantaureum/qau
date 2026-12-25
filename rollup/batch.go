@@ -441,6 +441,29 @@ func (bm *BatchManager) SetFraudProver(verifier FraudProofVerifier) {
 	bm.fraudProver = verifier
 }
 
+// AdvanceStateRoot rebases the batch manager's lastStateRoot onto a state
+// transition applied outside ProcessBatch (currently L1→L2 deposits). If a
+// pending batch has been built but not yet submitted, its PrevStateRoot and
+// BatchHash are rebased as well so the next ProcessBatch/SubmitBatch remains
+// consistent. The updated meta is persisted when persistence is configured.
+func (bm *BatchManager) AdvanceStateRoot(root types.Hash) error {
+	if root == (types.Hash{}) {
+		return fmt.Errorf("advance state root: zero root")
+	}
+	bm.mu.Lock()
+	bm.lastStateRoot = root
+	if bm.currentBatch != nil && bm.currentBatch.Status == BatchStatusPending {
+		bm.currentBatch.PrevStateRoot = root
+		bm.currentBatch.BatchHash = bm.computeBatchHash(bm.currentBatch)
+	}
+	var persistErr error
+	if bm.persistence != nil {
+		persistErr = bm.persistence.SaveBatchMeta(bm.nextIndex, bm.lastStateRoot)
+	}
+	bm.mu.Unlock()
+	return persistErr
+}
+
 func (bm *BatchManager) GetBatch(index uint64) (*Batch, error) {
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()

@@ -2,6 +2,7 @@
 package rollup
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"log"
 	"math/big"
@@ -10,6 +11,19 @@ import (
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
 )
+
+// depositRegistryAddress is the deterministic system account whose storage
+// records already-credited L1 deposit hashes. It is derived from a domain
+// string so it cannot collide with a normal account and is persisted/committed
+// as part of the regular rollout state root.
+var depositRegistryAddress = func() types.Address {
+	sum := sha256.Sum256([]byte("quantaureum.rollup.deposit-registry.v1"))
+	var addr types.Address
+	copy(addr[:], sum[:20])
+	return addr
+}()
+
+var depositRegistryMarker = types.Hash{31: 1}
 
 type StateManager struct {
 	mu     sync.RWMutex
@@ -751,6 +765,62 @@ func (sm *StateManager) GetAccount(addr types.Address) *RollupAccount {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return sm.accountStates[addr]
+}
+
+// CreditDeposit applies an L1→L2 deposit as an atomic state-root transition:
+// it archives the pre-state and post-state snapshots, records the deposit hash
+// in committed state storage to prevent double-crediting, persists the updated
+// snapshot when configured, and returns the resulting state root. The caller
+// (L2Bridge) advances the batch manager's lastStateRoot so subsequent batches
+// build on the new root instead of failing prevStateRoot validation.
+func (sm *StateManager) CreditDeposit(depositHash types.Hash, depositor types.Address, amount *big.Int) (types.Hash, error) {
+	if depositHash == (types.Hash{}) {
+		return types.Hash{}, fmt.Errorf("deposit hash is required")
+	}
+	if depositor == (types.Address{}) {
+		return types.Hash{}, fmt.Errorf("depositor address is required")
+	}
+	if amount == nil || amount.Sign() <= 0 {
+		return types.Hash{}, fmt.Errorf("mint amount must be positive")
+	}
+	if amount.BitLen() > 256 {
+		return types.Hash{}, fmt.Errorf("mint amount exceeds 256-bit range")
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	registry := sm.getOrCreateAccountLocked(depositRegistryAddress)
+	if registry.Storage == nil {
+		registry.Storage = make(map[types.Hash]types.Hash)
+	}
+	if registry.Storage[depositHash] == depositRegistryMarker {
+		return types.Hash{}, ErrDepositAlreadyMinted
+	}
+
+	preRoot := sm.computeStateRoot()
+	preState := deepCopyAccounts(sm.accountStates)
+	if _, exists := sm.stateHistory[preRoot]; !exists {
+		sm.archiveStateSnapshot(preRoot, sm.accountStates)
+	}
+
+	acc := sm.getOrCreateAccountLocked(depositor)
+	if acc.Balance == nil {
+		acc.Balance = new(big.Int)
+	}
+	acc.Balance.Add(acc.Balance, new(big.Int).Set(amount))
+	registry.Storage[depositHash] = depositRegistryMarker
+
+	newRoot := sm.computeStateRoot()
+	if sm.persistence != nil {
+		if err := sm.persistence.SaveStateSnapshot(sm.accountStates, sm.stateRoots); err != nil {
+			sm.accountStates = preState
+			sm.computeStateRoot()
+			return types.Hash{}, fmt.Errorf("persist deposit state: %w", err)
+		}
+	}
+	sm.archiveStateSnapshot(newRoot, sm.accountStates)
+	return newRoot, nil
 }
 
 // MintBalance increases an account's L2 balance by the given amount.

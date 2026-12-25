@@ -205,6 +205,11 @@ func (e *RollupEngine) SetWithdrawalProcessor(wp WithdrawalProcessor) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.withdrawalProcessor = wp
+	// Wire the L2 bridge to this engine's batch manager so atomic L1→L2
+	// deposit crediting can advance lastStateRoot/persist meta.
+	if l2, ok := wp.(*L2Bridge); ok {
+		l2.SetBatchManager(e.batchManager)
+	}
 }
 
 // SetMetrics injects Prometheus metrics for L2 monitoring. When set, the
