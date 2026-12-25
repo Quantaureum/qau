@@ -3,7 +3,6 @@ package qtd
 
 import (
 	"bytes"
-	"crypto/ecdh"
 	"testing"
 	"time"
 
@@ -30,10 +29,12 @@ func TestTSS_R6_02_DHMaskMasksCancel(t *testing.T) {
 		allPubKeys[pid] = kp.PublicKey
 	}
 
-	// Compute each participant's net mask
+	// Compute each participant's net mask. Lower IDs encapsulate Kyber768
+	// ciphertexts into the shared exchange map; higher IDs decapsulate them.
+	exchange := make(map[string][]byte)
 	masks := make([]PolyVec, 0, len(participants))
 	for _, pid := range participants {
-		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, allPubKeys, sessionID)
+		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, allPubKeys, sessionID, exchange)
 		if err != nil {
 			t.Fatalf("ComputeParticipantMask for pid %d failed: %v", pid, err)
 		}
@@ -76,8 +77,9 @@ func TestTSS_R6_02_DHMaskMasksCancel_ThresholdSubset(t *testing.T) {
 	// contribute, but their public keys are needed for mask derivation
 	// consistency.
 	masks := make([]PolyVec, 0, threshold)
+	exchangeAll := make(map[string][]byte)
 	for _, pid := range signingSubset {
-		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, allPubKeys, sessionID)
+		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, allPubKeys, sessionID, exchangeAll)
 		if err != nil {
 			t.Fatalf("ComputeParticipantMask for pid %d failed: %v", pid, err)
 		}
@@ -98,8 +100,9 @@ func TestTSS_R6_02_DHMaskMasksCancel_ThresholdSubset(t *testing.T) {
 	}
 
 	masksSubset := make([]PolyVec, 0, threshold)
+	exchangeSubset := make(map[string][]byte)
 	for _, pid := range signingSubset {
-		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, signingPubKeys, sessionID)
+		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, signingPubKeys, sessionID, exchangeSubset)
 		if err != nil {
 			t.Fatalf("ComputeParticipantMask (subset) for pid %d failed: %v", pid, err)
 		}
@@ -141,8 +144,9 @@ func TestTSS_R6_02_DHMaskIndividualProtection(t *testing.T) {
 	}
 
 	// Apply masks for each participant
+	exchange := make(map[string][]byte)
 	for _, pid := range participants {
-		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, allPubKeys, sessionID)
+		mask, err := ComputeParticipantMask(pid, keyPairs[pid].PrivateKey, allPubKeys, sessionID, exchange)
 		if err != nil {
 			t.Fatalf("ComputeParticipantMask for pid %d failed: %v", pid, err)
 		}
@@ -210,7 +214,8 @@ func TestTSS_R6_02_DHMaskEavesdropperCannotRecover(t *testing.T) {
 	}
 
 	// Participant 1 computes their mask
-	mask1, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID)
+	exchange := make(map[string][]byte)
+	mask1, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID, exchange)
 	if err != nil {
 		t.Fatalf("ComputeParticipantMask(1) failed: %v", err)
 	}
@@ -252,7 +257,7 @@ func TestTSS_R6_02_DHMaskEavesdropperCannotRecover(t *testing.T) {
 	// Verify that participant 2 (who HAS the DH shared secret) can compute
 	// the same mask as participant 1 (for verification purposes only — in
 	// practice, participant 2 doesn't see participant 1's masked z0)
-	mask2, err := ComputeParticipantMask(2, kp2.PrivateKey, allPubKeys, sessionID)
+	mask2, err := ComputeParticipantMask(2, kp2.PrivateKey, allPubKeys, sessionID, exchange)
 	if err != nil {
 		t.Fatalf("ComputeParticipantMask(2) failed: %v", err)
 	}
@@ -301,11 +306,13 @@ func TestTSS_R6_02_DHMaskSessionBinding(t *testing.T) {
 	sessionID1 := GenerateSessionID([]byte("session 1"), participants)
 	sessionID2 := GenerateSessionID([]byte("session 2"), participants)
 
-	mask1, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID1)
+	exchange1 := make(map[string][]byte)
+	exchange2 := make(map[string][]byte)
+	mask1, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID1, exchange1)
 	if err != nil {
 		t.Fatalf("ComputeParticipantMask session 1 failed: %v", err)
 	}
-	mask2, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID2)
+	mask2, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID2, exchange2)
 	if err != nil {
 		t.Fatalf("ComputeParticipantMask session 2 failed: %v", err)
 	}
@@ -713,12 +720,19 @@ func TestTSS_R6_02_DHKeyPairGeneration(t *testing.T) {
 		t.Fatal("PrivateKey is nil")
 	}
 
-	if len(kp.PublicKey) != 32 {
-		t.Fatalf("PublicKey length: got %d, want 32", len(kp.PublicKey))
+	if len(kp.PublicKey) != 1184 {
+		t.Fatalf("PublicKey length: got %d, want 1184", len(kp.PublicKey))
 	}
 
 	// Verify the public key matches the private key
-	expectedPub := kp.PrivateKey.PublicKey().Bytes()
+	expectedPubKey, err := kp.PrivateKey.PublicKey()
+	if err != nil {
+		t.Fatalf("PrivateKey.PublicKey: %v", err)
+	}
+	expectedPub, err := expectedPubKey.Bytes()
+	if err != nil {
+		t.Fatalf("KyberPublicKey.Bytes: %v", err)
+	}
 	if !bytes.Equal(kp.PublicKey, expectedPub) {
 		t.Fatal("PublicKey does not match PrivateKey.PublicKey()")
 	}
@@ -733,58 +747,44 @@ func TestTSS_R6_02_DHKeyPairGeneration(t *testing.T) {
 		t.Fatal("Two keypairs have identical public keys — randomness failure")
 	}
 
-	t.Log("SUCCESS: X25519 keypair generation works correctly")
+	t.Log("SUCCESS: Kyber768 keypair generation works correctly")
 }
 
-// TestTSS_R6_02_DHSharedSecretConsistency verifies that ECDH produces
-// consistent shared secrets: DH(d_i, D_j) == DH(d_j, D_i).
+// TestTSS_R6_02_DHSharedSecretConsistency verifies Kyber768 KEM
+// round-trip consistency: encapsulating to a participant's public key and
+// decapsulating with that participant's private key yields the same secret.
 func TestTSS_R6_02_DHSharedSecretConsistency(t *testing.T) {
-	kp1, err := GenerateDHMaskKeyPair(1)
-	if err != nil {
-		t.Fatalf("GenerateDHMaskKeyPair(1) failed: %v", err)
-	}
 	kp2, err := GenerateDHMaskKeyPair(2)
 	if err != nil {
 		t.Fatalf("GenerateDHMaskKeyPair(2) failed: %v", err)
 	}
-
-	// DH(d1, D2) should equal DH(d2, D1)
-	ss12, err := ComputeDHSharedSecret(kp1.PrivateKey, kp2.PublicKey)
+	ss, ct, err := EncapsulatePairwiseSecret(kp2.PublicKey)
 	if err != nil {
-		t.Fatalf("DH(1→2) failed: %v", err)
+		t.Fatalf("EncapsulatePairwiseSecret failed: %v", err)
 	}
-	ss21, err := ComputeDHSharedSecret(kp2.PrivateKey, kp1.PublicKey)
+	got, err := DecapsulatePairwiseSecret(kp2.PrivateKey, ct)
 	if err != nil {
-		t.Fatalf("DH(2→1) failed: %v", err)
+		t.Fatalf("DecapsulatePairwiseSecret failed: %v", err)
 	}
-
-	if !bytes.Equal(ss12, ss21) {
-		t.Fatal("ECDH shared secrets are not symmetric — DH(d1,D2) ≠ DH(d2,D1)")
+	if !bytes.Equal(ss, got) {
+		t.Fatal("Kyber768 encapsulated and decapsulated shared secrets differ")
 	}
-
-	t.Log("SUCCESS: ECDH shared secret is symmetric")
+	t.Log("SUCCESS: Kyber768 KEM shared secret round-trips")
 }
 
-// TestTSS_R6_02_DHMaskDeterministic verifies that the same DH shared secret
-// and session ID produce the same mask (deterministic derivation).
+// TestTSS_R6_02_DHMaskDeterministic verifies that the same Kyber768 shared
+// secret and session ID produce the same mask (deterministic derivation).
 func TestTSS_R6_02_DHMaskDeterministic(t *testing.T) {
-	kp1, _ := GenerateDHMaskKeyPair(1)
-	kp2, _ := GenerateDHMaskKeyPair(2)
-
-	allPubKeys := map[int][]byte{1: kp1.PublicKey, 2: kp2.PublicKey}
+	secret := []byte("0123456789abcdef0123456789abcdef")
 	sessionID := GenerateSessionID([]byte("determinism test"), []int{1, 2})
-
-	// Compute mask for participant 1 twice
-	mask1a, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID)
+	mask1a, err := derivePairwiseMask(secret, sessionID, 1, 2)
 	if err != nil {
-		t.Fatalf("ComputeParticipantMask(1) first call failed: %v", err)
+		t.Fatalf("derivePairwiseMask first call failed: %v", err)
 	}
-	mask1b, err := ComputeParticipantMask(1, kp1.PrivateKey, allPubKeys, sessionID)
+	mask1b, err := derivePairwiseMask(secret, sessionID, 1, 2)
 	if err != nil {
-		t.Fatalf("ComputeParticipantMask(1) second call failed: %v", err)
+		t.Fatalf("derivePairwiseMask second call failed: %v", err)
 	}
-
-	// Verify they are identical (deterministic)
 	for i := 0; i < Dilithium3K; i++ {
 		for j := 0; j < N; j++ {
 			if mask1a[i][j] != mask1b[i][j] {
@@ -792,10 +792,7 @@ func TestTSS_R6_02_DHMaskDeterministic(t *testing.T) {
 			}
 		}
 	}
-
-	t.Log("SUCCESS: DH mask derivation is deterministic")
-
-	// Cleanup
+	t.Log("SUCCESS: Kyber768 pairwise mask derivation is deterministic")
 	for i := range mask1a {
 		mask1a[i].Zero()
 		mask1b[i].Zero()
@@ -933,4 +930,3 @@ func TestTSS_R6_02_RoleSeparatedWithDHMask(t *testing.T) {
 
 // Ensure unused imports are referenced
 var _ time.Duration
-var _ *ecdh.PrivateKey

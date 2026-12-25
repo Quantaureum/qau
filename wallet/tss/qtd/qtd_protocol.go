@@ -2,20 +2,17 @@
 package qtd
 
 import (
-	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
 	"log"
 	"math"
-	"reflect"
-	"runtime"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
+	qaucrypto "github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/params"
 	"golang.org/x/crypto/sha3"
 )
@@ -201,6 +198,10 @@ type QTDSession struct {
 
 	wShares   map[int][]byte
 	wComputed map[int][]byte
+	// round2Revealed records participants whose one-time masking vector y_i
+	// has already been consumed by Round2Reveal (GHSA-xwvp C-16).
+	round2Revealed map[int]bool
+	revealedData   map[int]*Round2Reveal
 
 	// PlanA2-Threshold: circl-format public key bytes (rho+t1) for tr computation
 	pkBytes   []byte
@@ -217,10 +218,11 @@ type QTDSession struct {
 	// network eavesdroppers and non-aggregator participants.
 	// When dhPrivateKey is nil (backward-compat / single-participant),
 	// no mask is applied and the protocol behaves as before.
-	dhPrivateKey  *ecdh.PrivateKey
-	dhPublicKeys  map[int][]byte // participant ID => 32-byte X25519 public key
-	sessionID     []byte         // binds DH masks to this signing session
-	dhMaskEnabled bool           // true if DH masking is active
+	dhPrivateKey  *qaucrypto.KyberPrivateKey
+	dhPublicKeys  map[int][]byte    // participant ID => Kyber768 public key
+	dhExchange    map[string][]byte // pair key => Kyber768 ciphertext (lo -> hi)
+	sessionID     []byte            // binds masks to this signing session
+	dhMaskEnabled bool              // true if pairwise masking is active
 
 	// TSS-FIX (2026-07-17): Role-separated aggregation with per-session
 	// rotation. When roleSeparationEnforced is true, the legacy
@@ -265,6 +267,8 @@ func NewQTDSession(message []byte, participants []int, threshold int, shares map
 		round2Reveals:     make(map[int]*Round2Reveal),
 		wShares:           make(map[int][]byte),
 		wComputed:         make(map[int][]byte),
+		round2Revealed:    make(map[int]bool),
+		revealedData:      make(map[int]*Round2Reveal),
 		zShares:           make(map[int][]byte),
 		createdAt:         time.Now(),
 		timeout:           DefaultSessionTimeout,
@@ -350,6 +354,8 @@ func NewGMQTDSession(message []byte, participants []int, threshold int, shares m
 		round2Reveals:     make(map[int]*Round2Reveal),
 		wShares:           make(map[int][]byte),
 		wComputed:         make(map[int][]byte),
+		round2Revealed:    make(map[int]bool),
+		revealedData:      make(map[int]*Round2Reveal),
 		zShares:           make(map[int][]byte),
 		createdAt:         time.Now(),
 		timeout:           DefaultSessionTimeout,
@@ -383,9 +389,10 @@ func (s *QTDSession) SetPKBytes(pkBytes []byte) {
 }
 
 // SetDHKeys enables TSS- DH-based pairwise masking of Z0Share for this
-// session. The local participant's X25519 private key and ALL participants'
-// X25519 public keys (including the local participant's own public key) must
-// be provided. The sessionID is derived from the message + participant set
+// session. The local participant's Kyber768 private key and ALL participants'
+// Kyber768 public keys (including the local participant's own public key) must
+// be provided. An optional shared exchange map carries Kyber768 ciphertexts
+// between lower-ID (encapsulator) and higher-ID (decapsulator) participants. The sessionID is derived from the message + participant set
 // if nil, binding masks to this specific signing session.
 //
 // When DH masking is enabled, each participant's Z0Share is masked with
@@ -399,131 +406,91 @@ func (s *QTDSession) SetPKBytes(pkBytes []byte) {
 // SECURITY: The DH private key is stored in the session and MUST be zeroized
 // by the caller after the session completes. Use ClearDHKeys() or
 // dhPrivateKey.Bytes() zeroization.
-func (s *QTDSession) SetDHKeys(localPrivKey *ecdh.PrivateKey, allPublicKeys map[int][]byte) error {
+func (s *QTDSession) SetDHKeys(localPrivKey *qaucrypto.KyberPrivateKey, allPublicKeys map[int][]byte, exchange ...map[string][]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if localPrivKey == nil {
-		return fmt.Errorf("nil DH private key")
+		return fmt.Errorf("nil Kyber private key")
 	}
 	if len(allPublicKeys) == 0 {
-		return fmt.Errorf("empty DH public keys map")
+		return fmt.Errorf("empty Kyber public keys map")
 	}
 
-	// Validate all public keys are 32-byte X25519 keys
+	// Validate all public keys are Kyber768 public keys.
 	for pid, pub := range allPublicKeys {
-		if len(pub) != 32 {
-			return fmt.Errorf("participant %d: invalid DH public key length %d (want 32)", pid, len(pub))
+		if len(pub) != qaucrypto.KyberPublicKeySize {
+			return fmt.Errorf("participant %d: invalid Kyber public key length %d (want %d)", pid, len(pub), qaucrypto.KyberPublicKeySize)
 		}
 	}
 
-	// Derive session ID from message + participants (binds masks to session)
+	// Derive session ID from message + participants (binds masks to session).
 	s.sessionID = GenerateSessionID(s.message, s.participants)
 
 	s.dhPrivateKey = localPrivKey
 	s.dhPublicKeys = make(map[int][]byte, len(allPublicKeys))
 	for pid, pub := range allPublicKeys {
-		pubCopy := make([]byte, 32)
-		copy(pubCopy, pub)
-		s.dhPublicKeys[pid] = pubCopy
+		s.dhPublicKeys[pid] = append([]byte(nil), pub...)
+	}
+	if len(exchange) > 0 && exchange[0] != nil {
+		s.dhExchange = exchange[0]
+	} else if s.dhExchange == nil {
+		s.dhExchange = make(map[string][]byte)
 	}
 	s.dhMaskEnabled = true
 
-	// TSS-FIX (2026-07-17) — RUNTIME WARN: DH masking alone does NOT
-	// close the H-aggregator residual. Masks cancel in aggregation by design,
-	// so the H-aggregator still observes Σ z0_i = c·(t0-s2) in the clear and
-	// can theoretically recover s1 via NTT inversion (see TSS- residual).
-	// DH masking ONLY protects the transport path (network eavesdroppers and
-	// non-aggregator participants). Full closure of the H-aggregator residual
-	// requires distributed hint generation (SPDZ-style MPC) or FROST migration
-	// — both are research-level protocol changes deferred beyond this P2 fix.
-	//
-	// Operators SHOULD also call SetRoleAssignment(DeriveRoleAssignment(...))
-	// to enforce per-session role rotation; this raises the collusion cost
-	// from "1 fixed H-aggregator forever" to "many rotating H-aggregators
-	// over time". When role separation is not enforced, this warning fires
-	// so operators are aware the H-aggregator role is a single-point trust.
+	// Pairwise masks cancel in aggregation by design, so they protect the
+	// transport path only; the H-aggregator still observes the aggregate
+	// c·(t0-s2). Keep distributed signing disabled until distributed hint
+	// generation removes that exposure.
 	if !s.roleSeparationEnforced {
-		log.Printf("WARNING (TSS-): DH masking enabled on session but role separation is NOT enforced. " +
-			"DH masks cancel in aggregation by design (protect transport only, NOT the H-aggregator). " +
-			"The H-aggregator still observes aggregated c·(t0-s2) and can theoretically recover s1. " +
+		log.Printf("WARNING (TSS-): pairwise masking enabled on session but role separation is NOT enforced. " +
+			"Masks cancel in aggregation (protect transport only, NOT the H-aggregator). " +
 			"Call SetRoleAssignment(DeriveRoleAssignment(sessionID, participants)) to enable per-session " +
-			"role rotation and raise the collusion cost. Full closure requires distributed hint generation " +
-			"(SPDZ-style MPC) or FROST migration — deferred beyond P2 scope.")
+			"role rotation. Full closure requires distributed hint generation (SPDZ-style MPC) or FROST migration.")
 	}
 	return nil
 }
 
-// ClearDHKeys clears the DH private key and public keys from the session.
-// This SHOULD be called after the signing session completes to minimize
-// the window of DH private key exposure in memory.
-//
-// TSS-FIX: Previously this method only nil-ed the *ecdh.PrivateKey
-// reference, leaving the underlying secret bytes in heap memory until GC
-// collected them (potentially never, under low pressure). Now we explicitly
-// zeroize the unexported privateKey byte slice via reflection + unsafe, mirroring
-// the crypto/kyber.go zeroStructFields pattern. This reduces the window for
-// memory-dump attacks to recover X25519 DH private keys.
+// DHMaskCiphertexts returns a copy of the Kyber768 pairwise ciphertexts
+// generated/exchanged for this session, keyed by DHMaskPairKey(lo, hi).
+// Callers transport these ciphertexts to the higher-ID participant before its
+// round-2 reveal.
+func (s *QTDSession) DHMaskCiphertexts() map[string][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string][]byte, len(s.dhExchange))
+	for k, v := range s.dhExchange {
+		out[k] = append([]byte(nil), v...)
+	}
+	return out
+}
+
+// ClearDHKeys destroys the Kyber768 private key and clears public keys and
+// pairwise ciphertext buffers from the session.
 func (s *QTDSession) ClearDHKeys() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	zeroizeECDHPrivateKey(s.dhPrivateKey)
-	s.dhPrivateKey = nil
+	if s.dhPrivateKey != nil {
+		_ = s.dhPrivateKey.Destroy()
+		s.dhPrivateKey = nil
+	}
 	for pid := range s.dhPublicKeys {
 		for i := range s.dhPublicKeys[pid] {
 			s.dhPublicKeys[pid][i] = 0
 		}
 		delete(s.dhPublicKeys, pid)
 	}
+	for k := range s.dhExchange {
+		for i := range s.dhExchange[k] {
+			s.dhExchange[k][i] = 0
+		}
+		delete(s.dhExchange, k)
+	}
 	s.dhMaskEnabled = false
 }
 
-// zeroizeECDHPrivateKey overwrites the unexported byte-slice fields of an
-// crypto/ecdh.PrivateKey in place using reflection + unsafe.Pointer.
-//
-// We cannot rely on (*ecdh.PrivateKey).Bytes() because the Go stdlib docs
-// describe it as returning a copy; whether the underlying slice is aliased
-// is implementation-defined and varies across Go versions. To guarantee
-// in-place zeroization of the secret scalar, we walk the struct fields and
-// overwrite any unexported []byte field. Pattern mirrors crypto/kyber.go
-// zeroStructFields but specialized to the flat ecdh.PrivateKey layout.
-//
-// Safe behaviors:
-//   - nil input is a no-op
-//   - panics from reflect/unsafe (e.g., struct layout change across Go
-//     versions) are recovered and logged; the caller's nil-ing of the
-//     reference remains as fallback
-func zeroizeECDHPrivateKey(k *ecdh.PrivateKey) {
-	if k == nil {
-		return
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("[SECURITY] zeroizeECDHPrivateKey: reflection failed (Go stdlib layout change?): %v", r)
-		}
-	}()
-	v := reflect.ValueOf(k).Elem()
-	for i := 0; i < v.NumField(); i++ {
-		field := v.Field(i)
-		if field.Kind() != reflect.Slice || field.Type().Elem().Kind() != reflect.Uint8 {
-			continue
-		}
-		if field.Len() == 0 {
-			continue
-		}
-		// field.Pointer() returns uintptr of the underlying array.
-		// Convert to unsafe.Pointer then to *byte and use unsafe.Slice to
-		// obtain a []byte view of the secret bytes for in-place overwrite.
-		ptr := unsafe.Pointer(field.Pointer())
-		slice := unsafe.Slice((*byte)(ptr), field.Len())
-		for i := range slice {
-			slice[i] = 0
-		}
-	}
-	runtime.KeepAlive(k)
-}
-
-// DHMaskEnabled reports whether DH-based pairwise masking is active.
+// DHMaskEnabled reports whether Kyber768 KEM pairwise masking is active.
 func (s *QTDSession) DHMaskEnabled() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -671,6 +638,9 @@ func (s *QTDSession) Round2Reveal(participantID int) (*Round2Reveal, error) {
 	if !s.round1Complete {
 		return nil, ErrRoundNotComplete
 	}
+	if s.round2Revealed[participantID] {
+		return nil, fmt.Errorf("qtd: round2 already revealed for participant %d", participantID)
+	}
 
 	// Retrieve stored y_i
 	yBytes, ok := s.wShares[participantID]
@@ -808,7 +778,7 @@ func (s *QTDSession) Round2Reveal(participantID int) (*Round2Reveal, error) {
 	// obtains the correct Σ z0_i = c·(t0-s2) for hint computation.
 	// See qtd_dh_mask.go for the full security analysis.
 	if s.dhMaskEnabled && s.dhPrivateKey != nil && len(s.dhPublicKeys) > 0 {
-		netMask, err := ComputeParticipantMask(participantID, s.dhPrivateKey, s.dhPublicKeys, s.sessionID)
+		netMask, err := ComputeParticipantMask(participantID, s.dhPrivateKey, s.dhPublicKeys, s.sessionID, s.dhExchange)
 		if err != nil {
 			// Zero z0Share before returning on error
 			for i := range z0Share {
@@ -868,10 +838,49 @@ func (s *QTDSession) Round2Reveal(participantID int) (*Round2Reveal, error) {
 		Z0Share:       z0Bytes,
 		Nonce:         r1c.Nonce,
 	}
+	// GHSA-xwvp-f45j-9xvq (C-16): one-time consumption of y_i. Zero and
+	// remove the masking vector before returning so a second call cannot
+	// reuse y_i under a different challenge and linearly reveal s1_i.
+	s.round2Revealed[participantID] = true
+	// Retain an internal copy so manager-level callers can sanitize an already
+	// generated reveal without recomputing y_i under a fresh challenge.
+	cached := &Round2Reveal{
+		ParticipantID: reveal.ParticipantID,
+		WShare:        append([]byte(nil), reveal.WShare...),
+		ZShare:        append([]byte(nil), reveal.ZShare...),
+		Z0Share:       append([]byte(nil), reveal.Z0Share...),
+		Nonce:         append([]byte(nil), reveal.Nonce...),
+	}
+	s.revealedData[participantID] = cached
+	SecurelyZeroMemory(yBytes)
+	delete(s.wShares, participantID)
+	for i := range y {
+		y[i].Zero()
+	}
+
 	// R47-QP-02 NOTE: Z0Share is now owned by the reveal struct.
 	// Callers SHOULD zero it after sending to the aggregator using
 	// qtd.ZeroRevealSecrets(reveal) once the reveal is no longer needed.
 	return reveal, nil
+}
+
+// Round2RevealForParticipant returns a defensive copy of a reveal already
+// produced for participantID in this session, without invoking Round2Reveal
+// again (which would consume the one-time masking vector).
+func (s *QTDSession) Round2RevealForParticipant(participantID int) (*Round2Reveal, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rev, ok := s.revealedData[participantID]
+	if !ok || rev == nil {
+		return nil, false
+	}
+	return &Round2Reveal{
+		ParticipantID: rev.ParticipantID,
+		WShare:        append([]byte(nil), rev.WShare...),
+		ZShare:        append([]byte(nil), rev.ZShare...),
+		Z0Share:       append([]byte(nil), rev.Z0Share...),
+		Nonce:         append([]byte(nil), rev.Nonce...),
+	}, true
 }
 
 // computeZ0Contribution computes the combined z0 contribution:
@@ -1592,6 +1601,15 @@ func (s *QTDSession) Cleanup() {
 	for k, v := range s.zShares {
 		SecurelyZeroMemory(v)
 		delete(s.zShares, k)
+	}
+	for k, r := range s.revealedData {
+		if r != nil {
+			SecurelyZeroMemory(r.WShare)
+			SecurelyZeroMemory(r.ZShare)
+			SecurelyZeroMemory(r.Z0Share)
+			SecurelyZeroMemory(r.Nonce)
+		}
+		delete(s.revealedData, k)
 	}
 	// L5-014 FIX: Also zero sensitive byte slices in round1Commitments
 	// and round2Reveals. Z0Share contains the combined z0 contribution

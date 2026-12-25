@@ -254,6 +254,16 @@ func (ds *DistributedSigner) SubmitRound1Commitment(sessionID [32]byte, commitme
 	if commitment.ParticipantID < 1 {
 		return fmt.Errorf("invalid participant ID: %d", commitment.ParticipantID)
 	}
+	isParticipant := false
+	for _, pid := range session.ParticipantIDs {
+		if pid == commitment.ParticipantID {
+			isParticipant = true
+			break
+		}
+	}
+	if !isParticipant {
+		return fmt.Errorf("participant %d is not in session", commitment.ParticipantID)
+	}
 	if _, exists := session.round1Commitments[commitment.ParticipantID]; exists {
 		return fmt.Errorf("duplicate round1 commitment for participant %d", commitment.ParticipantID)
 	}
@@ -695,7 +705,9 @@ func (ds *DistributedSigner) CleanSession(sessionID [32]byte) {
 
 	session, ok := ds.sessions[sessionID]
 	if ok {
+		session.mu.Lock()
 		zeroSessionSecrets(session)
+		session.mu.Unlock()
 	}
 	delete(ds.sessions, sessionID)
 }
@@ -768,10 +780,13 @@ func (ds *DistributedSigner) CleanExpiredSessions() {
 	defer ds.mu.Unlock()
 
 	for id, session := range ds.sessions {
-		if time.Now().After(session.deadline) {
+		session.mu.Lock()
+		expired := time.Now().After(session.deadline)
+		if expired {
 			zeroSessionSecrets(session)
 			delete(ds.sessions, id)
 		}
+		session.mu.Unlock()
 	}
 }
 

@@ -328,8 +328,9 @@ contract QuantaureumBridge is IBridgeEvents {
         uint256 amount,
         address ethAddress,
         uint64 deadline
-    ) external whenNotPaused {
+    ) external whenNotPaused reentrancyGuard {
         require(token != address(0), "Bridge: zero token");
+        require(registeredTokens[token], "Bridge: unregistered token");
         require(amount > 0, "Bridge: zero amount");
         require(ethAddress != address(0), "Bridge: zero eth address");
         require(block.timestamp <= deadline, "Bridge: deadline passed");
@@ -359,6 +360,7 @@ contract QuantaureumBridge is IBridgeEvents {
 
         address wethToken = wrappedETHToken;
         require(wethToken != address(0), "Bridge: ETH token not set");
+        require(registeredTokens[wethToken], "Bridge: wrapped ETH token not registered");
 
         IWrappedToken(wethToken).burn(msg.sender, amount);
 

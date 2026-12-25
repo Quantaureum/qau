@@ -12,14 +12,8 @@
 //	testnet/keys/validatorN.pub      - hex public key
 //	testnet/keys/validatorN.address  - 0x-prefixed hex address
 //
-// Desktop backup (per project rule "testnet validator keys must be backed
-// up locally e.g. %USERPROFILE%\Desktop\key\testnet-validator-N.*"):
-//
-//	%USERPROFILE%\Desktop\key\testnet-validator-N.key
-//	%USERPROFILE%\Desktop\key\testnet-validator-N.pub
-//	%USERPROFILE%\Desktop\key\testnet-validator-N.address
-//
-// Private key bytes are NEVER printed to stdout (only address + path).
+// Raw keys stay in the local testnet/keys directory with 0600 permissions;
+// they are never copied to the user's Desktop and never printed to stdout.
 package main
 
 import (
@@ -27,7 +21,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/types"
@@ -35,46 +28,12 @@ import (
 
 const numValidators = 3
 
-// desktopKeyDir returns the platform-specific desktop backup path for
-// testnet validator keys. Per project rule, testnet keys must be backed
-// up locally (example: %USERPROFILE%\Desktop\key\testnet-validator-1.*).
-func desktopKeyDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve user home dir: %w", err)
-	}
-	var desktop string
-	switch runtime.GOOS {
-	case "windows":
-		desktop = filepath.Join(home, "Desktop")
-	case "darwin", "linux":
-		desktop = filepath.Join(home, "Desktop")
-		// Fallback: some Linux setups use XDG_DESKTOP_DIR or no Desktop dir.
-		if _, err := os.Stat(desktop); os.IsNotExist(err) {
-			desktop = filepath.Join(home, "Documents")
-		}
-	default:
-		desktop = filepath.Join(home, "Desktop")
-	}
-	return filepath.Join(desktop, "key"), nil
-}
-
 func main() {
 	keysDir := "./testnet/keys"
 
 	if err := os.MkdirAll(keysDir, 0700); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to create keys directory: %v\n", err)
 		os.Exit(1)
-	}
-
-	backupDir, backupErr := desktopKeyDir()
-	if backupErr != nil {
-		fmt.Fprintf(os.Stderr, "WARN: could not resolve desktop backup dir: %v (skipping backup)\n", backupErr)
-	} else {
-		if err := os.MkdirAll(backupDir, 0700); err != nil {
-			fmt.Fprintf(os.Stderr, "WARN: could not create desktop backup dir %s: %v (skipping backup)\n", backupDir, err)
-			backupDir = ""
-		}
 	}
 
 	fmt.Println("=====================================================")
@@ -137,20 +96,6 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("  Address:                     %s\n", addrHex)
-
-		// Desktop backup per project rule.
-		if backupDir != "" {
-			backupKey := filepath.Join(backupDir, fmt.Sprintf("testnet-validator-%d.key", i))
-			backupPub := filepath.Join(backupDir, fmt.Sprintf("testnet-validator-%d.pub", i))
-			backupAddr := filepath.Join(backupDir, fmt.Sprintf("testnet-validator-%d.address", i))
-			if err := os.WriteFile(backupKey, []byte(keyFileContent), 0600); err != nil {
-				fmt.Fprintf(os.Stderr, "  WARN: failed to back up key to %s: %v\n", backupKey, err)
-			} else {
-				fmt.Printf("  Backup key:                  %s\n", backupKey)
-			}
-			_ = os.WriteFile(backupPub, []byte(pubHex), 0600)
-			_ = os.WriteFile(backupAddr, []byte(addrHex+"\n"), 0600)
-		}
 
 		// Zeroize private key hex from memory.
 		privBytes := []byte(privHex)

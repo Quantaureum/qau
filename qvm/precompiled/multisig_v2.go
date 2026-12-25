@@ -38,6 +38,7 @@ import (
 
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/types"
+	"golang.org/x/crypto/sha3"
 )
 
 // MultisigV2 contract address is 0x67 — one above the legacy 0x66 so the
@@ -62,6 +63,12 @@ const (
 	MultisigV2GasCreate   = 60000
 	MultisigV2GasApprove  = 80000
 	MultisigV2GasExecute  = 100000
+
+	// GHSA-xwvp-f45j-9xvq (H-11): MultisigV2 performs permanent storage
+	// writes and a full Dilithium3 verification. Price both instead of a flat
+	// underpriced tariff.
+	multisigV2StorageWriteGas = 20000
+	multisigV2VerifyGas       = 80000
 )
 
 // MultisigV2Precompiled is the V2 0x67 contract. It implements
@@ -102,13 +109,33 @@ func (c *MultisigV2Precompiled) RequiredGas(input []byte) uint64 {
 	}
 	switch input[0] {
 	case MultisigV2FuncRegisterWallet:
-		return MultisigV2GasRegister
+		// Writes registration flag + threshold + count + one slot per signer.
+		signers := uint64(0)
+		if len(input) >= 9 {
+			n := binary.BigEndian.Uint32(input[5:9])
+			if n > uint32(types.MaxMultisigV2Signers) {
+				n = uint32(types.MaxMultisigV2Signers)
+			}
+			signers = uint64(n)
+		}
+		return uint64(MultisigV2GasRegister) + (signers+3)*multisigV2StorageWriteGas
 	case MultisigV2FuncCreateProposal:
-		return MultisigV2GasCreate
+		// Ten fixed metadata writes plus one 32-byte slot per callData chunk.
+		chunks := uint64(0)
+		if len(input) >= 93 {
+			dataLen := binary.BigEndian.Uint32(input[89:93])
+			if dataLen > 32*1024 {
+				dataLen = 32 * 1024
+			}
+			chunks = (uint64(dataLen) + 31) / 32
+		}
+		return uint64(MultisigV2GasCreate) + (10+chunks)*multisigV2StorageWriteGas
 	case MultisigV2FuncApproveProposal:
-		return MultisigV2GasApprove
+		// Bitmap + status writes plus a full Dilithium3 verification.
+		return uint64(MultisigV2GasApprove) + 2*multisigV2StorageWriteGas + multisigV2VerifyGas
 	case MultisigV2FuncExecuteProposal:
-		return MultisigV2GasExecute
+		// One status write (external call gas is charged by the caller frame).
+		return uint64(MultisigV2GasExecute) + multisigV2StorageWriteGas
 	default:
 		return MultisigV2GasQuery
 	}
@@ -130,10 +157,11 @@ func (c *MultisigV2Precompiled) Run(input []byte) ([]byte, error) {
 func (c *MultisigV2Precompiled) RunWithContextV2(ctx PrecompileContext, stateDB MultisigStateDB, input []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Audit 2026-12-15: defense in depth — never mutate state under a
-	// STATICCALL context even if a caller bypasses the registry guard.
-	if ctx.CallKind == CallKindStaticCall {
-		return nil, errors.New("multisig v2: stateful precompile forbidden in static call")
+	// GHSA-xwvp-f45j-9xvq (H-11): only direct CALL is allowed. STATICCALL is
+	// read-only and DELEGATECALL/CALLCODE can impersonate the caller because
+	// the context Caller value reflects the wrong execution frame.
+	if ctx.CallKind != CallKindCall {
+		return nil, fmt.Errorf("multisig v2: only direct CALL is supported (got call kind %d)", ctx.CallKind)
 	}
 	c.stateDB = stateDB
 	c.ctx = ctx
@@ -218,44 +246,48 @@ func (c *MultisigV2Precompiled) registerWalletV2(input []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	// Persist the wallet configuration so create/approve/execute (added in
-	// the next batch) can look it up. The SetState encoding matches the
-	// legacy multisig convention so a future migration path can read
-	// legacy wallets too; for V2 the slot key is the derived address.
-	//
-	// Wallet record encoding (R38-P0-01 V2):
-	//   slot 0: threshold (uint32, big-endian, left-padded to 32 bytes)
-	//   slot 1: signerCount (uint32, big-endian, left-padded to 32 bytes)
-	//   slot 2..2+signerCount: one slot per signer address (right-padded)
-	// Existence is encoded by slot 0 being non-zero; an unregistered
-	// wallet has zero across all slots.
+	// GHSA-xwvp-f45j-9xvq (C-06): never overwrite storage of a contract that
+	// happens to sit at the derived wallet address.
+	if reader, ok := c.stateDB.(walletCodeReader); ok {
+		if len(reader.GetCode(walletAddr)) > 0 {
+			return nil, errors.New("multisig v2: derived wallet address contains contract code")
+		}
+	}
+
+	// Persist all wallet metadata under the 0x67 precompile's own storage
+	// using domain-separated Keccak-256 keys. Never read or write raw slots
+	// 0..N of the arbitrary wallet address.
 	var slot0 [32]byte
 	binary.BigEndian.PutUint32(slot0[28:32], threshold)
 	var slot1 [32]byte
 	binary.BigEndian.PutUint32(slot1[28:32], signerCount)
+	thresholdKey := v2WalletSlotKey(walletAddr, 0)
+	countKey := v2WalletSlotKey(walletAddr, 1)
+	regKey := v2WalletRegisteredKey(walletAddr)
+	var regFlag types.Hash
+	regFlag[31] = 1
 
-	// Idempotency: re-registering the exact same configuration is a
-	// no-op success (threshold+signerCount+signers unchanged). This lets
-	// a caller retry safely without bricking a half-written record.
-	existingThreshold := c.stateDB.GetState(walletAddr, stateKey(0))
-	existingSignerCount := c.stateDB.GetState(walletAddr, stateKey(1))
-	if existingThreshold != (types.Hash{}) || existingSignerCount != (types.Hash{}) {
-		// Already registered: only accept if it is the same threshold and
-		// signerCount. A stricter equality (signer-by-signer) is done by
-		// the create/approve/execute batch — here we just refuse to
-		// overwrite silently.
+	// Explicit registration flag + idempotency check.
+	existingRegistered := c.stateDB.GetState(c.contract, regKey)
+	existingThreshold := c.stateDB.GetState(c.contract, thresholdKey)
+	existingSignerCount := c.stateDB.GetState(c.contract, countKey)
+	if existingRegistered != (types.Hash{}) {
 		if existingThreshold != types.Hash(slot0) || existingSignerCount != types.Hash(slot1) {
 			return nil, errors.New("multisig v2: wallet already registered with different config")
 		}
 		return walletAddr[:], nil
 	}
+	if existingThreshold != (types.Hash{}) || existingSignerCount != (types.Hash{}) {
+		return nil, errors.New("multisig v2: wallet storage exists without registration flag")
+	}
 
-	c.stateDB.SetState(walletAddr, stateKey(0), types.Hash(slot0))
-	c.stateDB.SetState(walletAddr, stateKey(1), types.Hash(slot1))
+	c.stateDB.SetState(c.contract, regKey, regFlag)
+	c.stateDB.SetState(c.contract, thresholdKey, types.Hash(slot0))
+	c.stateDB.SetState(c.contract, countKey, types.Hash(slot1))
 	for i, s := range signers {
 		var slot [32]byte
 		copy(slot[12:32], s[:])
-		c.stateDB.SetState(walletAddr, stateKey(uint64(2+i)), types.Hash(slot))
+		c.stateDB.SetState(c.contract, v2WalletSlotKey(walletAddr, uint64(2+i)), types.Hash(slot))
 	}
 
 	return walletAddr[:], nil
@@ -268,6 +300,37 @@ func stateKey(slot uint64) types.Hash {
 	var k types.Hash
 	binary.BigEndian.PutUint64(k[24:32], slot)
 	return k
+}
+
+// v2WalletSlotKey derives a domain-separated storage key under the 0x67
+// precompile's own storage for a registered V2 wallet slot. Wallet metadata
+// must never live in raw slots of the wallet address itself: that would let
+// arbitrary contracts with matching slot layouts be treated as V2 wallets and
+// let registration overwrite unrelated contract storage.
+func v2WalletSlotKey(wallet types.Address, slot uint64) types.Hash {
+	h := sha3.NewLegacyKeccak256()
+	h.Write([]byte("ms:v2wallet:"))
+	h.Write(wallet[:])
+	var slotBuf [8]byte
+	binary.BigEndian.PutUint64(slotBuf[:], slot)
+	h.Write(slotBuf[:])
+	var out types.Hash
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func v2WalletRegisteredKey(wallet types.Address) types.Hash {
+	h := sha3.NewLegacyKeccak256()
+	h.Write([]byte("ms:v2wallet:registered:"))
+	h.Write(wallet[:])
+	var out types.Hash
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// reader for optional contract-code protection at the derived wallet address.
+type walletCodeReader interface {
+	GetCode(types.Address) []byte
 }
 
 // v2ProposalNonceSlot holds the global per-precompile nonce counter so each
@@ -345,18 +408,22 @@ func (c *MultisigV2Precompiled) createProposalV2(input []byte) ([]byte, error) {
 		callData = input[92 : 92+int(dataLen)]
 	}
 
-	// Wallet must be registered: slot 0 holds threshold, slot 1 holds
-	// signerCount, slots 2..2+signerCount hold the sorted signers.
-	slot0 := c.stateDB.GetState(walletAddr, stateKey(0))
-	slot1 := c.stateDB.GetState(walletAddr, stateKey(1))
+	// Wallet must be explicitly registered under the 0x67 precompile's own
+	// domain-separated storage (never raw wallet-address slots).
 	var emptyHash types.Hash
-	if slot0 == emptyHash || slot1 == emptyHash {
+	regVal := c.stateDB.GetState(c.contract, v2WalletRegisteredKey(walletAddr))
+	if regVal == emptyHash || regVal[31] != 1 {
 		return nil, errors.New("multisig v2: wallet not registered")
+	}
+	slot0 := c.stateDB.GetState(c.contract, v2WalletSlotKey(walletAddr, 0))
+	slot1 := c.stateDB.GetState(c.contract, v2WalletSlotKey(walletAddr, 1))
+	if slot0 == emptyHash || slot1 == emptyHash {
+		return nil, errors.New("multisig v2: wallet registration incomplete")
 	}
 	threshold := binary.BigEndian.Uint32(slot0[28:32])
 	signerCount := binary.BigEndian.Uint32(slot1[28:32])
-	if signerCount == 0 || signerCount > uint32(types.MaxMultisigV2Signers) {
-		return nil, fmt.Errorf("multisig v2: invalid stored signerCount %d", signerCount)
+	if threshold == 0 || signerCount == 0 || threshold > signerCount || signerCount > uint32(types.MaxMultisigV2Signers) {
+		return nil, fmt.Errorf("multisig v2: invalid stored wallet config threshold=%d signerCount=%d", threshold, signerCount)
 	}
 
 	// Authenticated caller must be one of the wallet's signers. The caller
@@ -368,7 +435,7 @@ func (c *MultisigV2Precompiled) createProposalV2(input []byte) ([]byte, error) {
 	}
 	isSigner := false
 	for i := uint32(0); i < signerCount; i++ {
-		sVal := c.stateDB.GetState(walletAddr, stateKey(uint64(2+i)))
+		sVal := c.stateDB.GetState(c.contract, v2WalletSlotKey(walletAddr, uint64(2+i)))
 		var sAddr types.Address
 		copy(sAddr[:], sVal[12:32])
 		if sAddr == caller {
@@ -589,8 +656,11 @@ func (c *MultisigV2Precompiled) approveProposalV2(input []byte) ([]byte, error) 
 	scKey := v2ProposalKey("ms:v2psignercount:", proposalHash)
 	scVal := c.stateDB.GetState(c.contract, scKey)
 	signerCount := binary.BigEndian.Uint32(scVal[28:32])
-	if signerCount == 0 || signerCount > uint32(types.MaxMultisigV2Signers) {
-		return nil, fmt.Errorf("multisig v2: invalid stored signerCount %d", signerCount)
+	if threshold == 0 || signerCount == 0 || threshold > signerCount || signerCount > uint32(types.MaxMultisigV2Signers) {
+		return nil, fmt.Errorf("multisig v2: invalid stored wallet config threshold=%d signerCount=%d", threshold, signerCount)
+	}
+	if regVal := c.stateDB.GetState(c.contract, v2WalletRegisteredKey(walletAddr)); regVal == emptyHash || regVal[31] != 1 {
+		return nil, errors.New("multisig v2: approveProposal: wallet not registered")
 	}
 
 	// Verify the Dilithium3 signature IN the precompile. The signed message
@@ -614,7 +684,7 @@ func (c *MultisigV2Precompiled) approveProposalV2(input []byte) ([]byte, error) 
 	}
 	signerIndex := -1
 	for i := uint32(0); i < signerCount; i++ {
-		sVal := c.stateDB.GetState(walletAddr, stateKey(uint64(2+i)))
+		sVal := c.stateDB.GetState(c.contract, v2WalletSlotKey(walletAddr, uint64(2+i)))
 		var sAddr types.Address
 		copy(sAddr[:], sVal[12:32])
 		if sAddr == signerAddr {
@@ -723,6 +793,11 @@ func (c *MultisigV2Precompiled) executeProposalV2(input []byte) ([]byte, error) 
 	walletKey := v2ProposalKey("ms:v2pwallet:", proposalHash)
 	walletSlotVal := c.stateDB.GetState(c.contract, walletKey)
 	walletAddr := types.BytesToAddress(walletSlotVal[12:32])
+	// GHSA-xwvp-f45j-9xvq (C-06): only explicitly registered wallets may ever
+	// have value moved out; refuse stale/unregistered proposal targets.
+	if regVal := c.stateDB.GetState(c.contract, v2WalletRegisteredKey(walletAddr)); regVal == emptyHash || regVal[31] != 1 {
+		return nil, errors.New("multisig v2: executeProposal: wallet not registered")
+	}
 	destKey := v2ProposalKey("ms:v2pdest:", proposalHash)
 	destSlotVal := c.stateDB.GetState(c.contract, destKey)
 	toAddr := types.BytesToAddress(destSlotVal[12:32])

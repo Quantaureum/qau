@@ -181,11 +181,12 @@ func TestR38P1_11_Deep_BurnSignedMessageDeterministic(t *testing.T) {
 		t.Fatal("burnSignedMessage is non-deterministic for identical inputs — signature verification would be a coin flip on-chain")
 	}
 
-	// Sensitive to txHash change
+	// Independent of txHash: the signature is embedded in the burn calldata,
+	// so covering the transaction hash would be a circular dependency.
 	reqOtherTxHash := *req
 	reqOtherTxHash.TxHash = "0xdeadbeef"
-	if string(burnSignedMessage("0xdeadbeef", &reqOtherTxHash)) == string(h1) {
-		t.Fatal("burnSignedMessage produced identical digest for different txHash — signature verification can be bypassed by txHash substitution")
+	if string(burnSignedMessage("0xdeadbeef", &reqOtherTxHash)) != string(h1) {
+		t.Fatal("burnSignedMessage depends on txHash — circular signing dependency")
 	}
 
 	// Sensitive to validatorAddr change
@@ -200,6 +201,20 @@ func TestR38P1_11_Deep_BurnSignedMessageDeterministic(t *testing.T) {
 	reqOtherEpoch.FundingEpoch = 43
 	if string(burnSignedMessage(txHash, &reqOtherEpoch)) == string(h1) {
 		t.Fatal("burnSignedMessage produced identical digest for different fundingEpoch — burn-intent can be replayed across epochs without detection")
+	}
+
+	// Sensitive to beneficiary change
+	reqOtherBeneficiary := *req
+	reqOtherBeneficiary.Beneficiary = types.Address{0xDD}
+	if string(burnSignedMessage(txHash, &reqOtherBeneficiary)) == string(h1) {
+		t.Fatal("burnSignedMessage produced identical digest for different beneficiary — burn-intent can be redirected without breaking the signature")
+	}
+
+	// Sensitive to chain ID change
+	reqOtherChain := *req
+	reqOtherChain.ChainID = "quantaureum-testnet"
+	if string(burnSignedMessage(txHash, &reqOtherChain)) == string(h1) {
+		t.Fatal("burnSignedMessage produced identical digest for different chain — burn-intent can be replayed across chains")
 	}
 
 	// Sensitive to amount change

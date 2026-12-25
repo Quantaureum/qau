@@ -34,7 +34,8 @@ type Environment struct {
 	pc         uint64          // Program counter
 	jumpDests  map[uint64]bool // Valid jump destinations
 	logs       []*Log          // Emitted logs
-	returnData []byte          // Return data from last call
+	returnData []byte          // Return data from last sub-call (RETURNDATASIZE/COPY)
+	output     []byte          // This frame's RETURN/REVERT output (nil for STOP/fallthrough)
 
 	// Execution state
 	stopped  bool
@@ -289,12 +290,24 @@ func (env *Environment) AddLog(log *Log) {
 	env.logs = append(env.logs, log)
 }
 
+// SetReturnData sets the current frame's RETURN/REVERT output.
 func (env *Environment) SetReturnData(data []byte) {
-	env.returnData = data
+	env.output = data
 }
 
+// ReturnData returns the current frame's RETURN/REVERT output.
 func (env *Environment) ReturnData() []byte {
+	return env.output
+}
+
+// LastReturnData returns the last sub-call's return buffer.
+func (env *Environment) LastReturnData() []byte {
 	return env.returnData
+}
+
+// SetLastReturnData updates the last sub-call's return buffer.
+func (env *Environment) SetLastReturnData(data []byte) {
+	env.returnData = data
 }
 
 func (env *Environment) SetReverted(v bool) {
@@ -576,7 +589,7 @@ func (i *Interpreter) run(env *Environment) (result *ExecutionResult) {
 			}
 		}
 		result = &ExecutionResult{
-			ReturnData:   env.returnData,
+			ReturnData:   env.output,
 			GasUsed:      gross - refund,
 			GasUsedGross: gross,
 			GasRefund:    refund,
@@ -587,7 +600,7 @@ func (i *Interpreter) run(env *Environment) (result *ExecutionResult) {
 		return result
 	}
 	result = &ExecutionResult{
-		ReturnData: env.returnData,
+		ReturnData: env.output,
 		// R30-QVFIX: Use FinalUsed() to report net gas after EIP-3529 refunds.
 		// FinalUsed() returns g.used - actualRefund where actualRefund = min(g.refund, g.used/5).
 		GasUsed:   env.gas.FinalUsed(),

@@ -2696,6 +2696,10 @@ func (n *Node) initConsensus() error {
 	// (wired below in wireTSSVerifier), so only anchor-checked keys are
 	// reachable by the branch.
 	n.blockValidator.SetTSSV1ProposalActivationEpoch(n.config.TSSV1ProposalActivationEpoch)
+	// GHSA-xwvp-f45j-9xvq (C-01): arm strict slot monotonicity at the
+	// configured height (default 0 preserves historical replay).
+	n.blockValidator.SetSlotMonotonicityActivationHeight(n.config.SlotMonotonicityActivationHeight)
+	n.blockValidator.SetPermanentSlashActivationHeight(n.config.PermanentSlashActivationHeight)
 
 	n.blockValidator.SetValidatorLookup(&epochValidatorKeyLookup{node: n})
 	n.blockValidator.SetKeyVersionValidator(&defaultKeyVersionValidator{})
@@ -4521,6 +4525,8 @@ func (n *Node) initSyncer() error {
 	// GHSA-qxc5-mcj7-wpwv: sync/validation uses the same QVM SSTORE refund
 	// activation height as block production.
 	n.syncer.SetQVMRefundFixActivationHeight(n.config.QVMRefundFixActivationHeight)
+	n.syncer.SetChainIDActivationHeight(n.config.ChainIDActivationHeight)
+	n.syncer.SetPermanentSlashActivationHeight(n.config.PermanentSlashActivationHeight)
 	// TSS: Set validator address for auto-discovery (peers auto-register Address→PeerID mapping)
 	if n.blockProducer != nil {
 		n.syncer.SetValidatorAddress(n.blockProducer.ValidatorAddr())
@@ -6175,16 +6181,9 @@ func (n *Node) replayBlocksToRestoreState() error {
 	// GHSA-qxc5-mcj7-wpwv: replay applies the same QVM SSTORE refund
 	// activation height as live execution.
 	executor.SetQVMRefundFixActivationHeight(n.config.QVMRefundFixActivationHeight)
-	// R123-GHSA-m3h2: replay applies the same permanently-slashed withdraw gate
-	// as live execution, rebuilt from the persisted slashing records.
-	var replayPermanentSlashed map[types.Address]uint64
-	if n.blockStore != nil {
-		replayPermanentSlashed = loadPersistedPermanentSlashHeights(n.blockStore.GetDB())
-	}
-	executor.SetUnstakeLedgerPermanentSlashLookup(func(addr types.Address, height uint64) bool {
-		slashHeight, ok := replayPermanentSlashed[addr]
-		return ok && height >= slashHeight
-	})
+	// GHSA-xwvp C-03: replay uses the consensus StateDB permanent-slash marker
+	// applied per block from header evidence; no node-local slashing-record
+	// lookup is installed.
 	stateAdapter := &stateDBAdapter{stateDB: n.stateDB}
 
 	totalTxs := 0
@@ -6214,6 +6213,15 @@ func (n *Node) replayBlocksToRestoreState() error {
 		if height == latestHeight {
 			tipStateRoot = blk.Header.StateRoot
 			haveTip = true
+		}
+
+		// GHSA-xwvp C-03: apply block-header permanent-slash evidence before
+		// rewards and transactions, matching producer/sync ordering.
+		if len(blk.Header.PermanentSlashEvidence) > 0 {
+			lookup := validatorManagerPubKeyLookup(n.validatorManager)
+			if err := applyPermanentSlashEvidenceToState(blk.Header, n.stateDB, n.config.PermanentSlashActivationHeight, lookup); err != nil {
+				return fmt.Errorf("replay block %d: %w", height, err)
+			}
 		}
 
 		// R120-REPLAY-REWARDS (2026-10-20): epoch rewards MUST be applied
@@ -6273,6 +6281,7 @@ func (n *Node) replayBlocksToRestoreState() error {
 			// restored state can never match the canonical header root, which
 			// is precisely the M4 "rebuild keeps mismatching" shape.
 			BaseFee:     blk.Header.BaseFee,
+			ChainID:     executionChainID(n.config.ChainIDActivationHeight, height, n.chainID),
 			BlockHashes: blockHashes,
 		}
 
@@ -12249,6 +12258,17 @@ func (a *multisigRosterProviderAdapter) GetSignerRoster(addr types.Address) ([][
 		roster[i] = append([]byte(nil), s.PublicKey...)
 	}
 	return roster, nil
+}
+
+// GetSignerThreshold implements core.MultiSigThresholdProvider so the block
+// validator can reject transactions that claim a lower threshold than the
+// on-chain wallet configuration.
+func (a *multisigRosterProviderAdapter) GetSignerThreshold(addr types.Address) (int, error) {
+	wallet := a.store.GetWallet(addr)
+	if wallet == nil {
+		return 0, nil
+	}
+	return wallet.Threshold, nil
 }
 
 // forkRuleProviderAdapter wraps *upgrade.ForkManager and implements

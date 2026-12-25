@@ -279,6 +279,10 @@ type BridgeMessage struct {
 	// internal-lane messages (their authority is the lock state machine's
 	// pre-gates; see the design comment on submitInternalLifecycleMessage).
 	internalLifecycle bool
+	// adapterSubmitted is set by handleBridgeEvent after the source adapter
+	// signs and submits the event, preventing a duplicate SubmitMessage call
+	// from submitMessageWithLane (GHSA-xwvp C-13).
+	adapterSubmitted bool
 }
 
 // MessageType represents the type of bridge message
@@ -690,7 +694,7 @@ type ChainAdapter interface {
 	//      req.FundingEpoch == calldata.fundingEpoch,
 	//      req.Beneficiary == calldata.beneficiary
 	//   5. if req.Signature is non-empty, verify the signature over
-	//      (txHash || validatorAddr || fundingEpoch || amount) against
+	//      (domain || chainID || validatorAddr || fundingEpoch || beneficiary || amount) against
 	//      the validator's known Dilithium3 public key
 	//
 	// Adapters that cannot perform deep verification MUST return
@@ -714,10 +718,13 @@ type ChainAdapter interface {
 //     signer depending on adapter semantics
 //   - FundingEpoch: the epoch the burn claims to fund; matched against
 //     calldata
-//   - Signature: optional Dilithium3 signature over (txHash,
-//     validatorAddr, fundingEpoch, amount); adapters that do not support
-//     signature verification MUST leave this nil and continue with
-//     calldata-only checks
+//   - Signature: optional Dilithium3 signature over the transaction-
+//     independent burn intent (domain || chainID || validatorAddr ||
+//     fundingEpoch || beneficiary || amount). It must not cover TxHash:
+//     the signature lives inside the burn calldata, so committing to the
+//     transaction hash would be circular and un-signable. Adapters that do
+//     not support signature verification MUST leave this nil and continue
+//     with calldata-only checks
 //   - Beneficiary: L1 address that should receive the unwrapped asset;
 //     matched against the calldata beneficiary and (where applicable)
 //     receipt logs
@@ -733,6 +740,10 @@ type BurnVerificationRequest struct {
 	FundingEpoch  uint64
 	Signature     []byte
 	Beneficiary   types.Address
+	// GHSA-xwvp C-13 context bound to the originating asset lock.
+	LockID string
+	Token  types.Address
+	Owner  types.Address
 }
 
 // ErrBurnVerificationNotSupported is returned by ChainAdapter implementations
@@ -1884,17 +1895,32 @@ func (q *QuantumBridge) Start(ctx context.Context) error {
 	q.running = true
 	q.mu.Unlock()
 
-	// Start event watchers for each adapter
+	// Start event watchers for each adapter, supervised so a transient
+	// watcher error restarts the loop instead of permanently stranding events.
 	for _, adapter := range q.adapters {
 		go func(adapter ChainAdapter) {
-			if err := adapter.WatchEvents(q.ctx, q.handleBridgeEvent); err != nil {
-				// R66-BR-WS-1 [LOW] FIX: Log error to aid incident investigation.
-				// Previously the comment indicated intent to log but the body was empty.
-				// P3-3 (2026-07-15): structured log replaces log.Printf.
-				q.logger.Error("WatchEvents exited for chain", map[string]any{
-					"chain": string(adapter.ChainID()),
-					"error": err.Error(),
-				})
+			for {
+				err := adapter.WatchEvents(q.ctx, q.handleBridgeEvent)
+				if q.ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					q.logger.Error("WatchEvents exited for chain; restarting", map[string]any{
+						"chain": string(adapter.ChainID()),
+						"error": err.Error(),
+					})
+				} else {
+					// A nil return is a clean stop (used by test adapters);
+					// do not spin a hot restart loop.
+					return
+				}
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-q.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 		}(adapter)
 	}
@@ -2536,7 +2562,14 @@ func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMe
 		return fmt.Errorf("no adapter found for source chain: %s", msg.SourceChain)
 	}
 
-	_, err := adapter.SubmitMessage(ctx, msg)
+	var err error
+	if !msg.adapterSubmitted {
+		var adapterTxHash string
+		adapterTxHash, err = adapter.SubmitMessage(ctx, msg)
+		if err == nil && adapterTxHash != "" && msg.TxHash == "" {
+			msg.TxHash = adapterTxHash
+		}
+	}
 	if err != nil {
 		// BRIDGE-H01 FIX (R30, 2026-07-27): Roll back in-memory state on adapter
 		// failure so the same nonce can be retried. Without this, failed
@@ -3741,6 +3774,16 @@ func (m *BridgeMessage) deepCopy() *BridgeMessage {
 // the source chain adapter signs the message before submitting it to the bridge.
 // This ensures quantum signature verification is enforced for ALL message types.
 func (q *QuantumBridge) handleBridgeEvent(msg *BridgeMessage) error {
+	// Idempotent watcher retry: events parsed from logs are replayed after a
+	// transient callback failure. Once the message is stored (or finalized and
+	// evicted), re-signing it would trip adapter nonce/ID replay protection.
+	q.mu.RLock()
+	_, exists := q.messages[msg.ID]
+	_, finalized := q.finalizedIDs[msg.ID]
+	q.mu.RUnlock()
+	if exists || finalized {
+		return nil
+	}
 	if len(msg.QuantumSignature) == 0 {
 		adapter, exists := q.adapters[msg.SourceChain]
 		if !exists {
@@ -3749,6 +3792,9 @@ func (q *QuantumBridge) handleBridgeEvent(msg *BridgeMessage) error {
 		if _, err := adapter.SubmitMessage(q.ctx, msg); err != nil {
 			return fmt.Errorf("failed to sign bridge event message: %w", err)
 		}
+		// Mark as already submitted so submitMessageWithLane does not invoke
+		// adapter.SubmitMessage a second time for the same event.
+		msg.adapterSubmitted = true
 	}
 	return q.SubmitMessage(q.ctx, msg)
 }
@@ -4345,10 +4391,13 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 			// AUDIT (2026 security review) BRDG §7.1 FIX: Read both maps under q.mu.RLock()
 			// to prevent data race with concurrent writers.
 			q.mu.RLock()
-			_, justRetried := q.lastRetryTime[msg.ID]
+			lastRetry, justRetried := q.lastRetryTime[msg.ID]
 			attempts := q.retryAttempts[msg.ID]
 			q.mu.RUnlock()
-			if justRetried && attempts > 0 {
+			// GHSA-xwvp H-17: only defer retry during the computed backoff
+			// window; previously any message with attempts>0 was skipped forever
+			// because the map entry stayed present.
+			if attempts > 0 && (!justRetried || time.Since(lastRetry) < q.computeBackoff(attempts)) {
 				continue
 			}
 

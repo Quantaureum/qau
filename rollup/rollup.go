@@ -205,6 +205,11 @@ func (e *RollupEngine) SetWithdrawalProcessor(wp WithdrawalProcessor) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.withdrawalProcessor = wp
+	// Wire the L2 bridge to this engine's batch manager so atomic L1→L2
+	// deposit crediting can advance lastStateRoot/persist meta.
+	if l2, ok := wp.(*L2Bridge); ok {
+		l2.SetBatchManager(e.batchManager)
+	}
 }
 
 // SetMetrics injects Prometheus metrics for L2 monitoring. When set, the
@@ -581,14 +586,13 @@ func (e *RollupEngine) tryBuildAndSubmitBatch() {
 	prevRoot := batch.PrevStateRoot
 	txs := batch.Transactions
 
-	//  NOTE (P3): Batch verification. ProcessBatch re-executes every L2
-	// transaction in the batch against the pre-state root (prevRoot) and returns
-	// the resulting post-state root and gas used. If any transaction produces an
-	// invalid state transition, ProcessBatch returns an error and the batch is
-	// dropped (never submitted). The derived submitHash anchors the batch to its
-	// post-root so fraud proofs can challenge an incorrect root on the L1.
+	// Batch verification. Re-execute every L2 transaction against the
+	// pre-state root; a single invalid transaction is rolled back and dropped
+	// from the batch instead of poisoning the entire batch. The batch hash is
+	// recomputed over the surviving transactions so the L1 anchor, fraud-proof
+	// simulation, and withdrawal scanner all agree on exactly what executed.
 	processStart := time.Now()
-	postRoot, gasUsed, err := e.stateManager.ProcessBatch(batch.Index, prevRoot, txs)
+	postRoot, gasUsed, keptTxs, droppedTxs, err := e.stateManager.ProcessBatchSkippingInvalid(batch.Index, prevRoot, txs)
 	e.metrics.ObserveProcessDuration(time.Since(processStart))
 	if err != nil {
 		log.Printf("[rollup] ProcessBatch failed (index=%d, prevRoot=%x, txCount=%d): %v", batch.Index, prevRoot, len(txs), err)
@@ -599,6 +603,13 @@ func (e *RollupEngine) tryBuildAndSubmitBatch() {
 		e.mu.Unlock()
 		e.metrics.SetConsecutiveBatchFailures(cf)
 		return
+	}
+	if len(droppedTxs) > 0 {
+		log.Printf("[rollup] WARN batch %d dropped %d invalid transaction(s); keeping %d valid",
+			batch.Index, len(droppedTxs), len(keptTxs))
+		batch.Transactions = keptTxs
+		batch.TxCount = len(keptTxs)
+		batch.BatchHash = e.batchManager.computeBatchHash(batch)
 	}
 
 	batch.TotalGasUsed = gasUsed

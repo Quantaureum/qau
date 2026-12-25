@@ -250,7 +250,7 @@ func (s *Stream) Raw() ([]byte, error) {
 	// string with value < 0x80 is non-canonical (must be encoded as Byte
 	// kind). Rejecting here prevents signature malleability from two
 	// valid encodings of the same logical value.
-	if size == 1 && content[0] < 0x80 {
+	if kind == String && size == 1 && content[0] < 0x80 {
 		return nil, ErrCanonicalSize
 	}
 	return append(start, content...), nil
@@ -800,6 +800,11 @@ func (s *Stream) decodeByteArray(val reflect.Value) error {
 			return err
 		}
 		s.kind = -1 // rearm Kind
+		// Canonical rule: a 1-byte string with value < 0x80 must use the
+		// single-byte form, not an 0x81 length prefix (matches Bytes/Raw).
+		if size == 1 && b[0] < 0x80 {
+			return ErrCanonicalSize
+		}
 		// Safe: size is bounded by arrayLen which fits in int
 		if size > uint64(math.MaxInt) {
 			return fmt.Errorf("%w: size too large", ErrValueTooLarge)

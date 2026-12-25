@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 
+	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -578,9 +579,13 @@ func UnmarshalTransaction(data []byte) (*Transaction, error) {
 			if len(tx.PrivacyEncryptedAmounts) >= 64 {
 				return nil, fmt.Errorf("%w: too many privacy encrypted amounts (%d > max 64)", ErrMalformedMessage, len(tx.PrivacyEncryptedAmounts)+1)
 			}
-			// L12-021 FIX: Limit each encrypted amount to 68 bytes.
-			if len(data) > 68 {
-				return nil, fmt.Errorf("%w: privacy encrypted amount exceeds 68 bytes (got %d)", ErrMalformedMessage, len(data))
+			// GHSA-xwvp-f45j-9xvq (H-18): Kyber768 ciphertext is 1088 bytes
+			// plus AES-GCM nonce/tag and the amount payload; allow a bounded
+			// envelope instead of the old 68-byte cap that rejected all real
+			// confidential outputs.
+			const maxPrivacyEncryptedAmount = crypto.KyberCiphertextSize + 128
+			if len(data) > maxPrivacyEncryptedAmount {
+				return nil, fmt.Errorf("%w: privacy encrypted amount exceeds %d bytes (got %d)", ErrMalformedMessage, maxPrivacyEncryptedAmount, len(data))
 			}
 			tx.PrivacyEncryptedAmounts = append(tx.PrivacyEncryptedAmounts, data)
 

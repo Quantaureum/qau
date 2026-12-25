@@ -161,11 +161,12 @@ type StateReader interface {
 
 // ContractCallRequest represents a contract call request
 type ContractCallRequest struct {
-	From  types.Address
-	To    types.Address
-	Value *big.Int
-	Data  []byte
-	Gas   uint64
+	From    types.Address
+	To      types.Address
+	Value   *big.Int
+	Data    []byte
+	Gas     uint64
+	Context context.Context
 }
 
 // ContractCallResult represents the result of a contract call
@@ -1969,11 +1970,12 @@ func (api *API) EstimateGas(ctx context.Context, params json.RawMessage) (any, *
 	if api.contractCaller != nil {
 		const simulationGas uint64 = 50_000_000
 		req := &ContractCallRequest{
-			From:  from,
-			To:    to,
-			Value: value,
-			Data:  data,
-			Gas:   simulationGas,
+			From:    from,
+			To:      to,
+			Value:   value,
+			Data:    data,
+			Gas:     simulationGas,
+			Context: ctx,
 		}
 		result, callErr := api.contractCaller.Call(req)
 		if callErr != nil {

@@ -441,6 +441,29 @@ func (bm *BatchManager) SetFraudProver(verifier FraudProofVerifier) {
 	bm.fraudProver = verifier
 }
 
+// AdvanceStateRoot rebases the batch manager's lastStateRoot onto a state
+// transition applied outside ProcessBatch (currently L1→L2 deposits). If a
+// pending batch has been built but not yet submitted, its PrevStateRoot and
+// BatchHash are rebased as well so the next ProcessBatch/SubmitBatch remains
+// consistent. The updated meta is persisted when persistence is configured.
+func (bm *BatchManager) AdvanceStateRoot(root types.Hash) error {
+	if root == (types.Hash{}) {
+		return fmt.Errorf("advance state root: zero root")
+	}
+	bm.mu.Lock()
+	bm.lastStateRoot = root
+	if bm.currentBatch != nil && bm.currentBatch.Status == BatchStatusPending {
+		bm.currentBatch.PrevStateRoot = root
+		bm.currentBatch.BatchHash = bm.computeBatchHash(bm.currentBatch)
+	}
+	var persistErr error
+	if bm.persistence != nil {
+		persistErr = bm.persistence.SaveBatchMeta(bm.nextIndex, bm.lastStateRoot)
+	}
+	bm.mu.Unlock()
+	return persistErr
+}
+
 func (bm *BatchManager) GetBatch(index uint64) (*Batch, error) {
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
@@ -579,7 +602,13 @@ func encodeTxForHash(tx *RollupTransaction) []byte {
 		valueBytes = tx.Value.Bytes()
 	}
 	// W-P0-4 FIX: +8 bytes for tx.ChainID at the end of the buffer.
-	buf := make([]byte, 8+8+8+20+4+len(valueBytes)+len(tx.Data)+20+8)
+	// GHSA-xwvp H-17: include a To-present byte so nil To and zero-address To
+	// do not hash identically.
+	toLen := 0
+	if tx.To != nil {
+		toLen = 20
+	}
+	buf := make([]byte, 8+8+8+1+toLen+4+len(valueBytes)+len(tx.Data)+20+8)
 	offset := 0
 	binary.BigEndian.PutUint64(buf[offset:], tx.Nonce)
 	offset += 8
@@ -588,9 +617,14 @@ func encodeTxForHash(tx *RollupTransaction) []byte {
 	binary.BigEndian.PutUint64(buf[offset:], tx.GasLimit)
 	offset += 8
 	if tx.To != nil {
+		buf[offset] = 1
+		offset++
 		copy(buf[offset:], tx.To[:])
+		offset += 20
+	} else {
+		buf[offset] = 0
+		offset++
 	}
-	offset += 20
 	binary.BigEndian.PutUint32(buf[offset:], uint32(len(valueBytes)))
 	offset += 4
 	copy(buf[offset:], valueBytes)
@@ -632,7 +666,10 @@ func (tx *RollupTransaction) SigningHash() types.Hash {
 	binary.BigEndian.PutUint64(buf, tx.GasLimit)
 	h.Write(buf)
 	if tx.To != nil {
+		h.Write([]byte{1})
 		h.Write(tx.To[:])
+	} else {
+		h.Write([]byte{0})
 	}
 	if tx.Value != nil {
 		vb := tx.Value.Bytes()

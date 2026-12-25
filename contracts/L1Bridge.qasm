@@ -26,8 +26,11 @@
 // Storage:
 //   slot 0:                   owner (deployer address)
 //   slot 1:                   liquidity (total QAU locked in the bridge)
-//   slot batchIndex+0x1000:   finalized L2 state roots (written by recordFinalizedBatch)
-//   slot dsKey:               processed-withdrawal markers (dsKey = (batchIndex<<160)|withdrawer)
+//   slot 0x01<<248 | batchIndex: finalized L2 state roots (written by recordFinalizedBatch)
+//   slot 0x02<<248 | batchIndex: withdrawal-tree roots (written by recordWithdrawalRoot)
+//   slot keccak256(0x03<<248 || batchIndex || txIndex || withdrawer):
+//                             processed-withdrawal markers (no integer-slot aliasing)
+//   batchIndex calldata fields must fit in uint64; txIndex must fit in uint32.
 //
 // SHA-256 precompiled contract:
 //   address: 0x0000000000000000000000000000000000000002
@@ -170,16 +173,21 @@ fn_recordFinalizedBatch:
     ISZERO                  // not owner?
     JUMPI @not_owner
 
-    // Storage: SSTORE(batchIndex + 0x1000, stateRoot)
+    // Storage: SSTORE(0x01<<248 | batchIndex, stateRoot). Batch indexes are
+    // bounded to uint64 and domain-separated so no batch can alias another
+    // namespace, owner, or liquidity slot.
     PUSH1 0x04              // [offset=4]
     CALLDATALOAD            // [batchIndex]
-    PUSH2 0x1000            // [batchIndex, 0x1000]
-    ADD                     // ADD(a=0x1000, b=batchIndex) = batchIndex + 0x1000
-    // Stack: [storageKey]
+    DUP1
+    PUSH1 0xc0
+    SHR                     // batchIndex >> 192
+    ISZERO
+    ISZERO
+    JUMPI @batch_index_invalid
+    PUSH32 0x0100000000000000000000000000000000000000000000000000000000000000
+    OR                      // [storageKey]
     PUSH1 0x24              // [storageKey, offset=36]
     CALLDATALOAD            // [storageKey, stateRoot]
-    //   SSTORE needs the key on top: [storageKey, stateRoot] with stateRoot on top
-    //   swap needed: [stateRoot, storageKey]
     SWAP1                   // [stateRoot, storageKey]
     SSTORE                  // SSTORE(key=storageKey, value=stateRoot)
 
@@ -207,9 +215,15 @@ fn_recordWithdrawalRoot:
     JUMPI @not_owner
 
     PUSH1 0x04
-    CALLDATALOAD
-    PUSH2 0x2000
-    ADD
+    CALLDATALOAD            // [batchIndex]
+    DUP1
+    PUSH1 0xc0
+    SHR                     // batchIndex >> 192
+    ISZERO
+    ISZERO
+    JUMPI @batch_index_invalid
+    PUSH32 0x0200000000000000000000000000000000000000000000000000000000000000
+    OR                      // [storageKey]
     PUSH1 0x24
     CALLDATALOAD
     SWAP1
@@ -262,13 +276,19 @@ fn_processWithdrawal:
     POP
 
     //   --- step 1: verify the batch is finalized ---
-    //   load batchIndex, compute storageKey = batchIndex + 0x2000
-    //   (withdrawal-tree root; the state root lives in batchIndex + 0x1000)
+    //   load batchIndex, bound it to uint64, and read the domain-separated
+    //   withdrawal-tree root slot (state roots live under domain 0x01).
     PUSH1 0x44              // [offset=68]
     CALLDATALOAD            // [batchIndex]
-    PUSH2 0x2000            // [batchIndex, 0x2000]
-    ADD                     // [storageKey]
-    SLOAD                   // [storedStateRoot]
+    DUP1
+    PUSH1 0xc0
+    SHR                     // batchIndex >> 192
+    ISZERO
+    ISZERO
+    JUMPI @batch_index_invalid
+    PUSH32 0x0200000000000000000000000000000000000000000000000000000000000000
+    OR                      // [storageKey]
+    SLOAD                   // [storedWithdrawalRoot]
 
     //   load stateRoot from calldata
     PUSH1 0xa4              // [storedStateRoot, offset=164]
@@ -280,30 +300,49 @@ fn_processWithdrawal:
     JUMPI @batch_not_finalized
 
     //   --- step 2: check double-spend ---
-    // dsKey = (batchIndex << 160) | withdrawer
-    //   batchIndex in the high bits (bit 160+), withdrawer in the low 160 bits
-    PUSH1 0x44              // [offset=68]
-    CALLDATALOAD            // [batchIndex]
-    PUSH1 0xa0              // [batchIndex, 160]
-    SHL                     // SHL(shift=160, value=batchIndex) = batchIndex << 160
-    PUSH1 0x04              // [batchIndex<<160, offset=4]
-    CALLDATALOAD            // [batchIndex<<160, withdrawer word]
-    // The withdrawer calldata word must be canonical (upper 12 bytes zero).
-    // The leaf hash and the CALL recipient use only the low 20 bytes, while
-    // the dsKey below is OR-ed with the full 32-byte word: a non-canonical
-    // high prefix yields a different dsKey for the same leaf/address and
-    // lets the same Merkle proof be replayed to drain the bridge liquidity.
-    DUP1                    // [batchIndex<<160, withdrawer, withdrawer]
-    PUSH1 0xa0              // [batchIndex<<160, withdrawer, withdrawer, 160]
-    SHR                     // SHR(shift=160, value=withdrawer) = withdrawer >> 160
-    ISZERO                  // high 12 bytes zero?
-    ISZERO                  // high 12 bytes non-zero?
+    // Canonical field bounds: txIndex must fit in uint32 (the leaf hash binds
+    // its low 4 bytes) and the withdrawer word must have zero upper 12 bytes.
+    // A non-canonical field would map a different calldata word to the same
+    // leaf and replay a proof.
+    PUSH1 0x64              // offset=100
+    CALLDATALOAD            // [txIndex]
+    DUP1
+    PUSH1 0x20
+    SHR                     // txIndex >> 32
+    ISZERO
+    ISZERO
+    JUMPI @tx_index_not_canonical
+    POP                     // drop txIndex copy
+    PUSH1 0x04              // offset=4
+    CALLDATALOAD            // [withdrawer word]
+    DUP1
+    PUSH1 0xa0
+    SHR                     // withdrawer >> 160
+    ISZERO
+    ISZERO
     JUMPI @withdrawer_not_canonical
-    OR                      // OR(a=withdrawer, b=batchIndex<<160) = dsKey
-    // Audit 2026-12-15: set the top bit so processed-withdrawal markers live
-    // in their own storage namespace (never alias owner/liquidity/root slots).
-    PUSH32 0x8000000000000000000000000000000000000000000000000000000000000000
-    OR
+    POP                     // drop withdrawer copy
+    // dsKey = keccak256(domainWord || batchIndex || txIndex || withdrawer).
+    // The hash key cannot alias integer-keyed storage slots, and txIndex binds
+    // each withdrawal independently inside a batch.
+    PUSH32 0x0300000000000000000000000000000000000000000000000000000000000000
+    PUSH2 0x0200
+    MSTORE                  // mem[0x200:0x220] = domain
+    PUSH1 0x44              // offset=68
+    CALLDATALOAD
+    PUSH2 0x0220
+    MSTORE                  // mem[0x220:0x240] = batchIndex
+    PUSH1 0x64              // offset=100
+    CALLDATALOAD
+    PUSH2 0x0240
+    MSTORE                  // mem[0x240:0x260] = txIndex
+    PUSH1 0x04              // offset=4
+    CALLDATALOAD
+    PUSH2 0x0260
+    MSTORE                  // mem[0x260:0x280] = withdrawer word
+    PUSH1 0x80              // size = 128 bytes
+    PUSH2 0x0200            // offset = 0x200
+    KECCAK256               // [dsKey]
 
     //   check whether dsKey is already marked
     DUP1                    // [dsKey, dsKey]
@@ -644,38 +683,68 @@ merkle_done:
 
 not_owner:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 batch_not_finalized:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 already_processed:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 withdrawer_not_canonical:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 proof_failed:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 hash_failed:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 leaf_hash_failed:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 insufficient_liquidity:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 transfer_failed:
     JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+
+batch_index_invalid:
+    JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+
+tx_index_not_canonical:
+    JUMPDEST
+    PUSH1 0x00
+    PUSH1 0x00
     REVERT
 
 code_end:

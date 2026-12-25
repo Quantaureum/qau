@@ -13,6 +13,26 @@ import (
 	"github.com/quantaureum/qau/types"
 )
 
+// stateResourceKind namespaces read/write-set entries so balance, nonce,
+// code, and storage slot 0/1/2 can never alias one another.
+type stateResourceKind uint8
+
+const (
+	resourceBalance stateResourceKind = iota + 1
+	resourceNonce
+	resourceCode
+	resourceStorage
+)
+
+type stateResourceKey struct {
+	kind stateResourceKind
+	slot types.Hash // meaningful only for resourceStorage
+}
+
+func storageResourceKey(slot types.Hash) stateResourceKey {
+	return stateResourceKey{kind: resourceStorage, slot: slot}
+}
+
 // isolatedStateWrapper wraps state access for isolated contract execution.
 // It tracks all reads and writes for conflict detection.
 type isolatedStateWrapper struct {
@@ -22,8 +42,8 @@ type isolatedStateWrapper struct {
 	mvMemory    *MVMemory
 	txIndex     int
 	incarnation int
-	readSet     map[types.Address]map[types.Hash]Version
-	writeSet    map[types.Address]map[types.Hash]any
+	readSet     map[types.Address]map[stateResourceKey]Version
+	writeSet    map[types.Address]map[stateResourceKey]any
 	snapshots   map[int32]*isolatedSnapshot // Snapshot ID -> state at snapshot time (atomic)
 	snapshotID  int32                       // Next snapshot ID (atomic)
 	// SECURITY FIX: Mutex to protect readSet/writeSet from concurrent access
@@ -41,27 +61,27 @@ func (w *isolatedStateWrapper) GetBalance(addr types.Address) *big.Int {
 	if balance, ok := w.changes.Balances[addr]; ok {
 		w.changes.mu.RUnlock()
 		// Record read from own write
-		w.recordRead(addr, types.Hash{}, Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, balance)
+		w.recordRead(addr, stateResourceKey{kind: resourceBalance}, Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, balance)
 		return new(big.Int).Set(balance)
 	}
 	w.changes.mu.RUnlock()
 
 	// Try to read from MVMemory
 	if balance, version, valid := w.mvMemory.ReadBalance(addr, w.txIndex); valid {
-		w.recordRead(addr, types.Hash{}, version, balance)
+		w.recordRead(addr, stateResourceKey{kind: resourceBalance}, version, balance)
 		return new(big.Int).Set(balance)
 	}
 
 	// Fall back to base state
 	balance := w.baseState.GetBalance(addr)
-	w.recordRead(addr, types.Hash{}, Version{TxIndex: -1, Incarnation: 0}, balance)
+	w.recordRead(addr, stateResourceKey{kind: resourceBalance}, Version{TxIndex: -1, Incarnation: 0}, balance)
 	return balance
 }
 
 // SetBalance writes balance.
 func (w *isolatedStateWrapper) SetBalance(addr types.Address, balance *big.Int) {
 	w.changes.SetBalance(addr, balance)
-	w.recordWrite(addr, types.Hash{}, balance)
+	w.recordWrite(addr, stateResourceKey{kind: resourceBalance}, balance)
 	// Write to MVMemory
 	w.mvMemory.WriteBalance(addr, w.txIndex, w.incarnation, balance)
 }
@@ -69,12 +89,12 @@ func (w *isolatedStateWrapper) SetBalance(addr types.Address, balance *big.Int) 
 // recordRead records a read operation with its version and value.
 // CRIT-2 FIX: Now also stores the actual value read to detect value mismatch attacks.
 // A malicious validator could commit a tx with same TxIndex/Incarnation but different Value.
-func (w *isolatedStateWrapper) recordRead(addr types.Address, key types.Hash, version Version, value any) {
+func (w *isolatedStateWrapper) recordRead(addr types.Address, key stateResourceKey, version Version, value any) {
 	// SECURITY FIX: Protect readSet with mutex to prevent concurrent map writes
 	w.rwMu.Lock()
 	defer w.rwMu.Unlock()
 	if w.readSet[addr] == nil {
-		w.readSet[addr] = make(map[types.Hash]Version)
+		w.readSet[addr] = make(map[stateResourceKey]Version)
 	}
 	version.Value = value // CRIT-2 FIX: Store value for conflict detection
 	w.readSet[addr][key] = version
@@ -82,11 +102,11 @@ func (w *isolatedStateWrapper) recordRead(addr types.Address, key types.Hash, ve
 
 // recordWrite records a write operation.
 // SECURITY FIX: Protect writeSet with mutex to prevent concurrent map writes
-func (w *isolatedStateWrapper) recordWrite(addr types.Address, key types.Hash, value any) {
+func (w *isolatedStateWrapper) recordWrite(addr types.Address, key stateResourceKey, value any) {
 	w.rwMu.Lock()
 	defer w.rwMu.Unlock()
 	if w.writeSet[addr] == nil {
-		w.writeSet[addr] = make(map[types.Hash]any)
+		w.writeSet[addr] = make(map[stateResourceKey]any)
 	}
 	w.writeSet[addr][key] = value
 }
@@ -96,33 +116,32 @@ func (w *isolatedStateWrapper) GetNonce(addr types.Address) uint64 {
 	var nonceKey types.Hash
 	nonceKey[0] = 0x01
 	w.call.AddRead(addr, nonceKey)
+	nonceResource := stateResourceKey{kind: resourceNonce}
 
 	w.changes.mu.RLock()
 	if nonce, ok := w.changes.Nonces[addr]; ok {
 		w.changes.mu.RUnlock()
-		w.recordRead(addr, nonceKey, Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, nonce)
+		w.recordRead(addr, nonceResource, Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, nonce)
 		return nonce
 	}
 	w.changes.mu.RUnlock()
 
 	// Try to read from MVMemory
 	if nonce, version, valid := w.mvMemory.ReadNonce(addr, w.txIndex); valid {
-		w.recordRead(addr, nonceKey, version, nonce)
+		w.recordRead(addr, nonceResource, version, nonce)
 		return nonce
 	}
 
 	// Fall back to base state
 	nonce := w.baseState.GetNonce(addr)
-	w.recordRead(addr, nonceKey, Version{TxIndex: -1, Incarnation: 0}, nonce)
+	w.recordRead(addr, nonceResource, Version{TxIndex: -1, Incarnation: 0}, nonce)
 	return nonce
 }
 
 // SetNonce writes nonce.
 func (w *isolatedStateWrapper) SetNonce(addr types.Address, nonce uint64) {
 	w.changes.SetNonce(addr, nonce)
-	var nonceKey types.Hash
-	nonceKey[0] = 0x01
-	w.recordWrite(addr, nonceKey, nonce)
+	w.recordWrite(addr, stateResourceKey{kind: resourceNonce}, nonce)
 	w.mvMemory.WriteNonce(addr, w.txIndex, w.incarnation, nonce)
 }
 
@@ -131,33 +150,32 @@ func (w *isolatedStateWrapper) GetCode(addr types.Address) []byte {
 	var codeKey types.Hash
 	codeKey[0] = 0x02
 	w.call.AddRead(addr, codeKey)
+	codeResource := stateResourceKey{kind: resourceCode}
 
 	w.changes.mu.RLock()
 	if code, ok := w.changes.Code[addr]; ok {
 		w.changes.mu.RUnlock()
-		w.recordRead(addr, codeKey, Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, code)
+		w.recordRead(addr, codeResource, Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, code)
 		return code
 	}
 	w.changes.mu.RUnlock()
 
 	// Try to read from MVMemory
 	if code, version, valid := w.mvMemory.ReadCode(addr, w.txIndex); valid {
-		w.recordRead(addr, codeKey, version, code)
+		w.recordRead(addr, codeResource, version, code)
 		return code
 	}
 
 	// Fall back to base state
 	code := w.baseState.GetCode(addr)
-	w.recordRead(addr, codeKey, Version{TxIndex: -1, Incarnation: 0}, code)
+	w.recordRead(addr, codeResource, Version{TxIndex: -1, Incarnation: 0}, code)
 	return code
 }
 
 // SetCode writes code.
 func (w *isolatedStateWrapper) SetCode(addr types.Address, code []byte) {
 	w.changes.SetCode(addr, code)
-	var codeKey types.Hash
-	codeKey[0] = 0x02
-	w.recordWrite(addr, codeKey, code)
+	w.recordWrite(addr, stateResourceKey{kind: resourceCode}, code)
 	w.mvMemory.WriteCode(addr, w.txIndex, w.incarnation, code)
 }
 
@@ -174,7 +192,7 @@ func (w *isolatedStateWrapper) GetState(addr types.Address, key types.Hash) type
 	if slots, ok := w.changes.Storage[addr]; ok {
 		if value, ok := slots[key]; ok {
 			w.changes.mu.RUnlock()
-			w.recordRead(addr, key, Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, value)
+			w.recordRead(addr, storageResourceKey(key), Version{TxIndex: w.txIndex, Incarnation: w.incarnation}, value)
 			return value
 		}
 	}
@@ -182,13 +200,13 @@ func (w *isolatedStateWrapper) GetState(addr types.Address, key types.Hash) type
 
 	// Try to read from MVMemory
 	if value, version, valid := w.mvMemory.ReadStorage(addr, key, w.txIndex); valid {
-		w.recordRead(addr, key, version, value)
+		w.recordRead(addr, storageResourceKey(key), version, value)
 		return value
 	}
 
 	// Fall back to base state
 	value := w.baseState.GetState(addr, key)
-	w.recordRead(addr, key, Version{TxIndex: -1, Incarnation: 0}, value)
+	w.recordRead(addr, storageResourceKey(key), Version{TxIndex: -1, Incarnation: 0}, value)
 	return value
 }
 
@@ -198,7 +216,7 @@ func (w *isolatedStateWrapper) GetState(addr types.Address, key types.Hash) type
 // version set via RevertToSnapshot.
 func (w *isolatedStateWrapper) SetState(addr types.Address, key, value types.Hash) {
 	w.changes.SetStorage(addr, key, value)
-	w.recordWrite(addr, key, value)
+	w.recordWrite(addr, storageResourceKey(key), value)
 	w.mvMemory.WriteStorage(addr, key, w.txIndex, w.incarnation, value)
 }
 
@@ -209,15 +227,15 @@ func (w *isolatedStateWrapper) SetState(addr types.Address, key, value types.Has
 // causing false MVCC conflicts and incorrect write tracking.
 type isolatedSnapshot struct {
 	changes  *StateChanges
-	readSet  map[types.Address]map[types.Hash]Version
-	writeSet map[types.Address]map[types.Hash]any
+	readSet  map[types.Address]map[stateResourceKey]Version
+	writeSet map[types.Address]map[stateResourceKey]any
 }
 
 // copyReadSet creates a deep copy of the readSet map.
-func copyReadSet(src map[types.Address]map[types.Hash]Version) map[types.Address]map[types.Hash]Version {
-	dst := make(map[types.Address]map[types.Hash]Version, len(src))
+func copyReadSet(src map[types.Address]map[stateResourceKey]Version) map[types.Address]map[stateResourceKey]Version {
+	dst := make(map[types.Address]map[stateResourceKey]Version, len(src))
 	for addr, slots := range src {
-		slotsCopy := make(map[types.Hash]Version, len(slots))
+		slotsCopy := make(map[stateResourceKey]Version, len(slots))
 		for k, v := range slots {
 			slotsCopy[k] = v
 		}
@@ -227,10 +245,10 @@ func copyReadSet(src map[types.Address]map[types.Hash]Version) map[types.Address
 }
 
 // copyWriteSet creates a deep copy of the writeSet map.
-func copyWriteSet(src map[types.Address]map[types.Hash]any) map[types.Address]map[types.Hash]any {
-	dst := make(map[types.Address]map[types.Hash]any, len(src))
+func copyWriteSet(src map[types.Address]map[stateResourceKey]any) map[types.Address]map[stateResourceKey]any {
+	dst := make(map[types.Address]map[stateResourceKey]any, len(src))
 	for addr, slots := range src {
-		slotsCopy := make(map[types.Hash]any, len(slots))
+		slotsCopy := make(map[stateResourceKey]any, len(slots))
 		for k, v := range slots {
 			slotsCopy[k] = v
 		}
@@ -327,38 +345,27 @@ func (w *isolatedStateWrapper) RevertToSnapshot(id int) {
 }
 
 // replayWriteSetToMVMemory re-applies a writeSet to MVMemory.
-// R35-P0-03 FIX: Used by RevertToSnapshot to restore pre-snapshot writes
-// after DeleteVersion clears all of this transaction's versions.
-// Key conventions (must match SetBalance/SetNonce/SetCode/SetState):
-//   - types.Hash{} (zero) → balance (*big.Int)
-//   - types.Hash{0x01}   → nonce (uint64)
-//   - types.Hash{0x02}   → code ([]byte)
-//   - any other key      → storage value (types.Hash)
-func (w *isolatedStateWrapper) replayWriteSetToMVMemory(writeSet map[types.Address]map[types.Hash]any) {
-	var zeroKey types.Hash  // {}
-	var nonceKey types.Hash // {0x01}
-	nonceKey[0] = 0x01
-	var codeKey types.Hash // {0x02}
-	codeKey[0] = 0x02
-
+// GHSA-xwvp-f45j-9xvq (C-09): write keys are resource-namespaced, so a
+// storage slot 0/1/2 write can no longer be mistaken for balance/nonce/code.
+func (w *isolatedStateWrapper) replayWriteSetToMVMemory(writeSet map[types.Address]map[stateResourceKey]any) {
 	for addr, slots := range writeSet {
 		for key, value := range slots {
-			switch key {
-			case zeroKey:
+			switch key.kind {
+			case resourceBalance:
 				if balance, ok := value.(*big.Int); ok {
 					w.mvMemory.WriteBalance(addr, w.txIndex, w.incarnation, balance)
 				}
-			case nonceKey:
+			case resourceNonce:
 				if nonce, ok := value.(uint64); ok {
 					w.mvMemory.WriteNonce(addr, w.txIndex, w.incarnation, nonce)
 				}
-			case codeKey:
+			case resourceCode:
 				if code, ok := value.([]byte); ok {
 					w.mvMemory.WriteCode(addr, w.txIndex, w.incarnation, code)
 				}
-			default:
+			case resourceStorage:
 				if sv, ok := value.(types.Hash); ok {
-					w.mvMemory.WriteStorage(addr, key, w.txIndex, w.incarnation, sv)
+					w.mvMemory.WriteStorage(addr, key.slot, w.txIndex, w.incarnation, sv)
 				}
 			}
 		}

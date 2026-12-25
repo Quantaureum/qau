@@ -253,8 +253,9 @@ func (api *GovernanceAPI) CreateProposal(ctx context.Context, params json.RawMes
 	// pass the RPC check and then fail the core check after the nonce had
 	// already been reserved.
 	changesJSON, _ := json.Marshal(req.Changes)
-	authParams := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s",
-		proposer.ToHexAddress(), req.Type, req.Title, req.Description, deposit.String(), req.TotalVotePower, string(changesJSON))
+	authParams := economics.CanonicalAuthParams(
+		proposer.ToHexAddress(), fmt.Sprintf("%d", req.Type), req.Title, req.Description,
+		deposit.String(), req.TotalVotePower, string(changesJSON))
 	if verr := api.verifyGovernanceSignature("qau_createProposal", proposer, req.Nonce, req.Deadline, authParams, req.Signature, req.PublicKey); verr != nil {
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + verr.Error()}
 	}
@@ -394,7 +395,9 @@ func (api *GovernanceAPI) CastVote(ctx context.Context, params json.RawMessage) 
 	// ToHexAddress() to match the CreateProposal/Finalize R3-05 fix — the
 	// signature must bind the same address representation that the node
 	// records on-chain.
-	authParams := fmt.Sprintf("%d|%s|%d|%s", req.ProposalID, voter.ToHexAddress(), req.Option, req.VotePower)
+	authParams := economics.CanonicalAuthParams(
+		fmt.Sprintf("%d", req.ProposalID), voter.ToHexAddress(),
+		fmt.Sprintf("%d", req.Option), req.VotePower)
 	if verr := api.verifyGovernanceSignature("qau_castVote", voter, req.Nonce, req.Deadline, authParams, req.Signature, req.PublicKey); verr != nil {
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + verr.Error()}
 	}
@@ -465,7 +468,8 @@ func (api *GovernanceAPI) FinalizeProposal(ctx context.Context, params json.RawM
 
 	// L9-008 FIX: Bind caller address into the FinalizeProposal signature message
 	// and use delimiters to prevent field-collision ambiguity.
-	authParams := fmt.Sprintf("%d|%s|%s", req.ProposalID, caller.ToHexAddress(), req.TotalVotePower)
+	authParams := economics.CanonicalAuthParams(
+		fmt.Sprintf("%d", req.ProposalID), caller.ToHexAddress(), req.TotalVotePower)
 	if verr := api.verifyGovernanceSignature("qau_finalizeProposal", caller, req.Nonce, req.Deadline, authParams, req.Signature, req.PublicKey); verr != nil {
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + verr.Error()}
 	}
@@ -517,7 +521,7 @@ func (api *GovernanceAPI) ExecuteProposal(ctx context.Context, params json.RawMe
 		return nil, &Error{Code: -32602, Message: "invalid caller address: " + err.Error()}
 	}
 
-	authParams := fmt.Sprintf("%d", req.ProposalID)
+	authParams := economics.CanonicalAuthParams(fmt.Sprintf("%d", req.ProposalID))
 	if verr := api.verifyGovernanceSignature("qau_executeProposal", caller, req.Nonce, req.Deadline, authParams, req.Signature, req.PublicKey); verr != nil {
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + verr.Error()}
 	}

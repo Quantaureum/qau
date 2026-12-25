@@ -375,6 +375,11 @@ func PriceBump(oldPrice *big.Int, bumpPercent int64) *big.Int {
 // the fee-ordered heap instead of crashing the node.
 func effectiveGasPriceForSorting(tx *encoding.Transaction) *big.Int {
 	if tx.Type == encoding.TxTypeDynamicFee && tx.MaxPriorityFeePerGas != nil {
+		// GHSA-xwvp-f45j-9xvq (C-02): a dynamic-fee transaction cannot be
+		// ranked above its fee cap; cap the effective tip by MaxFeePerGas.
+		if tx.MaxFeePerGas != nil && tx.MaxPriorityFeePerGas.Cmp(tx.MaxFeePerGas) > 0 {
+			return tx.MaxFeePerGas
+		}
 		return tx.MaxPriorityFeePerGas
 	}
 	if tx.GasPrice != nil {

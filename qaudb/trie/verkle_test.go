@@ -780,8 +780,8 @@ func TestVerkleTreeUsesThePinnedHasher(t *testing.T) {
 		t.Fatal("NewExtensionNode rejected a valid StemLen")
 	}
 	ext.recomputeHash()
-	if ext.Hash() != (&sha3Hasher{}).HashExtension(stem, childLeaf.Hash()) {
-		t.Fatalf("extension node hash %x != pinned form %x", ext.Hash(), (&sha3Hasher{}).HashExtension(stem, childLeaf.Hash()))
+	if ext.Hash() != (&sha3Hasher{}).HashExtension(stem, ext.StemLen, childLeaf.Hash()) {
+		t.Fatalf("extension node hash %x != pinned form %x", ext.Hash(), (&sha3Hasher{}).HashExtension(stem, ext.StemLen, childLeaf.Hash()))
 	}
 }
 
@@ -1428,12 +1428,12 @@ func TestPedersenHasher_HashExtension(t *testing.T) {
 	stem[0] = 0x0A
 	child := types.Hash{1, 2, 3}
 
-	hash := hasher.HashExtension(stem, child)
+	hash := hasher.HashExtension(stem, 1, child)
 	if hash == (types.Hash{}) {
 		t.Error("expected non-zero hash")
 	}
 
-	hash2 := hasher.HashExtension(stem, child)
+	hash2 := hasher.HashExtension(stem, 1, child)
 	if hash != hash2 {
 		t.Error("extension hash should be deterministic")
 	}
@@ -1592,25 +1592,25 @@ func TestPedersenHasherDomainSeparation(t *testing.T) {
 	var child types.Hash
 	copy(child[:], []byte("pedersen child"))
 
-	got := ped.HashExtension(stem, child)
+	got := ped.HashExtension(stem, 1, child)
 	if got == (types.Hash{}) {
 		t.Fatal("Pedersen HashExtension returned the zero hash")
 	}
-	if again := ped.HashExtension(stem, child); again != got {
+	if again := ped.HashExtension(stem, 1, child); again != got {
 		t.Fatalf("Pedersen HashExtension is not deterministic: %x then %x", got, again)
 	}
 
 	movedChild := child
 	movedChild[0] ^= 0x01
-	if ped.HashExtension(stem, movedChild) == got {
+	if ped.HashExtension(stem, 1, movedChild) == got {
 		t.Fatal("Pedersen HashExtension ignores the child hash")
 	}
 	movedStem := stem
 	movedStem[0] ^= 0x01
-	if ped.HashExtension(movedStem, child) == got {
+	if ped.HashExtension(movedStem, 1, child) == got {
 		t.Fatal("Pedersen HashExtension ignores the stem")
 	}
-	if got == sha.HashExtension(stem, child) {
+	if got == sha.HashExtension(stem, 1, child) {
 		t.Fatal("Pedersen and SHA3-256 extension hashes are indistinguishable — no domain separation")
 	}
 }

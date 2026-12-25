@@ -1050,7 +1050,7 @@ func (q *QuantaureumChainAdapter) VerifyBurnTransaction(ctx context.Context, req
 	if !ok {
 		return false, fmt.Errorf("R38-P1-11 DEEP: validator %x has no registered Dilithium3 pubkey for burn signature verification", req.ValidatorAddr)
 	}
-	signedMsg := burnSignedMessage(txHash, req)
+	signedMsg := burnIntentSigningMessage(req)
 	if !pub.Verify(signedMsg, req.Signature) {
 		return false, fmt.Errorf("R38-P1-11 DEEP: burn signature verification failed")
 	}
@@ -1218,22 +1218,46 @@ func isZeroAddress(addr types.Address) bool {
 	return true
 }
 
-// burnSignedMessage is the canonical message the validator signs for a
-// burn-intent proof: sha3-256(txHash || validatorAddr || fundingEpoch || amount).
-// Used by adapters that verify req.Signature against the validator pubkey.
-func burnSignedMessage(txHash string, req *BurnVerificationRequest) []byte {
-	// We sign over the SHA3-256 of the concat — same digest on both sides.
-	// NOTE: For Quantaureum adapters where signature verification is
-	// optional, this helper is only invoked when req.Signature is non-empty
-	// AND the validator pubkey is registered.
+// burnIntentSigningMessage returns the canonical pre-signing digest for a
+// burn-intent proof. The burn signature is embedded inside the burn
+// transaction's calldata, so it cannot commit to the transaction hash (which
+// depends on that signature). It instead binds domain, chain, validator,
+// funding epoch, beneficiary, and the exact 32-byte ABI amount word; the
+// transaction hash is authenticated separately by receipt/tx lookup and the
+// burn-proof consumption registry.
+func burnIntentSigningMessage(req *BurnVerificationRequest) []byte {
+	if req == nil {
+		return nil
+	}
 	h := sha3.New256()
-	_, _ = h.Write([]byte(txHash))
+	domain := []byte("quantaureum.burn-intent.v1")
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(domain)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(domain)
+	chain := []byte(string(req.ChainID))
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(chain)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(chain)
 	_, _ = h.Write(req.ValidatorAddr[:])
 	var epochBytes [8]byte
 	binary.BigEndian.PutUint64(epochBytes[:], req.FundingEpoch)
 	_, _ = h.Write(epochBytes[:])
-	_, _ = h.Write(req.Amount.Bytes())
+	_, _ = h.Write(req.Beneficiary[:])
+	var amountWord [32]byte
+	if req.Amount != nil && req.Amount.Sign() >= 0 && req.Amount.BitLen() <= 256 {
+		req.Amount.FillBytes(amountWord[:])
+	}
+	_, _ = h.Write(amountWord[:])
 	return h.Sum(nil)
+}
+
+// burnSignedMessage is retained for callers/tests that still pass a tx hash.
+// The txHash argument is intentionally ignored: signing over the tx hash is a
+// circular dependency (the hash commits to the calldata containing this
+// signature), so validators sign the transaction-independent intent digest.
+func burnSignedMessage(_ string, req *BurnVerificationRequest) []byte {
+	return burnIntentSigningMessage(req)
 }
 
 // RegisterValidatorPubKey registers the Dilithium3 public key for a
@@ -1749,14 +1773,13 @@ func (q *QuantaureumChainAdapter) WatchEvents(ctx context.Context, callback func
 					break
 				}
 
+				heightFailed := false
 				for _, msg := range msgs {
 					// R31-P3 FIX (P3-5, 2026-07-28): Wrap callback in panic
-					// recovery. Previously, a panicking callback would kill
-					// the bridge polling goroutine silently — the bridge
-					// would stop processing cross-chain messages with no
-					// error log, causing stuck transfers. Returning an error
-					// (instead of continuing) ensures the message is retried
-					// on the next tick and forces operator investigation.
+					// recovery. GHSA-xwvp C-13: a callback error must not
+					// terminate the watcher permanently; leave the block
+					// checkpoint unadvanced so the failed event is retried on
+					// a later tick (already-stored events are idempotent).
 					var cbErr error
 					func() {
 						defer func() {
@@ -1770,8 +1793,16 @@ func (q *QuantaureumChainAdapter) WatchEvents(ctx context.Context, callback func
 						cbErr = callback(msg)
 					}()
 					if cbErr != nil {
-						return fmt.Errorf("callback error at height %d: %w", height, cbErr)
+						pkgLogger.Error("bridge event callback failed; retaining block checkpoint for retry",
+							Field{Key: "height", Value: height},
+							Field{Key: "messageID", Value: msg.ID},
+							Field{Key: "error", Value: cbErr.Error()})
+						heightFailed = true
+						break
 					}
+				}
+				if heightFailed {
+					break
 				}
 				nextCheckpoint = height
 				blocksMissed++
@@ -1989,6 +2020,10 @@ func (q *QuantaureumChainAdapter) parseBridgeLog(logEntry map[string]any, height
 	if !ok {
 		return nil, fmt.Errorf("invalid blockHash type in bridge log")
 	}
+	logIndex, err := parseLogIndex(logEntry)
+	if err != nil {
+		return nil, fmt.Errorf("invalid logIndex in bridge log: %w", err)
+	}
 
 	numTopics := len(topics) - 1
 	dataBytes, err := hexDecodeEthData(dataHex)
@@ -1997,7 +2032,7 @@ func (q *QuantaureumChainAdapter) parseBridgeLog(logEntry map[string]any, height
 	}
 
 	targetChain := q.resolveTargetChain()
-	msg, err := q.decodeBridgeEvent(q.chainID, targetChain, numTopics, topics, dataBytes, height, txHashVal, blockHashVal)
+	msg, err := q.decodeBridgeEvent(q.chainID, targetChain, numTopics, topics, dataBytes, height, txHashVal, blockHashVal, logIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -2012,7 +2047,7 @@ func (q *QuantaureumChainAdapter) resolveTargetChain() ChainID {
 }
 
 // decodeBridgeEvent decodes a Quantaureum bridge event log into a BridgeMessage.
-func (q *QuantaureumChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainID, numIndexed int, topics []any, data []byte, height uint64, txHash, blockHash string) (*BridgeMessage, error) {
+func (q *QuantaureumChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainID, numIndexed int, topics []any, data []byte, height uint64, txHash, blockHash string, logIndex uint64) (*BridgeMessage, error) {
 	if numIndexed == 1 && len(data) >= 64 {
 		// TokensBurned(address indexed user, uint256 amount, address ethAddress, bytes32 txHash)
 		userAddr := parseEthAddressTopic(topics[1])
@@ -2023,7 +2058,11 @@ func (q *QuantaureumChainAdapter) decodeBridgeEvent(sourceChain, targetChain Cha
 		param1 := parseWordToBytes32(data[32:64])
 		ethAddr := parseWordToEthAddress(param1)
 
-		msgID := computeBridgeMessageID(txHash, height, blockHash, "burn", userAddr, sourceChain)
+		msgID := computeBridgeMessageID(txHash, height, blockHash, "burn", userAddr, sourceChain, logIndex)
+		nonce, nerr := eventNonce(height, logIndex)
+		if nerr != nil {
+			return nil, nerr
+		}
 		return &BridgeMessage{
 			ID:            msgID,
 			SourceChain:   sourceChain,
@@ -2033,7 +2072,7 @@ func (q *QuantaureumChainAdapter) decodeBridgeEvent(sourceChain, targetChain Cha
 			AssetType:     AssetTypeNative,
 			Amount:        amount.String(),
 			MessageType:   MessageTypeAssetTransfer,
-			Nonce:         deriveEventNonce(msgID),
+			Nonce:         nonce,
 			Timestamp:     time.Now().Unix(),
 			Status:        MessageStatusPending,
 			Data:          data,
@@ -2054,7 +2093,11 @@ func (q *QuantaureumChainAdapter) decodeBridgeEvent(sourceChain, targetChain Cha
 		param1 := parseWordToBytes32(data[32:64])
 		ethAddr := parseWordToEthAddress(param1)
 
-		msgID := computeBridgeMessageID(txHash, height, blockHash, "wrappedburn", userAddr, sourceChain)
+		msgID := computeBridgeMessageID(txHash, height, blockHash, "wrappedburn", userAddr, sourceChain, logIndex)
+		nonce, nerr := eventNonce(height, logIndex)
+		if nerr != nil {
+			return nil, nerr
+		}
 		return &BridgeMessage{
 			ID:            msgID,
 			SourceChain:   sourceChain,
@@ -2065,7 +2108,7 @@ func (q *QuantaureumChainAdapter) decodeBridgeEvent(sourceChain, targetChain Cha
 			AssetID:       tokenAddr,
 			Amount:        amount.String(),
 			MessageType:   MessageTypeAssetTransfer,
-			Nonce:         deriveEventNonce(msgID),
+			Nonce:         nonce,
 			Timestamp:     time.Now().Unix(),
 			Status:        MessageStatusPending,
 			Data:          data,

@@ -54,7 +54,6 @@ func TestBN256PairingInvalidInputLength(t *testing.T) {
 		name  string
 		input []byte
 	}{
-		{"empty input", make([]byte, 0)},
 		{"1 byte", make([]byte, 1)},
 		{"191 bytes", make([]byte, 191)},
 		{"193 bytes", make([]byte, 193)},

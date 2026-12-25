@@ -11,6 +11,7 @@ import (
 
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/encoding"
+	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -237,6 +238,13 @@ func (v *TxValidator) validateBasicFields(tx *encoding.Transaction) error {
 		}
 	}
 
+	// GHSA-xwvp-f45j-9xvq (H-14): Solidity/EVM contract deployment is
+	// disabled at the RPC/txpool boundary; only QASM native bytecode is
+	// supported on-chain.
+	if tx.Type == encoding.TxTypeCreate && qvm.IsEVMBytecode(tx.Data) {
+		return errors.New("EVM contract deployment is disabled; deploy QASM bytecode instead")
+	}
+
 	// Check transaction size
 	if tx.Size() > MaxTxSize {
 		return ErrTxTooLarge
@@ -322,6 +330,22 @@ func (v *TxValidator) validateBasicFields(tx *encoding.Transaction) error {
 	// invariant is: if GasPrice is nil, the transaction is rejected here.
 	if tx.GasPrice == nil || tx.GasPrice.Cmp(minGasPrice) < 0 {
 		return ErrGasPriceTooLow
+	}
+	// GHSA-xwvp-f45j-9xvq (C-02): validate EIP-1559 fee fields and the fee
+	// cap itself, not only the legacy GasPrice lower-bound field.
+	if tx.Type == encoding.TxTypeDynamicFee {
+		if tx.MaxFeePerGas == nil || tx.MaxFeePerGas.Sign() <= 0 {
+			return errors.New("dynamic fee transaction requires positive MaxFeePerGas")
+		}
+		if tx.MaxPriorityFeePerGas == nil || tx.MaxPriorityFeePerGas.Sign() < 0 {
+			return errors.New("dynamic fee transaction requires non-negative MaxPriorityFeePerGas")
+		}
+		if tx.MaxPriorityFeePerGas.Cmp(tx.MaxFeePerGas) > 0 {
+			return errors.New("dynamic fee transaction MaxPriorityFeePerGas exceeds MaxFeePerGas")
+		}
+		if tx.MaxFeePerGas.Cmp(minGasPrice) < 0 {
+			return ErrGasPriceTooLow
+		}
 	}
 
 	// CRV2: Commitment transactions carry exactly one 32-byte commitHash in
@@ -628,9 +652,16 @@ func (v *TxValidator) calculateTxCost(tx *encoding.Transaction) (*big.Int, error
 	if tx.GasPrice == nil {
 		return nil, ErrNilGasPrice
 	}
+	effectiveFeeCap := tx.GasPrice
+	if tx.Type == encoding.TxTypeDynamicFee {
+		if tx.MaxFeePerGas == nil || tx.MaxFeePerGas.Sign() <= 0 {
+			return nil, errors.New("dynamic fee transaction requires positive MaxFeePerGas")
+		}
+		effectiveFeeCap = tx.MaxFeePerGas
+	}
 	gasCost := new(big.Int).Mul(
 		big.NewInt(int64(gasLimitSafe)), // #nosec G115 - overflow checked above
-		tx.GasPrice,
+		effectiveFeeCap,
 	)
 
 	total := new(big.Int).Set(gasCost)

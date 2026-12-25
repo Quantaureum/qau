@@ -74,8 +74,8 @@ type ContractExecutionResult struct {
 	StateChanges *StateChanges
 
 	// Read/Write sets for Block-STM validation
-	ReadSet  map[types.Address]map[types.Hash]Version // Records read versions
-	WriteSet map[types.Address]map[types.Hash]any     // Records written values
+	ReadSet  map[types.Address]map[stateResourceKey]Version // Records read versions
+	WriteSet map[types.Address]map[stateResourceKey]any     // Records written values
 
 	// FIX: Incarnation when this result was produced.
 	// Used to detect stale results from aborted incarnations during validation.

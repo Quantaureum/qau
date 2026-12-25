@@ -17,6 +17,11 @@ var (
 	ErrStackOverflow  = errors.New("stack overflow")
 	ErrStackUnderflow = errors.New("stack underflow")
 	ErrInvalidIndex   = errors.New("invalid stack index")
+	// ErrWordOverflow is returned when an operand that must be interpreted as a
+	// 64-bit offset, size, jump destination, or gas value carries nonzero high
+	// bytes. Silent truncation would let callers alias unrelated memory or
+	// control-flow destinations.
+	ErrWordOverflow = errors.New("word operand exceeds uint64")
 )
 
 // Word represents a 256-bit stack word.
@@ -56,12 +61,32 @@ func NewWordFromBigInt(v *big.Int) Word {
 }
 
 // ToUint64 converts Word to uint64 (truncates if larger).
+// Callers processing operands that must fit in uint64 should use IsUint64 or
+// ToUint64Checked first.
 func (w Word) ToUint64() uint64 {
 	var v uint64
 	for i := 0; i < 8; i++ {
 		v |= uint64(w[WordSize-1-i]) << (8 * i)
 	}
 	return v
+}
+
+// IsUint64 reports whether the word fits in an unsigned 64-bit integer.
+func (w Word) IsUint64() bool {
+	for i := 0; i < WordSize-8; i++ {
+		if w[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ToUint64Checked converts Word to uint64, rejecting values above MaxUint64.
+func (w Word) ToUint64Checked() (uint64, error) {
+	if !w.IsUint64() {
+		return 0, ErrWordOverflow
+	}
+	return w.ToUint64(), nil
 }
 
 // ToBigInt converts Word to big.Int.
@@ -153,13 +178,14 @@ func (s *Stack) Pop() (Word, error) {
 	return w, nil
 }
 
-// PopUint64 pops a uint64 value from the stack.
+// PopUint64 pops a uint64 value from the stack. Operands that do not fit in
+// 64 bits are rejected rather than silently truncated.
 func (s *Stack) PopUint64() (uint64, error) {
 	w, err := s.Pop()
 	if err != nil {
 		return 0, err
 	}
-	return w.ToUint64(), nil
+	return w.ToUint64Checked()
 }
 
 // PopBigInt pops a big.Int value from the stack.

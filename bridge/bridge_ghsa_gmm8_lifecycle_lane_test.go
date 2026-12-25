@@ -128,8 +128,8 @@ func TestGHSA_GMM8_LifecycleE2E(t *testing.T) {
 			t.Fatalf("BurnAsset should succeed on the internal lane: %v", err)
 		}
 		lock, ok := alm.GetLock("lock-gmm8-burn")
-		if !ok || lock.Status != LockStatusBurned {
-			t.Fatalf("lock should be Burned after successful burn submission, got %+v (ok=%v)", lock, ok)
+		if !ok || lock.Status != LockStatusBurnPending {
+			t.Fatalf("lock should be BurnPending after burn submission (Burned requires verified inclusion), got %+v (ok=%v)", lock, ok)
 		}
 
 		id := "lock-gmm8-burn-burn"

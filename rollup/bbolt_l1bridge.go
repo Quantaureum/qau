@@ -110,7 +110,7 @@ func (b *bboltL1Bridge) ProcessWithdrawal(
 	if err := b.memoryL1Bridge.ProcessWithdrawal(withdrawer, amount, batchIndex, txIndex, batchHash, proof); err != nil {
 		return err
 	}
-	wHash := computeWithdrawalHash(withdrawer, amount, batchIndex, txIndex, batchHash)
+	wHash := computeWithdrawalHash(withdrawer, amount, batchIndex, txIndex)
 	if wErr := b.persistWithdrawal(wHash); wErr != nil {
 		return wErr
 	}

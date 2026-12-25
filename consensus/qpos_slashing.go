@@ -1282,3 +1282,32 @@ func (q *QPOS) markValidatorForInvestigation(validatorAddr types.Address, reason
 		}
 	}
 }
+
+// PendingPermanentSlashEvidence returns queued permanent-ban proofs from the
+// wired SlashingManager for inclusion in the next block header.
+func (q *QPOS) PendingPermanentSlashEvidence(max int) []*SlashingEvidence {
+	if q == nil {
+		return nil
+	}
+	q.mu.RLock()
+	sm := q.slashingManager
+	q.mu.RUnlock()
+	if sm == nil {
+		return nil
+	}
+	return sm.PendingPermanentSlashEvidence(max)
+}
+
+// MarkPermanentSlashEvidenceCommitted clears locally queued proofs that a
+// successfully adopted block committed in its header.
+func (q *QPOS) MarkPermanentSlashEvidenceCommitted(encoded []byte) {
+	if q == nil {
+		return
+	}
+	q.mu.RLock()
+	sm := q.slashingManager
+	q.mu.RUnlock()
+	if sm != nil {
+		sm.MarkPermanentSlashEvidenceCommitted(encoded)
+	}
+}

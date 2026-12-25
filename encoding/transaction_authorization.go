@@ -316,14 +316,38 @@ func VerifyMultiSigAuthorization(tx *Transaction, signerRoster [][]byte) error {
 	if tx.Type != TxTypeMultiSig {
 		return fmt.Errorf("%w: VerifyMultiSigAuthorization called on non-MultiSig tx type 0x%x", ErrAuthUnknownTxType, byte(tx.Type))
 	}
+	if tx.MultiSigRequiredSigs <= 0 || tx.MultiSigTotalSigners <= 0 {
+		return fmt.Errorf("%w: multisig threshold and signer count must be positive (required=%d total=%d)", ErrAuthInvalidSignature, tx.MultiSigRequiredSigs, tx.MultiSigTotalSigners)
+	}
 	if tx.MultiSigRequiredSigs > tx.MultiSigTotalSigners {
 		return fmt.Errorf("%w: required_sigs (%d) exceeds total_signers (%d)", ErrAuthInvalidSignature, tx.MultiSigRequiredSigs, tx.MultiSigTotalSigners)
 	}
-	if len(tx.MultiSigSignatures) < tx.MultiSigRequiredSigs {
-		return fmt.Errorf("%w: collected signatures (%d) < required (%d)", ErrAuthInvalidSignature, len(tx.MultiSigSignatures), tx.MultiSigRequiredSigs)
-	}
 	if signerRoster == nil {
 		return fmt.Errorf("%w: nil signer roster", ErrAuthMultiSigUnsupported)
+	}
+	if tx.MultiSigTotalSigners != len(signerRoster) {
+		return fmt.Errorf("%w: total_signers (%d) does not match roster length (%d)", ErrAuthInvalidSignature, tx.MultiSigTotalSigners, len(signerRoster))
+	}
+	requiredBitmapLen := (tx.MultiSigTotalSigners + 7) / 8
+	if len(tx.MultiSigSignerBitmap) != requiredBitmapLen {
+		return fmt.Errorf("%w: signer bitmap length %d, want %d", ErrAuthInvalidSignature, len(tx.MultiSigSignerBitmap), requiredBitmapLen)
+	}
+	// Reject trailing set bits in the unused high bits of the final bitmap
+	// byte (e.g. total=5, bitmap 0xff) so a bitmap cannot commit to phantom
+	// signer indices outside the roster.
+	if rem := tx.MultiSigTotalSigners % 8; rem != 0 {
+		if extra := tx.MultiSigSignerBitmap[len(tx.MultiSigSignerBitmap)-1] &^ byte((1<<uint(rem))-1); extra != 0 {
+			return fmt.Errorf("%w: signer bitmap has set bits beyond total_signers (%d)", ErrAuthInvalidSignature, tx.MultiSigTotalSigners)
+		}
+	}
+	setBits := 0
+	for i := 0; i < tx.MultiSigTotalSigners; i++ {
+		if (tx.MultiSigSignerBitmap[i/8]>>(uint(i)%8))&1 != 0 {
+			setBits++
+		}
+	}
+	if setBits != len(tx.MultiSigSignatures) {
+		return fmt.Errorf("%w: collected signatures (%d) do not match bitmap signer count (%d)", ErrAuthInvalidSignature, len(tx.MultiSigSignatures), setBits)
 	}
 	hash, err := tx.SigningHash()
 	if err != nil {
@@ -334,7 +358,7 @@ func VerifyMultiSigAuthorization(tx *Transaction, signerRoster [][]byte) error {
 	// require >= MultiSigRequiredSigs at the end.
 	validCount := 0
 	sigIdx := 0
-	for i := 0; i < tx.MultiSigTotalSigners && i < len(signerRoster); i++ {
+	for i := 0; i < tx.MultiSigTotalSigners; i++ {
 		bit := (tx.MultiSigSignerBitmap[i/8] >> (uint(i) % 8)) & 1
 		if bit == 0 {
 			continue
@@ -359,6 +383,9 @@ func VerifyMultiSigAuthorization(tx *Transaction, signerRoster [][]byte) error {
 		}
 		validCount++
 		sigIdx++
+	}
+	if sigIdx != len(tx.MultiSigSignatures) {
+		return fmt.Errorf("%w: collected signatures (%d) exceed bitmap signer count (%d)", ErrAuthInvalidSignature, len(tx.MultiSigSignatures), sigIdx)
 	}
 	if validCount < tx.MultiSigRequiredSigs {
 		return fmt.Errorf("%w: valid signatures (%d) < required (%d)", ErrAuthInvalidSignature, validCount, tx.MultiSigRequiredSigs)

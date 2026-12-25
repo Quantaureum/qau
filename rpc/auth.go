@@ -1835,8 +1835,9 @@ func (am *AuthManager) ValidateAdminRequest(r *http.Request, method string) erro
 		return errors.New("admin permission required for this method")
 	}
 
-	// SECURITY: Admin methods require IP whitelist to be configured and matched
-	// If no IP whitelist on key, check global whitelist
+	// SECURITY (GHSA-xwvp-f45j-9xvq H-10): Admin methods require a configured
+	// and matched IP whitelist. If neither a per-key nor a global whitelist is
+	// set, fail closed instead of allowing any source address.
 	if len(keyInfo.IPWhitelist) > 0 {
 		clientIP := getClientIPWithTrust(r, am.config.TrustedProxies)
 		if !am.isIPAllowed(clientIP, keyInfo.IPWhitelist) {
@@ -1847,6 +1848,8 @@ func (am *AuthManager) ValidateAdminRequest(r *http.Request, method string) erro
 		if !am.isIPAllowed(clientIP, am.config.GlobalIPWhitelist) {
 			return ErrIPNotAllowed
 		}
+	} else {
+		return ErrIPNotAllowed
 	}
 
 	// AUDIT (2026) API-05 FIX: Removed the duplicate HMAC verification

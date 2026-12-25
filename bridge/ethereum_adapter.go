@@ -1439,14 +1439,13 @@ func (e *ExternalChainAdapter) WatchEvents(ctx context.Context, callback func(*B
 					break
 				}
 
+				heightFailed := false
 				for _, msg := range msgs {
 					// R31-P3 FIX (P3-5, 2026-07-28): Wrap callback in panic
-					// recovery. Previously, a panicking callback would kill
-					// the bridge polling goroutine silently — the bridge
-					// would stop processing cross-chain messages with no
-					// error log, causing stuck transfers. Returning an error
-					// (instead of continuing) ensures the message is retried
-					// on the next tick and forces operator investigation.
+					// recovery. GHSA-xwvp C-13: a callback error must not
+					// terminate the watcher permanently; leave the block
+					// checkpoint unadvanced so the failed event is retried on
+					// a later tick (already-stored events are idempotent).
 					var cbErr error
 					func() {
 						defer func() {
@@ -1460,8 +1459,16 @@ func (e *ExternalChainAdapter) WatchEvents(ctx context.Context, callback func(*B
 						cbErr = callback(msg)
 					}()
 					if cbErr != nil {
-						return fmt.Errorf("callback error at height %d: %w", height, cbErr)
+						pkgLogger.Error("bridge event callback failed; retaining block checkpoint for retry",
+							Field{Key: "height", Value: height},
+							Field{Key: "messageID", Value: msg.ID},
+							Field{Key: "error", Value: cbErr.Error()})
+						heightFailed = true
+						break
 					}
+				}
+				if heightFailed {
+					break
 				}
 				nextCheckpoint = height
 				blocksMissed++
@@ -1795,6 +1802,10 @@ func (e *ExternalChainAdapter) parseBridgeLog(logEntry map[string]any, height ui
 	if !ok {
 		return nil, fmt.Errorf("invalid blockHash type in bridge log")
 	}
+	logIndex, err := parseLogIndex(logEntry)
+	if err != nil {
+		return nil, fmt.Errorf("invalid logIndex in bridge log: %w", err)
+	}
 
 	numTopics := len(topics) - 1 // excluding signature topic
 	dataBytes, err := hexDecodeEthData(dataHex)
@@ -1803,7 +1814,7 @@ func (e *ExternalChainAdapter) parseBridgeLog(logEntry map[string]any, height ui
 	}
 
 	targetChain := e.resolveTargetChain()
-	msg, err := e.decodeBridgeEvent(e.chainID, targetChain, numTopics, topics, dataBytes, height, txHashVal, blockHashVal)
+	msg, err := e.decodeBridgeEvent(e.chainID, targetChain, numTopics, topics, dataBytes, height, txHashVal, blockHashVal, logIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -1818,7 +1829,7 @@ func (e *ExternalChainAdapter) resolveTargetChain() ChainID {
 }
 
 // decodeBridgeEvent decodes an EVM bridge event log into a BridgeMessage.
-func (e *ExternalChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainID, numIndexed int, topics []any, data []byte, height uint64, txHash, blockHash string) (*BridgeMessage, error) {
+func (e *ExternalChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainID, numIndexed int, topics []any, data []byte, height uint64, txHash, blockHash string, logIndex uint64) (*BridgeMessage, error) {
 	if numIndexed == 1 && len(data) >= 64 {
 		// TokensLocked(address indexed user, uint256 amount, bytes32 qauAddr, bytes32 txHash)
 		// or TokensBurned variant
@@ -1842,7 +1853,11 @@ func (e *ExternalChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainI
 			targetAddr = parseWordToEthAddress(param1)
 		}
 
-		msgID := computeBridgeMessageID(txHash, height, blockHash, "lock", userAddr, sourceChain)
+		msgID := computeBridgeMessageID(txHash, height, blockHash, "lock", userAddr, sourceChain, logIndex)
+		nonce, nerr := eventNonce(height, logIndex)
+		if nerr != nil {
+			return nil, nerr
+		}
 		return &BridgeMessage{
 			ID:            msgID,
 			SourceChain:   sourceChain,
@@ -1853,7 +1868,7 @@ func (e *ExternalChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainI
 			AssetID:       assetID,
 			Amount:        amount.String(),
 			MessageType:   MessageTypeAssetTransfer,
-			Nonce:         deriveEventNonce(msgID),
+			Nonce:         nonce,
 			Timestamp:     time.Now().Unix(),
 			Status:        MessageStatusPending,
 			Data:          data,
@@ -1873,7 +1888,11 @@ func (e *ExternalChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainI
 		amount := parseWordToBigInt(data[0:32])
 		targetAddr := parseWordToEthHex(parseWordToBytes32(data[32:64]))
 
-		msgID := computeBridgeMessageID(txHash, height, blockHash, "erc20lock", userAddr, sourceChain)
+		msgID := computeBridgeMessageID(txHash, height, blockHash, "erc20lock", userAddr, sourceChain, logIndex)
+		nonce, nerr := eventNonce(height, logIndex)
+		if nerr != nil {
+			return nil, nerr
+		}
 		return &BridgeMessage{
 			ID:            msgID,
 			SourceChain:   sourceChain,
@@ -1884,7 +1903,7 @@ func (e *ExternalChainAdapter) decodeBridgeEvent(sourceChain, targetChain ChainI
 			AssetID:       tokenAddr,
 			Amount:        amount.String(),
 			MessageType:   MessageTypeAssetTransfer,
-			Nonce:         deriveEventNonce(msgID),
+			Nonce:         nonce,
 			Timestamp:     time.Now().Unix(),
 			Status:        MessageStatusPending,
 			Data:          data,
@@ -2093,42 +2112,68 @@ func parseWordToEthAddress(word [32]byte) string {
 // relayer finality checks already gate on source-chain block finality
 // before relaying, so the blockHash is always known and finalized by the
 // time this function is invoked.
-func computeBridgeMessageID(txHash string, height uint64, blockHash, eventType, userAddr string, sourceChainID ChainID) string {
+// maxEventNonceHeight leaves 20 bits for the per-block log index and keeps
+// (height+1)<<20 within uint64. Event nonces derived this way are strictly
+// monotonic in (block height, log index), matching the bridge's
+// highestUsedNonce replay gate without hash-derived randomness.
+const (
+	eventNonceHeightBits  = 44
+	eventNonceLogBits     = 20
+	maxEventNonceHeight   = (uint64(1) << eventNonceHeightBits) - 2
+	maxEventNonceLogIndex = (uint64(1) << eventNonceLogBits) - 1
+)
+
+func eventNonce(height, logIndex uint64) (uint64, error) {
+	if height > maxEventNonceHeight {
+		return 0, fmt.Errorf("event height %d exceeds monotonic nonce range", height)
+	}
+	if logIndex > maxEventNonceLogIndex {
+		return 0, fmt.Errorf("event logIndex %d exceeds monotonic nonce range", logIndex)
+	}
+	return ((height + 1) << eventNonceLogBits) | logIndex, nil
+}
+
+func parseLogIndex(logEntry map[string]any) (uint64, error) {
+	v, ok := logEntry["logIndex"]
+	if !ok || v == nil {
+		return 0, nil
+	}
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, nil
+		}
+		if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+			return strconv.ParseUint(s[2:], 16, 64)
+		}
+		return strconv.ParseUint(s, 10, 64)
+	case float64:
+		if x < 0 || x != float64(uint64(x)) {
+			return 0, fmt.Errorf("non-integer logIndex %v", x)
+		}
+		return uint64(x), nil
+	case json.Number:
+		return strconv.ParseUint(string(x), 10, 64)
+	default:
+		return 0, fmt.Errorf("unsupported logIndex type %T", v)
+	}
+}
+
+func computeBridgeMessageID(txHash string, height uint64, blockHash, eventType, userAddr string, sourceChainID ChainID, logIndex uint64) string {
 	h := sha3.NewLegacyKeccak256()
 	h.Write([]byte(txHash))
 	h.Write([]byte(strconv.FormatUint(height, 10)))
-	// R14-MED: fold blockHash into the ID hash. Empty blockHash (e.g.,
-	// from a misconfigured source chain or unit test) degrades gracefully
-	// to the pre-R14 behavior (no entropy contribution), preserving
-	// backward compatibility for tests that do not set blockHash.
 	h.Write([]byte(blockHash))
 	h.Write([]byte(eventType))
 	h.Write([]byte(userAddr))
-	// BRIDGE- explicitly fold sourceChainID into the hash so that
-	// the same (txHash, height, eventType, userAddr) on two different
-	// source chains yields two distinct message IDs.
 	h.Write([]byte(sourceChainID))
+	// GHSA-xwvp C-13: bind logIndex so multiple events in one transaction or
+	// block get distinct message IDs.
+	var idxBuf [8]byte
+	binary.BigEndian.PutUint64(idxBuf[:], logIndex)
+	h.Write(idxBuf[:])
 	return hex.EncodeToString(h.Sum(nil))[:32]
-}
-
-// deriveEventNonce folds a bridge message ID into a uint64 nonce.
-// BRIDGE-NONCE-01 FIX (deep-audit 2026-07-12): parsed events previously used
-// Nonce = block height, so two distinct events from the same user in the same
-// block collided on (SourceAddress, Nonce) and the second was wrongly rejected
-// as "nonce already used" after the user's source funds were locked. The
-// message ID is unique per source event (txHash + height + eventType + user),
-// so folding it into the nonce gives distinct nonces for distinct events while
-// keeping genuine replay of the SAME event caught by the (SourceAddress, Nonce)
-// check (same event → same ID → same nonce).
-func deriveEventNonce(msgID string) uint64 {
-	b, err := hex.DecodeString(msgID)
-	if err == nil && len(b) >= 8 {
-		return binary.BigEndian.Uint64(b[:8])
-	}
-	// Unreachable for well-formed IDs; fall back to a keccak fold of the string.
-	h := sha3.NewLegacyKeccak256()
-	h.Write([]byte(msgID))
-	return binary.BigEndian.Uint64(h.Sum(nil)[:8])
 }
 
 // NewEthereumChainAdapter creates a new external chain adapter (backward compatibility)

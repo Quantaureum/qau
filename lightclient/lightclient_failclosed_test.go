@@ -53,6 +53,8 @@ func TestVerifyHeaderChainAcceptsHonestCommitteeSignatures(t *testing.T) {
 	syncer.syncCommitteeVerifier = verifier
 
 	headers := chainHeaderPair(t, false)
+	signedHeader(t, headers[0], []int{0, 1, 2}, members)
+	headers[1].ParentHash = block.ComputeBlockHash(headers[0])
 	signedHeader(t, headers[1], []int{0, 1, 2}, members)
 
 	if err := syncer.VerifyHeaderChain(headers); err != nil {

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/quantaureum/qau/types"
+	"golang.org/x/crypto/sha3"
 )
 
 // TestL1BridgeBytecodeValid verifies the embedded bytecode hex decodes correctly.
@@ -26,8 +27,8 @@ func TestL1BridgeBytecodeValid(t *testing.T) {
 		t.Fatal("L1BridgeBytecode() returned empty slice")
 	}
 	// The assembled bytecode should be 482 bytes (from assembler output).
-	if len(code) != 586 {
-		t.Errorf("bytecode length: got %d, want 586", len(code))
+	if len(code) != 792 {
+		t.Errorf("bytecode length: got %d, want 792", len(code))
 	}
 	// Constructor starts with PUSH2 (0x73) for the runtime code size.
 	if code[0] != 0x73 {
@@ -327,37 +328,43 @@ func TestBuildProcessWithdrawalCalldata(t *testing.T) {
 	}
 }
 
-// TestL1BridgeStorageSlots verifies storage slot computation helpers.
+// TestL1BridgeStorageSlots verifies domain-separated storage slot helpers.
 func TestL1BridgeStorageSlots(t *testing.T) {
-	// Finalized root slot: batchIndex + 0x1000
+	// Finalized root slot: (0x01 << 248) | batchIndex
 	slot := L1BridgeFinalizedRootSlot(0)
-	if slot.Cmp(big.NewInt(0x1000)) != 0 {
-		t.Errorf("batch 0 slot: got %s, want 4096", slot.String())
+	expected := new(big.Int).Lsh(big.NewInt(0x01), 248)
+	if slot.Cmp(expected) != 0 {
+		t.Errorf("batch 0 slot: got %s, want %s", slot.String(), expected.String())
 	}
 
 	slot = L1BridgeFinalizedRootSlot(42)
-	if slot.Cmp(big.NewInt(0x1000+42)) != 0 {
-		t.Errorf("batch 42 slot: got %s, want %d", slot.String(), 0x1000+42)
+	expected = new(big.Int).Or(new(big.Int).Lsh(big.NewInt(0x01), 248), big.NewInt(42))
+	if slot.Cmp(expected) != 0 {
+		t.Errorf("batch 42 slot: got %s, want %s", slot.String(), expected.String())
 	}
 
-	// Processed slot: (batchIndex << 160) | withdrawer
+	// State-root, withdrawal-root, and processed namespaces must be disjoint.
+	if L1BridgeFinalizedRootSlot(42).Cmp(L1BridgeWithdrawalRootSlot(42)) == 0 {
+		t.Fatal("state-root and withdrawal-root slots collide")
+	}
+
+	// Processed slot: keccak256(domain || batchIndex || txIndex || withdrawer),
+	// matching the QASM preimage and varying with txIndex so multiple
+	// withdrawals in one batch can each be marked processed.
 	withdrawer := types.Address{0x01}
-	nsMask := new(big.Int).SetBit(new(big.Int), 255, 1)
-	processedSlot := L1BridgeProcessedSlot(0, withdrawer)
-	expected := new(big.Int).Or(new(big.Int).SetBytes(withdrawer[:]), nsMask)
-	if processedSlot.Cmp(expected) != 0 {
-		t.Errorf("batch 0 processed slot: got %s, want %s",
-			processedSlot.String(), expected.String())
+	var pre [128]byte
+	pre[0] = 0x03
+	pre[32+31] = 0x01
+	pre[64+31] = 0x02
+	pre[96+12] = 0x01
+	h := sha3.NewLegacyKeccak256()
+	_, _ = h.Write(pre[:])
+	want := new(big.Int).SetBytes(h.Sum(nil))
+	if got := L1BridgeProcessedSlot(1, 2, withdrawer); got.Cmp(want) != 0 {
+		t.Errorf("processed slot: got %s, want %s", got.String(), want.String())
 	}
-
-	// batchIndex=1: should be (1 << 160) | withdrawer | namespace mask
-	processedSlot = L1BridgeProcessedSlot(1, withdrawer)
-	batchPart := new(big.Int).Lsh(big.NewInt(1), 160)
-	expected = new(big.Int).Or(batchPart, new(big.Int).SetBytes(withdrawer[:]))
-	expected.Or(expected, nsMask)
-	if processedSlot.Cmp(expected) != 0 {
-		t.Errorf("batch 1 processed slot: got %s, want %s",
-			processedSlot.String(), expected.String())
+	if L1BridgeProcessedSlot(1, 2, withdrawer).Cmp(L1BridgeProcessedSlot(1, 3, withdrawer)) == 0 {
+		t.Fatal("processed slot does not bind txIndex")
 	}
 }
 

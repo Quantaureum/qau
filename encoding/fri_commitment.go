@@ -603,7 +603,34 @@ func FRIVerify(commitment *FRICommitment, proof *FRIProof, queryIndices []int, c
 	if commitment.DomainSize > MaxFRIDADomainSize {
 		return false
 	}
-	if len(commitment.FinalValues) == 0 {
+	// GHSA-xwvp-f45j-9xvq (C-14): bind verifier policy and commitment shape.
+	// The caller-supplied cfg is authoritative; a commitment cannot choose its
+	// own final-layer size or fold to a trivially small final layer.
+	if cfg.DomainSize != commitment.DomainSize {
+		return false
+	}
+	if cfg.CodeRate < 2 {
+		return false
+	}
+	if cfg.FinalLayerSize < cfg.CodeRate || cfg.FinalLayerSize < 2 {
+		return false
+	}
+	if commitment.NumLayers < 0 || commitment.NumLayers >= 31 {
+		return false
+	}
+	expectedFinalSize := commitment.DomainSize >> uint(commitment.NumLayers)
+	if expectedFinalSize != cfg.FinalLayerSize {
+		return false
+	}
+	if len(commitment.LayerRoots) != commitment.NumLayers+1 {
+		return false
+	}
+	if len(commitment.FinalValues) != expectedFinalSize {
+		return false
+	}
+	// Bind FinalValues to the final committed Merkle root.
+	finalRoot := friBuildMerkleTree(commitment.FinalValues)[0]
+	if finalRoot != commitment.LayerRoots[commitment.NumLayers] {
 		return false
 	}
 
@@ -769,9 +796,10 @@ func FRIVerify(commitment *FRICommitment, proof *FRIProof, queryIndices []int, c
 // that function), and the subsequent `domain[m]` access would panic.
 func friVerifyFinalLowDegree(finalValues []GF64Element, numLayers, domainSize int) bool {
 	n := len(finalValues)
-	if n < 2 {
-		// 0 or 1 values: trivially degree-0 (or empty). Always valid.
-		return true
+	if n < 4 {
+		// A final layer smaller than the rate-1/4 codeword minimum cannot
+		// support a meaningful low-degree test; fail closed.
+		return false
 	}
 
 	// Generate the final layer domain points.
@@ -784,10 +812,7 @@ func friVerifyFinalLowDegree(finalValues []GF64Element, numLayers, domainSize in
 	// R36-P2-ENC-02: k = n/4 for rate-1/4 code (was n/2, which was too loose).
 	k := n / 4 // interpolation degree bound: polynomial degree < k
 	if k < 1 {
-		// n < 4: cannot perform a meaningful rate-1/4 low-degree test.
-		// Final layers this small are not valid for a rate-1/4 code but
-		// we accept rather than reject to avoid breaking edge-case proofs.
-		return true
+		return false
 	}
 
 	// For each verification point m in [k, n), check it lies on the

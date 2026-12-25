@@ -67,6 +67,9 @@ func (uo *UserOperation) Validate() error {
 	if uo.MaxPriorityFeePerGas.Sign() < 0 || uo.MaxFeePerGas.Sign() < 0 {
 		return fmt.Errorf("%w: max fee per gas is invalid", ErrInvalidData)
 	}
+	if uo.MaxFeePerGas.BitLen() > 256 || uo.MaxPriorityFeePerGas.BitLen() > 256 {
+		return fmt.Errorf("%w: fee per gas exceeds 256 bits", ErrInvalidData)
+	}
 	if uo.MaxPriorityFeePerGas.Cmp(uo.MaxFeePerGas) > 0 {
 		return fmt.Errorf("%w: priority fee exceeds max fee", ErrInvalidData)
 	}
@@ -239,11 +242,17 @@ func UnmarshalUserOperation(data []byte) (*UserOperation, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(val) > 32 {
+				return nil, fmt.Errorf("%w: maxFeePerGas exceeds 32 bytes", ErrInvalidData)
+			}
 			uo.MaxFeePerGas = new(big.Int).SetBytes(val)
 		case 9:
 			val, err := buf.DecodeBytes()
 			if err != nil {
 				return nil, err
+			}
+			if len(val) > 32 {
+				return nil, fmt.Errorf("%w: maxPriorityFeePerGas exceeds 32 bytes", ErrInvalidData)
 			}
 			uo.MaxPriorityFeePerGas = new(big.Int).SetBytes(val)
 		case 10:
@@ -283,8 +292,12 @@ func UnmarshalUserOperation(data []byte) (*UserOperation, error) {
 			if err != nil {
 				return nil, err
 			}
+			// GHSA-xwvp-f45j-9xvq (H-18): reject non-canonical/out-of-range
+			// values BEFORE the uint8 cast (which previously truncated 256->0).
+			if v > 255 {
+				return nil, fmt.Errorf("invalid UserOpType: %d", v)
+			}
 			uo.OpType = UserOpType(v)
-			// SECURITY (audit 2026-06-24, M-2): Validate OpType is within known range
 			if uo.OpType != UserOpTypeDefault {
 				return nil, fmt.Errorf("invalid UserOpType: %d", v)
 			}

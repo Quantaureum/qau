@@ -890,7 +890,11 @@ ex_backing_done:
     RETURN
 
 // ============================================================
-// recordSlash(uint256 snapshot) -> owner-only audit snapshot (does not affect arithmetic, D4)
+// recordSlash(uint256 slashedAmount)
+//   Owner-only. Records the audit snapshot in slot 10 and removes the slashed
+//   principal from extractedOutstanding (slot 11), so exchangeRate/totalBacking
+//   stop counting operator-held staking principal that was lost to a slash.
+//   The deduction is capped at the current outstanding balance.
 // ============================================================
 fn_record_slash:
     JUMPDEST
@@ -904,10 +908,35 @@ fn_record_slash:
     REVERT
 rs_owner_ok:
     JUMPDEST
+    // slot10 = lastSlashSnapshot
     PUSH1 0x04
     CALLDATALOAD
     PUSH1 0x0a
     SSTORE
+    // outstanding = slot11; newOutstanding = outstanding - min(outstanding, slashedAmount)
+    PUSH1 0x0b
+    SLOAD                     // [outstanding]
+    PUSH1 0x04
+    CALLDATALOAD              // [outstanding, slashedAmount]
+    DUP2                      // [outstanding, slashedAmount, outstanding]
+    SWAP1                     // [outstanding, outstanding, slashedAmount]
+    GT                        // slashedAmount > outstanding?
+    JUMPI @rs_clamp_all
+    PUSH1 0x04
+    CALLDATALOAD              // [outstanding, slashedAmount]
+    SWAP1                     // [slashedAmount, outstanding]
+    SUB                       // outstanding - slashedAmount
+    PUSH1 0x0b
+    SSTORE
+    JUMP @rs_done
+rs_clamp_all:
+    JUMPDEST
+    POP                       // drop outstanding (fully slashed)
+    PUSH1 0x00
+    PUSH1 0x0b
+    SSTORE
+rs_done:
+    JUMPDEST
     PUSH1 0x01
     PUSH1 0x00
     MSTORE

@@ -528,6 +528,12 @@ func (w *MultiSigWallet) IsReadyToExecute(txHash []byte) (bool, error) {
 		return false, nil
 	}
 
+	// Enforce timelock before the TSS fast path; otherwise a TSS signature
+	// would bypass the configured release time.
+	if w.config.TimeLock > 0 && time.Now().Unix() < int64(w.config.TimeLock) {
+		return false, ErrTimeLockActive
+	}
+
 	if len(tx.TSSSignature) > 0 {
 		return true, nil
 	}
@@ -535,10 +541,6 @@ func (w *MultiSigWallet) IsReadyToExecute(txHash []byte) (bool, error) {
 	sigCount := w.countSignatures(tx)
 	if sigCount < w.config.RequiredSignatures {
 		return false, nil
-	}
-
-	if w.config.TimeLock > 0 && time.Now().Unix() < int64(w.config.TimeLock) {
-		return false, ErrTimeLockActive
 	}
 
 	return true, nil
@@ -664,6 +666,11 @@ func (w *MultiSigWallet) UpdateSigners(newPubkeys [][]byte, approverSignatures [
 	w.config = newConfig
 	w.address = GenerateMultiSigAddress(newPubkeys, newConfig.RequiredSignatures)
 	w.aggregator = quantum.NewQuantumSignatureAggregator(newConfig.RequiredSignatures, newConfig.TotalSigners)
+	// The signer set changed: invalidate any TSS verifier bound to the old
+	// wallet and clear pending TSS approvals so stale group signatures cannot
+	// execute against the new configuration.
+	w.tssVerifier = nil
+	w.tssGroupPubKey = nil
 
 	// FIX: Don't blindly clear all pending transactions. Only remove
 	// transactions that can no longer reach the threshold. Keep transactions
@@ -704,6 +711,7 @@ func (w *MultiSigWallet) UpdateSigners(newPubkeys [][]byte, approverSignatures [
 		// to Pending so ReadyToExecute cannot trigger from stale state.
 		tx.Signatures = make([][]byte, newConfig.TotalSigners)
 		tx.SignerBitmap = make([]byte, (newConfig.TotalSigners+7)/8)
+		tx.TSSSignature = nil
 		if tx.Status == TxStatusPartiallySigned || tx.Status == TxStatusReadyToExecute {
 			tx.Status = TxStatusPending
 		}

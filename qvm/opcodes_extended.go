@@ -675,15 +675,30 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 			return err
 		}
 	}
-	// Convert to values
-	gas := gasWord.ToUint64()
+	// Convert to values with 256->64-bit overflow checks on memory/gas operands.
+	gas, err := gasWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 	var addr Address
 	copy(addr[:], addrWord[12:])
 	value := valueWord.ToBigInt()
-	inOffset := inOffsetWord.ToUint64()
-	inSize := inSizeWord.ToUint64()
-	outOffset := outOffsetWord.ToUint64()
-	outSize := outSizeWord.ToUint64()
+	inOffset, err := inOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	inSize, err := inSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outOffset, err := outOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outSize, err := outSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 
 	// L10-020: Prevent calls to the zero address (0x0), a reserved address.
 	// AUDIT-FULL H-4 (2026-08-14): now gas-aware via the shared helper.
@@ -769,12 +784,13 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 		isNewAccount,
 		isCold,
 	)
+	parentGas, _ := splitCallGas(callGas, hasValue)
 
 	// QV-02 FIX (R45): Verify callCost does not exceed available gas before
 	// consuming, consistent with opCall (call.go:239-245 FIX).
 	// CalculateCallGas may return math.MaxUint64 on overflow.
 	if callCost > availableAfterFixed {
-		return env.stack.PushUint64(0)
+		return ErrOutOfGas
 	}
 
 	if err := env.gas.Consume(callCost); err != nil {
@@ -833,6 +849,9 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr),
 		Input:         input,
 		Gas:           callGas,
@@ -882,7 +901,7 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	}
 
 	// Deduct callGas from parent BEFORE the sub-call.
-	if err := env.gas.Consume(callGas); err != nil {
+	if err := env.gas.Consume(parentGas); err != nil {
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		// Roll back value transfer on OOG.
 		env.stateDB.RevertToSnapshot(snapshot)
@@ -894,7 +913,7 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	// read-only flag instead of a hardcoded false. AUTHCALL inside a
 	// STATICCALL chain runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, effectiveCaller, env.ctx.Origin, value, precompiled.CallKindCall); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, parentGas, outOffset, outSize, env.ctx.ReadOnly, effectiveCaller, env.ctx.Origin, value, precompiled.CallKindCall); executed {
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
 		} else {
@@ -917,7 +936,7 @@ func (i *Interpreter) opAuthCall(env *Environment) error {
 	}
 
 	// Return unused gas from sub-call to parent.
-	returnCallGas(env, callGas, result)
+	returnCallGas(env, parentGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {

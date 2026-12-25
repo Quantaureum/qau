@@ -189,6 +189,14 @@ type MultiSigRosterProvider interface {
 	GetSignerRoster(walletAddress types.Address) ([][]byte, error)
 }
 
+// MultiSigThresholdProvider optionally supplies the authoritative wallet
+// threshold for a registered MultiSig wallet. When a roster provider also
+// implements this interface, the block validator rejects any transaction
+// whose MultiSigRequiredSigs differs from the on-chain wallet threshold.
+type MultiSigThresholdProvider interface {
+	GetSignerThreshold(walletAddress types.Address) (int, error)
+}
+
 // KeyVersionValidator checks if a block's signing key version is valid.
 // audit-fix C-5: CRITICAL - interface for consensus-layer key version validation
 // to reject blocks signed with revoked or not-yet-active keys during rotation.
@@ -275,7 +283,14 @@ type BlockValidator struct {
 	// ValidateSignature behaves exactly like the main 792226b build.
 	tssV1ProposalActivationEpoch uint64
 	tssV1GroupKeyLookup          func(epoch uint64) []byte
-	devMode                      bool
+	// GHSA-xwvp-f45j-9xvq (C-01): first block height at which ValidateHeader
+	// rejects same-slot extensions (header.Slot <= parent.Slot). 0 leaves
+	// legacy historical replay behavior unchanged.
+	slotMonotonicityActivationHeight uint64
+	// GHSA-xwvp-f45j-9xvq (C-03): first block height at which header
+	// permanent-slash evidence is validated (0 = active from genesis).
+	permanentSlashActivationHeight uint64
+	devMode                        bool
 	// signingVerifier verifies Dilithium3 transaction signatures in blocks.
 	// When set, validateTransactions batch-verifies all tx signatures in parallel.
 	// SECURITY FIX: Without this, a malicious proposer could include
@@ -567,6 +582,23 @@ func (v *BlockValidator) SetTSSV1GroupKeyLookup(lookup func(epoch uint64) []byte
 // SetNonceReader sets the pre-state nonce reader for replay detection.
 // AUDIT (2026) R4-ECON-02: Must be called during node initialization
 // to reject blocks containing already-executed (replayed) transactions.
+// SetSlotMonotonicityActivationHeight arms strict slot monotonicity in
+// ValidateHeader from the configured block height onward. 0 (default) keeps
+// the legacy behavior for historical replay.
+func (v *BlockValidator) SetSlotMonotonicityActivationHeight(height uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.slotMonotonicityActivationHeight = height
+}
+
+// SetPermanentSlashActivationHeight arms block-header permanent-slash evidence
+// validation from the configured block height onward (GHSA-xwvp C-03).
+func (v *BlockValidator) SetPermanentSlashActivationHeight(height uint64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.permanentSlashActivationHeight = height
+}
+
 func (v *BlockValidator) SetNonceReader(nr NonceReader) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -1006,6 +1038,43 @@ func (v *BlockValidator) ValidateHeader(header, parent *encoding.BlockHeader) er
 	// Check height
 	if header.Height != parent.Height+1 {
 		return ErrInvalidBlockHeight
+	}
+
+	// GHSA-xwvp-f45j-9xvq (C-01): from the configured height onward, a child
+	// block must advance to a strictly later slot. Without this, multiple
+	// distinct blocks could be validated for the same slot (same-slot
+	// extension / conflicting header ambiguity).
+	v.mu.RLock()
+	slotMonotonicityHeight := v.slotMonotonicityActivationHeight
+	v.mu.RUnlock()
+	if slotMonotonicityHeight > 0 && header.Height >= slotMonotonicityHeight && header.Slot <= parent.Slot {
+		return fmt.Errorf("%w: same-slot or backwards slot extension: header slot %d <= parent slot %d",
+			ErrInvalidTimestamp, header.Slot, parent.Slot)
+	}
+
+	// GHSA-xwvp-f45j-9xvq (C-03): validate committed permanent-slash evidence.
+	if len(header.PermanentSlashEvidence) > 0 {
+		v.mu.RLock()
+		slashHeight := v.permanentSlashActivationHeight
+		lookup := v.validatorLookup
+		v.mu.RUnlock()
+		if header.Height < slashHeight {
+			return fmt.Errorf("%w: permanent slash evidence before activation height %d",
+				ErrInvalidTimestamp, slashHeight)
+		}
+		evidence, err := consensus.DecodePermanentSlashEvidence(header.PermanentSlashEvidence)
+		if err != nil {
+			return fmt.Errorf("%w: malformed permanent slash evidence: %v", ErrInvalidTimestamp, err)
+		}
+		var pubLookup func(types.Address) ([]byte, error)
+		if lookup != nil {
+			pubLookup = lookup.GetValidatorPublicKey
+		}
+		for _, ev := range evidence {
+			if err := consensus.VerifyPermanentSlashEvidence(ev, header.Timestamp, pubLookup); err != nil {
+				return fmt.Errorf("%w: invalid permanent slash evidence: %v", ErrInvalidSignature, err)
+			}
+		}
 	}
 
 	// R37-P1-CORE-01 FIX (2026-07-30): Bind header.Epoch to header.Slot.
@@ -2544,6 +2613,17 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 			if len(roster) == 0 {
 				return fmt.Errorf("block tx %d: MultiSig wallet %x is not registered with the on-chain multisig registry (fail-closed)",
 					si.index, si.tx.From[:8])
+			}
+			if tp, ok := provider.(MultiSigThresholdProvider); ok {
+				threshold, terr := tp.GetSignerThreshold(si.tx.From)
+				if terr != nil {
+					return fmt.Errorf("block tx %d: MultiSigThresholdProvider.GetSignerThreshold(%x): %w",
+						si.index, si.tx.From[:8], terr)
+				}
+				if threshold <= 0 || si.tx.MultiSigRequiredSigs != threshold {
+					return fmt.Errorf("block tx %d: MultiSig required_sigs %d does not match authoritative wallet threshold %d",
+						si.index, si.tx.MultiSigRequiredSigs, threshold)
+				}
 			}
 			if err := encoding.VerifyMultiSigAuthorization(si.tx, roster); err != nil {
 				return fmt.Errorf("block tx %d: MultiSig authorization failed: %w", si.index, err)

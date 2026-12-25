@@ -63,3 +63,15 @@ func loadPersistedPermanentSlashHeights(database db.Database) map[types.Address]
 	}
 	return result
 }
+
+// makePermanentSlashLookup builds a height-aware executor lookup from the
+// earliest persisted permanent slashing height per address. A withdrawal at
+// height H is gated only when H >= slashHeight, so live execution and
+// historical replay make the same decision.
+func makePermanentSlashLookup(database db.Database) func(types.Address, uint64) bool {
+	heights := loadPersistedPermanentSlashHeights(database)
+	return func(addr types.Address, height uint64) bool {
+		slashHeight, ok := heights[addr]
+		return ok && height >= slashHeight
+	}
+}

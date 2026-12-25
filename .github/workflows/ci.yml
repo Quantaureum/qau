@@ -177,9 +177,19 @@ jobs:
   deploy:
     needs: [build, security]
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy == 'DEPLOY'
+    # Only main can deploy, and the protected environment requires operator
+    # approval before secrets are exposed to the job.
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == 'DEPLOY' && github.ref == 'refs/heads/main'
+    environment: production
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.12'
+          cache: true
       - name: Build Binary
         run: |
           GOOS=linux GOARCH=arm64 go build -o qaud ./cmd/qaud
@@ -224,9 +234,12 @@ jobs:
                  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}'" || true)
             echo "height before: $before"
 
-            scp $ssh_opts qaud "qau-deploy@$HOST:/tmp/qaud"
+            # Stage in the deploy user's home (not world-writable /tmp) and
+            # install atomically with root-owned 0755 permissions.
+            stage=".qaud-stage-$$.bin"
+            scp $ssh_opts qaud "qau-deploy@$HOST:$stage"
             ssh $ssh_opts "qau-deploy@$HOST" "sudo systemctl stop quantaureum"
-            ssh $ssh_opts "qau-deploy@$HOST" "sudo mv /tmp/qaud /usr/local/bin/qaud && sudo systemctl start quantaureum"
+            ssh $ssh_opts "qau-deploy@$HOST" "sudo install -o root -g root -m 0755 \"\$HOME/$stage\" /usr/local/bin/qaud && rm -f \"\$HOME/$stage\" && sudo systemctl start quantaureum"
 
             healthy=0
             for attempt in $(seq 1 20); do

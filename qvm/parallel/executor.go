@@ -15,7 +15,6 @@ import (
 	"sync"
 
 	"github.com/quantaureum/qau/encoding"
-	"github.com/quantaureum/qau/evmcompat"
 	"github.com/quantaureum/qau/privacy"
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
@@ -476,51 +475,51 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 
 	valid := true
 
-	// Check each read against current multi-version memory
+	// Check each read against current multi-version memory.
+	// GHSA-xwvp-f45j-9xvq (C-09): a speculative read (TxIndex >= 0) whose
+	// version is no longer present (found == false) is a phantom-read conflict,
+	// not a validation success.
 	for _, read := range readSet {
-		// R40-H4 FIX: Check both TxIndex AND Incarnation.
-		// Previously only TxIndex was compared. When a transaction is retried
-		// (higher incarnation), its writes get a new incarnation number.
-		// Without checking incarnation, a read from a previous (aborted)
-		// execution could validate against a write from a different incarnation,
+		var (
+			currentVersion Version
+			found          bool
+			knownKey       = true
+		)
+		// R40-H4 FIX: Check both TxIndex AND Incarnation. Previously only
+		// TxIndex was compared. When a transaction is retried (higher
+		// incarnation), its writes get a new incarnation number. Without
+		// checking incarnation, a read from a previous (aborted) execution
+		// could validate against a write from a different incarnation,
 		// producing state inconsistent with serial execution and causing
 		// consensus forks.
 		switch key := read.Key.(type) {
 		case balanceKey:
-			_, currentVersion, found := pe.mvMemory.ReadBalance(key.addr, txIdx)
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
-				valid = false
-				break
-			}
+			_, currentVersion, found = pe.mvMemory.ReadBalance(key.addr, txIdx)
 		case nonceKey:
-			_, currentVersion, found := pe.mvMemory.ReadNonce(key.addr, txIdx)
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
-				valid = false
-				break
-			}
+			_, currentVersion, found = pe.mvMemory.ReadNonce(key.addr, txIdx)
 		case storageKeyWrapper:
-			_, currentVersion, found := pe.mvMemory.ReadStorage(key.addr, key.key, txIdx)
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
-				valid = false
-				break
-			}
+			_, currentVersion, found = pe.mvMemory.ReadStorage(key.addr, key.key, txIdx)
 		case codeKey:
 			// CRIT-2 (R8 2026-07-19) FIX: Add codeKey validation so that
 			// CREATE / CREATE2 / SELFDESTRUCT code mutations participate in
-			// read-write conflict detection. Without this case, a transaction
-			// that reads contract code (GetCode) would not be invalidated when
-			// an earlier transaction in the same block redeploys or destroys
-			// that contract — leading to non-deterministic execution across
-			// validators and potential consensus forks.
-			_, currentVersion, found := pe.mvMemory.ReadCode(key.addr, txIdx)
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation) {
+			// read-write conflict detection.
+			_, currentVersion, found = pe.mvMemory.ReadCode(key.addr, txIdx)
+		default:
+			knownKey = false
+		}
+
+		if !knownKey {
+			// Unknown descriptor cannot be proven valid; retry rather than
+			// silently accepting it.
+			valid = false
+		} else if found {
+			if currentVersion.TxIndex != read.Version.TxIndex ||
+				currentVersion.Incarnation != read.Version.Incarnation {
 				valid = false
-				break
 			}
+		} else if read.Version.TxIndex >= 0 {
+			// Speculative version was aborted/deleted after this read: phantom.
+			valid = false
 		}
 
 		if !valid {
@@ -989,8 +988,9 @@ func (pe *ParallelExecutor) executeContractCreate(tx *encoding.Transaction, stat
 	// QVM bytecode that starts with SLOAD (0x60) as EVM bytecode.
 	initCode := tx.Data
 	if len(initCode) > 0 && qvm.IsEVMBytecode(initCode) {
-		compatLayer := evmcompat.NewEVMCompatLayer(evmcompat.DefaultEVMCompatConfig())
-		translated, _, err := compatLayer.TranslateBytecode(initCode)
+		// GHSA-xwvp-f45j-9xvq (H-14): share the sequential executor's
+		// translator so both paths accept/reject identical bytecode.
+		translated, err := qvm.TranslateEVMBytecode(initCode)
 		if err != nil {
 			// R122-STEP6 fail-closed: EVM bytecode that cannot be translated
 			// is NOT executed natively — the QVM interpreter would

@@ -435,15 +435,30 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 		}
 	}
 
-	// Convert to values
-	gas := gasWord.ToUint64()
+	// Convert to values with 256->64-bit overflow checks on memory/gas operands.
+	gas, err := gasWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 	var addr Address
 	copy(addr[:], addrWord[12:])
 	value := valueWord.ToBigInt()
-	inOffset := inOffsetWord.ToUint64()
-	inSize := inSizeWord.ToUint64()
-	outOffset := outOffsetWord.ToUint64()
-	outSize := outSizeWord.ToUint64()
+	inOffset, err := inOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	inSize, err := inSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outOffset, err := outOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outSize, err := outSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 
 	// L10-020: Prevent calls to the zero address (0x0), a reserved address.
 	// AUDIT-FULL H-4 (2026-08-14): now gas-aware via the shared helper.
@@ -529,6 +544,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	}
 
 	callCost, callGas := CalculateCallGas(env.gasTable, availableAfterFixed, gas, hasValue, isNewAccount, isCold)
+	parentGas, _ := splitCallGas(callGas, hasValue)
 
 	// AUDIT-FULL QV-07 (2026-08-14): Verify callCost does not exceed available
 	// gas before consuming, mirroring the  fix in opCall (and QV-06 in
@@ -536,7 +552,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	// without this check Consume() would fail with a confusing "out of gas"
 	// instead of a clean revert-style failure.
 	if callCost > availableAfterFixed {
-		return env.stack.PushUint64(0)
+		return ErrOutOfGas
 	}
 
 	if err := env.gas.Consume(callCost); err != nil {
@@ -676,9 +692,12 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 		Coinbase:      env.ctx.Coinbase,
 		GasLimit:      env.ctx.GasLimit,
 		ChainID:       env.ctx.ChainID,
-		BaseFee:       env.ctx.BaseFee,           // QVM- propagate BASEFEE opcode value
-		BlobBaseFee:   env.ctx.BlobBaseFee,       // QVM- propagate BLOBBASEFEE opcode value
-		PrevRandao:    env.ctx.PrevRandao,        // QVM- propagate PREVRANDAO opcode value
+		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
+		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
+		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr), // Use target's code
 		Input:         input,
 		Gas:           callGas,
@@ -694,7 +713,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	// call.go and every other restore point in this function. PopActiveAddress()
 	// only pops the top entry and is inconsistent with the savedActiveLen guard
 	// captured before PushActiveAddress (which may have grown the slice).
-	if err := env.gas.Consume(callGas); err != nil {
+	if err := env.gas.Consume(parentGas); err != nil {
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		env.stateDB.RevertToSnapshot(snapshot)
 		return env.stack.PushUint64(0)
@@ -708,7 +727,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	// read-only flag instead of a hardcoded false. CALLCODE inside a
 	// STATICCALL chain runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCallCode); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, parentGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCallCode); executed {
 		// R5-P3-2 FIX: Use the success return value instead of Peek-ing the stack.
 		if !success {
 			env.stateDB.RevertToSnapshot(snapshot)
@@ -724,7 +743,7 @@ func (i *Interpreter) opCallCode(env *Environment) error {
 	result := i.Execute(callCtx, env.stateDB)
 
 	// Return unused gas
-	returnCallGas(env, callGas, result)
+	returnCallGas(env, parentGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {
@@ -1452,10 +1471,13 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	evmCompatible := false
 	if len(initCode) > 0 && IsEVMBytecode(initCode) {
 		translated, err := TranslateEVMBytecode(initCode)
-		if err == nil {
-			execInitCode = translated
-			evmCompatible = true
+		if err != nil {
+			// GHSA-xwvp-f45j-9xvq (H-14): never execute raw EVM bytes as QVM.
+			env.stateDB.RevertToSnapshot(snapshot)
+			return env.stack.Push(AddressToWord(Address{}))
 		}
+		execInitCode = translated
+		evmCompatible = true
 	}
 
 	// Create execution context for init code
@@ -1483,6 +1505,9 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          execInitCode,
 		Input:         initCode,
 		OriginalCode:  initCode,
@@ -1506,6 +1531,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		jumpDests:   i.analyzeJumpDests(execInitCode),
 		logs:        make([]*Log, 0),
 		returnData:  nil,
+		output:      nil,
 		blockHashes: env.blockHashes,
 		// R35-P0-01 FIX: Initialize callDepth from initCtx.Depth so that
 		// reentrancy protection (callDepth >= 1) works correctly inside
@@ -1673,11 +1699,11 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		// On panic, createResult.ReturnData is nil — propagate that so
 		// we don't store stale/garbage data as deployed code.
 		if initEnv.reverted || initEnv.err != nil {
-			initEnv.returnData = createResult.ReturnData
+			initEnv.output = createResult.ReturnData
 		}
 	}
 	if env.tracer != nil {
-		env.tracer.CaptureExit(initEnv.returnData, initEnv.gas.Used(), initEnv.err)
+		env.tracer.CaptureExit(initEnv.output, initEnv.gas.Used(), initEnv.err)
 	}
 
 	// Calculate gas used by child execution
@@ -1711,7 +1737,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	}
 
 	// Get deployed code
-	deployedCode := initEnv.returnData
+	deployedCode := initEnv.output
 
 	// R38-P1-07 FIX (deployment-failure path): Every branch from here on
 	// runs AFTER the constructor executed successfully (the err/reverted
@@ -1863,10 +1889,11 @@ func calculateMemoryGas(env *Environment, offset, size uint64) (uint64, error) {
 	return gas, nil
 }
 
-// AddressToWord converts an Address to a Word for stack push
+// AddressToWord converts an Address to a Word for stack push. EVM addresses
+// occupy the low 20 bytes of a 32-byte stack word (right-aligned).
 func AddressToWord(addr Address) Word {
 	var word Word
-	copy(word[:], addr[:])
+	copy(word[WordSize-len(addr):], addr[:])
 	return word
 }
 
