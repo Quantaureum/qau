@@ -694,7 +694,7 @@ type ChainAdapter interface {
 	//      req.FundingEpoch == calldata.fundingEpoch,
 	//      req.Beneficiary == calldata.beneficiary
 	//   5. if req.Signature is non-empty, verify the signature over
-	//      (txHash || validatorAddr || fundingEpoch || amount) against
+	//      (domain || chainID || validatorAddr || fundingEpoch || beneficiary || amount) against
 	//      the validator's known Dilithium3 public key
 	//
 	// Adapters that cannot perform deep verification MUST return
@@ -1891,17 +1891,32 @@ func (q *QuantumBridge) Start(ctx context.Context) error {
 	q.running = true
 	q.mu.Unlock()
 
-	// Start event watchers for each adapter
+	// Start event watchers for each adapter, supervised so a transient
+	// watcher error restarts the loop instead of permanently stranding events.
 	for _, adapter := range q.adapters {
 		go func(adapter ChainAdapter) {
-			if err := adapter.WatchEvents(q.ctx, q.handleBridgeEvent); err != nil {
-				// R66-BR-WS-1 [LOW] FIX: Log error to aid incident investigation.
-				// Previously the comment indicated intent to log but the body was empty.
-				// P3-3 (2026-07-15): structured log replaces log.Printf.
-				q.logger.Error("WatchEvents exited for chain", map[string]any{
-					"chain": string(adapter.ChainID()),
-					"error": err.Error(),
-				})
+			for {
+				err := adapter.WatchEvents(q.ctx, q.handleBridgeEvent)
+				if q.ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					q.logger.Error("WatchEvents exited for chain; restarting", map[string]any{
+						"chain": string(adapter.ChainID()),
+						"error": err.Error(),
+					})
+				} else {
+					// A nil return is a clean stop (used by test adapters);
+					// do not spin a hot restart loop.
+					return
+				}
+				timer := time.NewTimer(time.Second)
+				select {
+				case <-q.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 		}(adapter)
 	}
@@ -2545,7 +2560,11 @@ func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMe
 
 	var err error
 	if !msg.adapterSubmitted {
-		_, err = adapter.SubmitMessage(ctx, msg)
+		var adapterTxHash string
+		adapterTxHash, err = adapter.SubmitMessage(ctx, msg)
+		if err == nil && adapterTxHash != "" && msg.TxHash == "" {
+			msg.TxHash = adapterTxHash
+		}
 	}
 	if err != nil {
 		// BRIDGE-H01 FIX (R30, 2026-07-27): Roll back in-memory state on adapter
@@ -3751,6 +3770,16 @@ func (m *BridgeMessage) deepCopy() *BridgeMessage {
 // the source chain adapter signs the message before submitting it to the bridge.
 // This ensures quantum signature verification is enforced for ALL message types.
 func (q *QuantumBridge) handleBridgeEvent(msg *BridgeMessage) error {
+	// Idempotent watcher retry: events parsed from logs are replayed after a
+	// transient callback failure. Once the message is stored (or finalized and
+	// evicted), re-signing it would trip adapter nonce/ID replay protection.
+	q.mu.RLock()
+	_, exists := q.messages[msg.ID]
+	_, finalized := q.finalizedIDs[msg.ID]
+	q.mu.RUnlock()
+	if exists || finalized {
+		return nil
+	}
 	if len(msg.QuantumSignature) == 0 {
 		adapter, exists := q.adapters[msg.SourceChain]
 		if !exists {

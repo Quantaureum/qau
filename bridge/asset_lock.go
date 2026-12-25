@@ -33,6 +33,10 @@ const (
 	// RefundFailedLock. Distinct from Unlocked (which is the success
 	// path) so that operators can audit refund events separately.
 	LockStatusRefunded LockStatus = 6
+	// GHSA-xwvp C-13: BurnAsset records submission here; the lock only becomes
+	// Burned after UnlockAsset verifies the burn transaction's on-chain
+	// inclusion and transitions it while unlocking.
+	LockStatusBurnPending LockStatus = 7
 )
 
 // defaultLockTimeout is the maximum time a lock may stay in a non-terminal
@@ -182,7 +186,7 @@ type BurnProof struct {
 	FundingEpoch uint64
 
 	// Signature is an optional Dilithium3 signature over
-	// (txHash || validatorAddr || fundingEpoch || amount). The adapter
+	// (domain || chainID || validatorAddr || fundingEpoch || beneficiary || amount). The adapter
 	// verifies it against the validator's known public key when non-empty.
 	// Empty is allowed for adapter implementations that do not require a
 	// burn-intent signature (the burn tx itself carries a signature from
@@ -1068,15 +1072,21 @@ func (alm *AssetLockManager) BurnAsset(ctx context.Context, lockID string) error
 		return fmt.Errorf("failed to submit burn transaction: %w", err)
 	}
 
-	lock.BurnTxHash = msg.ID
-	lock.Status = LockStatusBurned
+	// Record the adapter-provided transaction hash when available; the burn is
+	// only considered final (Burned) after UnlockAsset verifies on-chain
+	// inclusion. BurnAsset itself records a pending-burn state.
+	lock.BurnTxHash = msg.TxHash
+	if lock.BurnTxHash == "" {
+		lock.BurnTxHash = msg.ID
+	}
+	lock.Status = LockStatusBurnPending
 	lock.BurnedAt = time.Now().Unix()
 
 	delete(alm.locksByStatus[LockStatusMinted], lock.ID)
-	if alm.locksByStatus[LockStatusBurned] == nil {
-		alm.locksByStatus[LockStatusBurned] = make(map[string]bool)
+	if alm.locksByStatus[LockStatusBurnPending] == nil {
+		alm.locksByStatus[LockStatusBurnPending] = make(map[string]bool)
 	}
-	alm.locksByStatus[LockStatusBurned][lock.ID] = true
+	alm.locksByStatus[LockStatusBurnPending][lock.ID] = true
 
 	// P3-3: structured log for asset burn.
 	alm.bridge.logger.Info("asset burned", map[string]any{
@@ -1091,7 +1101,7 @@ func (alm *AssetLockManager) BurnAsset(ctx context.Context, lockID string) error
 	return nil
 }
 
-func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, burnBlockNumber uint64) error {
+func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, burnBlockNumber uint64, burnTxHash ...string) error {
 	if alm.IsStopped() {
 		return fmt.Errorf("asset lock manager has been stopped")
 	}
@@ -1103,7 +1113,7 @@ func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, bur
 		return fmt.Errorf("lock not found: %s", lockID)
 	}
 
-	if lock.Status != LockStatusBurned {
+	if lock.Status != LockStatusBurned && lock.Status != LockStatusBurnPending {
 		return fmt.Errorf("invalid lock status for unlocking: %d", lock.Status)
 	}
 
@@ -1130,6 +1140,61 @@ func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, bur
 	if !ok {
 		return fmt.Errorf("unlock refused: lock %s has no target adapter for chain %s (fail-closed)", lock.ID, lock.TargetChain)
 	}
+
+	// GHSA-xwvp C-13: bind the unlock to a real burn transaction for this lock.
+	// Resolve the transaction hash (explicit argument, attached BurnProof, or
+	// the hash recorded by BurnAsset), require the adapter to report it in the
+	// supplied block, and delegate field-level burn verification.
+	resolvedBurnHash := strings.ToLower(strings.TrimSpace(lock.BurnTxHash))
+	if len(burnTxHash) > 0 {
+		if h := strings.ToLower(strings.TrimSpace(burnTxHash[0])); h != "" {
+			if resolvedBurnHash != "" && h != resolvedBurnHash && (lock.BurnProof == nil || !strings.EqualFold(h, lock.BurnProof.TxHash)) {
+				return fmt.Errorf("unlock refused: burn tx hash %s does not match lock %s recorded burn %s", h, lock.ID, resolvedBurnHash)
+			}
+			resolvedBurnHash = h
+		}
+	}
+	if lock.BurnProof != nil && lock.BurnProof.TxHash != "" {
+		if resolvedBurnHash == "" {
+			resolvedBurnHash = strings.ToLower(strings.TrimSpace(lock.BurnProof.TxHash))
+		}
+		if lock.BurnProof.ChainID != "" && lock.BurnProof.ChainID != lock.TargetChain {
+			return fmt.Errorf("unlock refused: burn proof chain %s does not match lock target chain %s", lock.BurnProof.ChainID, lock.TargetChain)
+		}
+		if lock.BurnProof.Amount == nil || lock.Amount == nil || lock.BurnProof.Amount.Cmp(lock.Amount) != 0 {
+			return fmt.Errorf("unlock refused: burn proof amount does not match lock %s amount", lock.ID)
+		}
+	}
+	if resolvedBurnHash == "" {
+		return fmt.Errorf("unlock refused: lock %s has no burn transaction hash for inclusion verification (fail-closed)", lock.ID)
+	}
+	burnBlock, blockErr := targetAdapter.GetTransactionBlockNumber(ctx, resolvedBurnHash)
+	if blockErr != nil {
+		return fmt.Errorf("unlock refused: cannot locate burn tx %s for lock %s: %w", resolvedBurnHash, lock.ID, blockErr)
+	}
+	if burnBlock == 0 || burnBlock != burnBlockNumber {
+		return fmt.Errorf("unlock refused: burn tx %s for lock %s is at block %d, not supplied block %d", resolvedBurnHash, lock.ID, burnBlock, burnBlockNumber)
+	}
+	burnReq := &BurnVerificationRequest{
+		TxHash:      resolvedBurnHash,
+		ChainID:     lock.TargetChain,
+		Amount:      new(big.Int).Set(lock.Amount),
+		Beneficiary: lock.Owner,
+	}
+	if lock.BurnProof != nil {
+		burnReq.ValidatorAddr = lock.BurnProof.ValidatorAddr
+		burnReq.FundingEpoch = lock.BurnProof.FundingEpoch
+		burnReq.Signature = lock.BurnProof.Signature
+		burnReq.Beneficiary = lock.BurnProof.Beneficiary
+	}
+	verifiedBurn, verifyErr := targetAdapter.VerifyBurnTransaction(ctx, burnReq)
+	if verifyErr != nil {
+		return fmt.Errorf("unlock refused: burn tx %s verification failed for lock %s: %w", resolvedBurnHash, lock.ID, verifyErr)
+	}
+	if !verifiedBurn {
+		return fmt.Errorf("unlock refused: burn tx %s is not a verified burn for lock %s", resolvedBurnHash, lock.ID)
+	}
+
 	burnConfirmed, err := targetAdapter.HasSufficientConfirmations(ctx, burnBlockNumber)
 	if err != nil {
 		return fmt.Errorf("unlock refused: failed to verify burn confirmations for lock %s: %w", lock.ID, err)
@@ -1211,6 +1276,7 @@ func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, bur
 	lock.UnlockedAt = time.Now().Unix()
 
 	delete(alm.locksByStatus[LockStatusBurned], lock.ID)
+	delete(alm.locksByStatus[LockStatusBurnPending], lock.ID)
 	if alm.locksByStatus[LockStatusUnlocked] == nil {
 		alm.locksByStatus[LockStatusUnlocked] = make(map[string]bool)
 	}
@@ -1418,7 +1484,7 @@ func (alm *AssetLockManager) scanStaleLocks() {
 			return lock.LockedAt
 		case LockStatusMinted:
 			return lock.MintedAt
-		case LockStatusBurned:
+		case LockStatusBurned, LockStatusBurnPending:
 			return lock.BurnedAt
 		default:
 			return 0
@@ -1430,6 +1496,7 @@ func (alm *AssetLockManager) scanStaleLocks() {
 		LockStatusLocked,
 		LockStatusMinted,
 		LockStatusBurned,
+		LockStatusBurnPending,
 	}
 	for _, status := range staleStatuses {
 		ids := alm.locksByStatus[status]
@@ -2176,6 +2243,8 @@ func lockStatusName(s LockStatus) string {
 		return "Minted"
 	case LockStatusBurned:
 		return "Burned"
+	case LockStatusBurnPending:
+		return "BurnPending"
 	case LockStatusUnlocked:
 		return "Unlocked"
 	case LockStatusFailed:
