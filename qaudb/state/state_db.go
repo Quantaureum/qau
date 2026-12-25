@@ -642,6 +642,9 @@ type stateSnapshot struct {
 	dirtyAccounts    map[types.Address]*Account
 	dirtyStorage     map[types.Address]map[types.Hash]types.Hash
 	storageCache     map[storageCacheKey]types.Hash
+	// AUDIT (run-18): value of each slot at the start of the CURRENT
+	// transaction (before its first write), for EIP-2200 original-value gas.
+	txOriginalStorage map[storageCacheKey]types.Hash
 	accessList       *accessList
 	logs             []*Log
 	selfDestructs    map[types.Address]struct{}
@@ -776,6 +779,10 @@ type StateDB struct {
 	// Key = address + storage slot, Value = stored hash.
 	// Cleared on Commit (dirty values become committed) and RollbackToHeight.
 	storageCache map[storageCacheKey]types.Hash
+
+	// Transaction-start value of each slot written by the current transaction,
+	// used to answer EIP-2200 original-value reads (audit run-18).
+	txOriginalStorage map[storageCacheKey]types.Hash
 
 	// Verkle tree for state root computation
 	// audit-fix: integrated Verkle tree for proper state root calculation
@@ -958,6 +965,7 @@ func allocStateDB(database ...db.Database) *StateDB {
 		selfDestructs:             make(map[types.Address]struct{}),
 		selfDestructBeneficiaries: make(map[types.Address]types.Address),
 		transientStorage:          newTransientStorage(),
+		txOriginalStorage:         make(map[storageCacheKey]types.Hash),
 	}
 }
 
@@ -1986,6 +1994,13 @@ func (s *StateDB) SetStorage(addr types.Address, key, value types.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	cacheKey := storageCacheKey{addr: addr, key: key}
+	if _, seen := s.txOriginalStorage[cacheKey]; !seen {
+		if s.txOriginalStorage == nil {
+			s.txOriginalStorage = make(map[storageCacheKey]types.Hash)
+		}
+		s.txOriginalStorage[cacheKey] = s.getStorageLocked(addr, key)
+	}
 	if s.dirtyStorage[addr] == nil {
 		s.dirtyStorage[addr] = make(map[types.Hash]types.Hash)
 	}
@@ -2001,7 +2016,13 @@ func (s *StateDB) SetStorage(addr types.Address, key, value types.Hash) {
 func (s *StateDB) GetCommittedState(addr types.Address, key types.Hash) types.Hash {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.getCommittedStorageLocked(addr, key)
+	cacheKey := storageCacheKey{addr: addr, key: key}
+	if val, ok := s.txOriginalStorage[cacheKey]; ok {
+		return val
+	}
+	// Not yet written in this transaction: the transaction-start value is the
+	// current live value (which includes earlier transactions of this block).
+	return s.getStorageLocked(addr, key)
 }
 
 // getCommittedStorageLocked returns the committed storage value, bypassing
@@ -2900,6 +2921,7 @@ func (s *StateDB) Copy() *StateDB {
 		cacheAccessTime:        make(map[types.Address]int64),
 		cacheMaxSize:           s.cacheMaxSize,
 		storageCache:           make(map[storageCacheKey]types.Hash),
+		txOriginalStorage:      make(map[storageCacheKey]types.Hash),
 		historyRetentionBlocks: s.historyRetentionBlocks,
 		beforeImages:           make(map[uint64]map[types.Address]*accountBeforeImage),
 		// STATE- (2026-07-20): Deep-copy per-tx EIP state so the
@@ -3244,6 +3266,7 @@ func (s *StateDB) Snapshot() int {
 		// consensus divergence if a future code path writes dirty values to
 		// the cache (defense-in-depth).
 		storageCache: s.deepCopyStorageCacheLocked(),
+		txOriginalStorage: make(map[storageCacheKey]types.Hash),
 		// STATE- (2026-07-20): Capture per-tx EIP-2929 access list,
 		// logs, selfdestructs, and EIP-1153 transient storage so a sub-call
 		// revert rolls them back too. Without this, an attacker could
@@ -5746,6 +5769,7 @@ func (s *StateDB) clearTxStateLocked() {
 	s.selfDestructs = make(map[types.Address]struct{})
 	s.selfDestructBeneficiaries = make(map[types.Address]types.Address)
 	s.transientStorage = newTransientStorage()
+	s.txOriginalStorage = make(map[storageCacheKey]types.Hash)
 }
 
 // SnapAccountExport represents an exported account.
