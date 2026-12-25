@@ -7,32 +7,10 @@ import (
 	"github.com/quantaureum/qau/types"
 )
 
-func TestGHSAXwvpLeafHashLengthFraming(t *testing.T) {
-	a := NewLeafNode([]byte("a"), []byte("bc"))
-	b := NewLeafNode([]byte("ab"), []byte("c"))
-	if a.Hash() == b.Hash() {
-		t.Fatal("leaf hash collides under Key/Value re-partitioning")
-	}
-	// Primary vs suffix value re-partitioning must also collide only under
-	// the old unprefixed concatenation.
-	c := NewLeafNode([]byte("k"), []byte("value"))
-	c.SuffixValues = map[byte][]byte{0x01: []byte("x")}
-	c.recomputeHash()
-	d := NewLeafNode([]byte("k"), []byte("value\x01x"))
-	if c.Hash() == d.Hash() {
-		t.Fatal("leaf hash collides between SuffixValues and Value contents")
-	}
-}
-
-func TestGHSAXwvpExtensionHashBindsStemLen(t *testing.T) {
-	var stem [StemSize]byte
-	stem[0] = 0x42
-	child := types.Hash{0x01}
-	h := &sha3Hasher{}
-	if h.HashExtension(stem, 5, child) == h.HashExtension(stem, 6, child) {
-		t.Fatal("extension hash ignores StemLen")
-	}
-}
+// Note: leaf/extension hash-format changes are intentionally NOT enabled in
+// this deployment build because they alter the canonical Verkle state root
+// and require a coordinated state migration. Structural stem-boundary checks
+// remain enforced below.
 
 func TestGHSAXwvpExclusionRejectsOverlongExtensionAndForeignStemSuffix(t *testing.T) {
 	key := make([]byte, VerkleKeySize)
@@ -42,7 +20,7 @@ func TestGHSAXwvpExclusionRejectsOverlongExtensionAndForeignStemSuffix(t *testin
 		ExtensionStemLen: StemSize + 1,
 		ExtensionChild:   types.Hash{0x02},
 	}
-	hash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionStemLen, ev.ExtensionChild)
+	hash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionChild)
 	p := &VerkleProof{Key: key, Path: []types.Hash{hash}, ExclusionEvidence: ev}
 	if p.verifyExclusionEvidence(0) {
 		t.Fatal("overlong extension stem accepted as exclusion evidence")
