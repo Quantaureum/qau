@@ -495,6 +495,10 @@ type AuthManager struct {
 	// valid API keys, and empty shares are deleted by evictExpiredNoncesLocked.
 	nonceMu    sync.Mutex
 	seenNonces map[string]map[string]time.Time
+	// R25: optional persistent replay store. When wired by the node, consumed
+	// HMAC nonces are recorded there too so a restart cannot reopen the
+	// nonce replay window for signatures already accepted before the restart.
+	replayStore *AuthReplayStore
 	// P2P-R11-M05 (2026-07-20) FIX: per-IP brute-force protection.
 	// authFailures tracks consecutive failed authentications per IP. After
 	// MaxAuthFailures within AuthFailureWindow, the IP is locked out for
@@ -722,6 +726,14 @@ func (am *AuthManager) checkNonceReplayAndCapacity(apiKeyHash, nonce string) err
 	return nil
 }
 
+// SetAuthReplayStore wires a persistent replay cache into the HMAC nonce
+// path. It is safe to call before the RPC server starts accepting requests.
+func (am *AuthManager) SetAuthReplayStore(store *AuthReplayStore) {
+	am.nonceMu.Lock()
+	defer am.nonceMu.Unlock()
+	am.replayStore = store
+}
+
 // consumeNonce records a nonce as spent after successful HMAC verification.
 // The nonce is filed under the API key's own replay-cache share (audit
 // run-02 scoping), so a key filling its share denies only itself. Shares are
@@ -736,6 +748,14 @@ func (am *AuthManager) consumeNonce(apiKeyHash, nonce string, ts time.Time) erro
 	// signature was being verified. If so, this is a replay.
 	if _, seen := am.seenNonces[apiKeyHash][nonce]; seen {
 		return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
+	}
+	if am.replayStore != nil {
+		if err := am.replayStore.Reserve("hmac", apiKeyReplayAddress(apiKeyHash), nonce, nonceExpiry(ts)); err != nil {
+			if errors.Is(err, ErrAuthNonceReused) {
+				return NewError(ErrCodeUnauthorized, "nonce already used (replay detected)")
+			}
+			return NewError(ErrCodeUnauthorized, "nonce replay store unavailable")
+		}
 	}
 	share := am.seenNonces[apiKeyHash]
 	if share == nil {

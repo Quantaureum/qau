@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sort"
 )
 
 // ErrUnverifiableReshare is returned when legacy distributed reshare
@@ -45,7 +46,21 @@ type RefreshResult struct {
 }
 
 func GenerateRefreshDeltas(participantID int, allParticipantIDs []int, numS1Polys, numS2Polys, numT0Polys int) (*RefreshDeltas, error) {
+	return GenerateRefreshDeltasWithThreshold(participantID, allParticipantIDs, len(allParticipantIDs), numS1Polys, numS2Polys, numT0Polys)
+}
+
+// GenerateRefreshDeltasWithThreshold builds refresh deltas that form a
+// zero-sharing of degree threshold-1: every delta is the evaluation at the
+// recipient ID of a polynomial with a zero constant term. Any threshold-sized
+// subset of recipients therefore interpolates the same zero secret, which is
+// the invariant t-of-n refresh requires. Sampling arbitrary zero-sum values
+// (the previous behavior) produces a degree-(n-1) zero-sharing that only the
+// full participant set reconstructs correctly.
+func GenerateRefreshDeltasWithThreshold(participantID int, allParticipantIDs []int, threshold, numS1Polys, numS2Polys, numT0Polys int) (*RefreshDeltas, error) {
 	if len(allParticipantIDs) == 0 {
+		return nil, ErrInvalidConfig
+	}
+	if threshold < 1 || threshold > len(allParticipantIDs) {
 		return nil, ErrInvalidConfig
 	}
 
@@ -59,13 +74,13 @@ func GenerateRefreshDeltas(participantID int, allParticipantIDs []int, numS1Poly
 		t0Deltas[id] = make(PolyVec, numT0Polys)
 	}
 
-	if err := generateZeroSumDeltas(s1Deltas, allParticipantIDs, numS1Polys); err != nil {
+	if err := generateZeroSumDeltas(s1Deltas, allParticipantIDs, threshold, numS1Polys); err != nil {
 		return nil, fmt.Errorf("s1 delta generation failed: %w", err)
 	}
-	if err := generateZeroSumDeltas(s2Deltas, allParticipantIDs, numS2Polys); err != nil {
+	if err := generateZeroSumDeltas(s2Deltas, allParticipantIDs, threshold, numS2Polys); err != nil {
 		return nil, fmt.Errorf("s2 delta generation failed: %w", err)
 	}
-	if err := generateZeroSumDeltas(t0Deltas, allParticipantIDs, numT0Polys); err != nil {
+	if err := generateZeroSumDeltas(t0Deltas, allParticipantIDs, threshold, numT0Polys); err != nil {
 		return nil, fmt.Errorf("t0 delta generation failed: %w", err)
 	}
 
@@ -88,38 +103,70 @@ func GenerateRefreshDeltas(participantID int, allParticipantIDs []int, numS1Poly
 	}, nil
 }
 
-// generateZeroSumDeltas builds per-recipient deltas whose Lagrange-weighted
-// sum over the recipient IDs is zero: sum_i lambda_i * delta_i = 0 mod Q.
-// In Shamir t-of-n mode the group secret is reconstructed as sum_i lambda_i *
-// s_i, so only a Lagrange-weighted zero-sharing preserves the secret.
-func generateZeroSumDeltas(deltas map[int]PolyVec, ids []int, numPolys int) error {
+// generateZeroSumDeltas builds per-recipient deltas that are evaluations of
+// degree-(threshold-1) polynomials with a zero constant term. Every delta
+// subset of size threshold therefore interpolates to zero at x=0, preserving
+// the group secret for t-of-n Shamir reconstruction.
+func generateZeroSumDeltas(deltas map[int]PolyVec, ids []int, threshold, numPolys int) error {
 	n := len(ids)
-	if n == 0 {
+	if n == 0 || threshold < 1 || threshold > n {
 		return ErrInvalidConfig
 	}
-	coeffs := make([]int64, n)
-	for i, id := range ids {
-		coeffs[i] = lagrangeCoeff(id, ids)
-	}
-	lastInv := modInverse(coeffs[n-1], Q)
+	coeffs := make([]int64, threshold)
 
 	for p := 0; p < numPolys; p++ {
 		for c := 0; c < N; c++ {
-			sum := int64(0)
-			for i := 0; i < n-1; i++ {
+			coeffs[0] = 0
+			for k := 1; k < threshold; k++ {
 				var buf [4]byte
 				if _, err := rand.Read(buf[:]); err != nil {
 					return fmt.Errorf("random generation failed: %w", err)
 				}
-				val := int64(binary.LittleEndian.Uint32(buf[:])) % Q
-				deltas[ids[i]][p][c] = int32(val)
-				sum = (sum + val*coeffs[i]) % Q
+				coeffs[k] = int64(binary.LittleEndian.Uint32(buf[:])) % Q
 			}
-			lastVal := ((Q - sum) % Q * lastInv) % Q
-			deltas[ids[n-1]][p][c] = int32(lastVal)
+			for _, id := range ids {
+				x := int64(id) % Q
+				xPow := x
+				val := int64(0)
+				for k := 1; k < threshold; k++ {
+					val = (val + coeffs[k]*xPow) % Q
+					xPow = (xPow * x) % Q
+				}
+				deltas[id][p][c] = int32(val)
+			}
 		}
 	}
 
+	return nil
+}
+
+// verifyDegreeBoundedZeroSharing checks that the sender-provided deltas at
+// every recipient ID lie on one polynomial of degree < threshold with
+// polynomial(0) == 0. A sender that only satisfies the full-set weighted sum
+// can still hand different threshold subsets different secrets; this check
+// closes that gap.
+func verifyDegreeBoundedZeroSharing(deltas map[int]PolyVec, threshold int) error {
+	if len(deltas) == 0 || threshold < 1 || threshold > len(deltas) {
+		return ErrInvalidConfig
+	}
+	ids := make([]int, 0, len(deltas))
+	for id := range deltas {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	points := ids[:threshold]
+	values := make([]PolyVec, threshold)
+	for i, id := range points {
+		values[i] = deltas[id]
+	}
+	if !isPolyVecZero(evaluateSubShareAt(points, values, 0)) {
+		return fmt.Errorf("delta polynomial has a non-zero constant term")
+	}
+	for _, id := range ids[threshold:] {
+		if !polyVecEqual(evaluateSubShareAt(points, values, id), deltas[id]) {
+			return fmt.Errorf("delta at recipient %d is not on the degree-%d polynomial", id, threshold-1)
+		}
+	}
 	return nil
 }
 
@@ -154,13 +201,30 @@ func VerifyRefreshCommitment(deltas *RefreshDeltas) bool {
 }
 
 func ApplyRefreshDeltas(shares []*QTDShare, allDeltas []*RefreshDeltas) ([]*QTDShare, error) {
-	if len(shares) == 0 || len(allDeltas) == 0 {
+	return ApplyRefreshDeltasWithThreshold(shares, allDeltas, len(shares))
+}
+
+// ApplyRefreshDeltasWithThreshold applies refresh deltas after verifying that
+// each sender's deltas form a degree-(threshold-1) zero-sharing. This makes
+// every threshold-sized subset of refreshed shares interpolate to the same
+// (unchanged) group secret.
+func ApplyRefreshDeltasWithThreshold(shares []*QTDShare, allDeltas []*RefreshDeltas, threshold int) ([]*QTDShare, error) {
+	if len(shares) == 0 || len(allDeltas) == 0 || threshold < 1 || threshold > len(shares) {
 		return nil, ErrInvalidConfig
 	}
 
 	for _, d := range allDeltas {
 		if !VerifyRefreshCommitment(d) {
 			return nil, fmt.Errorf("%w: participant %d commitment mismatch", ErrRefreshFailed, d.ParticipantID)
+		}
+		if err := verifyDegreeBoundedZeroSharing(d.S1Deltas, threshold); err != nil {
+			return nil, fmt.Errorf("%w: sender %d s1 deltas: %v", ErrRefreshFailed, d.ParticipantID, err)
+		}
+		if err := verifyDegreeBoundedZeroSharing(d.S2Deltas, threshold); err != nil {
+			return nil, fmt.Errorf("%w: sender %d s2 deltas: %v", ErrRefreshFailed, d.ParticipantID, err)
+		}
+		if err := verifyDegreeBoundedZeroSharing(d.T0Deltas, threshold); err != nil {
+			return nil, fmt.Errorf("%w: sender %d t0 deltas: %v", ErrRefreshFailed, d.ParticipantID, err)
 		}
 	}
 

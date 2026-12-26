@@ -32,14 +32,14 @@ func (m *TSSManager) RefreshShares() error {
 
 	allDeltas := make([]*qtd.RefreshDeltas, len(participantIDs))
 	for i, id := range participantIDs {
-		deltas, err := qtd.GenerateRefreshDeltas(id, participantIDs, qtd.Dilithium3L, qtd.Dilithium3K, qtd.Dilithium3K)
+		deltas, err := qtd.GenerateRefreshDeltasWithThreshold(id, participantIDs, m.config.Threshold, qtd.Dilithium3L, qtd.Dilithium3K, qtd.Dilithium3K)
 		if err != nil {
 			return fmt.Errorf("%w: delta generation failed for participant %d: %v", ErrRefreshFailed, id, err)
 		}
 		allDeltas[i] = deltas
 	}
 
-	updatedShares, err := qtd.ApplyRefreshDeltas(oldShares, allDeltas)
+	updatedShares, err := qtd.ApplyRefreshDeltasWithThreshold(oldShares, allDeltas, m.config.Threshold)
 	if err != nil {
 		return fmt.Errorf("%w: apply deltas failed: %v", ErrRefreshFailed, err)
 	}

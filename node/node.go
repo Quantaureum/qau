@@ -4243,6 +4243,11 @@ func (n *Node) initRPC() (retErr error) {
 	// hot-reload can update its limits in place (nil when rate limiting is off).
 	n.rateLimiter = rateLimiter
 	n.rpcServer.SetAuthManager(n.authManager)
+	// R25: share the persistent replay store with the HMAC nonce cache so a
+	// node restart cannot reopen the replay window for accepted signatures.
+	if n.authManager != nil && n.authReplayStore != nil {
+		n.authManager.SetAuthReplayStore(n.authReplayStore)
+	}
 	// R6-security: ChainID validation is handled in the RPC request pipeline via chainInfo.NetworkID()
 
 	// API-key persistence + runtime key management (admin-gated RPC).
