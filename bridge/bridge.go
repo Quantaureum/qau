@@ -2415,9 +2415,10 @@ func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMe
 		msg.Expiration = msg.Timestamp + q.config.MessageExpiration
 	}
 
-	if msg.Status == "" {
-		msg.Status = MessageStatusPending
-	}
+	// R24: external submissions always enter as PENDING. A caller-supplied
+	// VERIFIED/EXECUTING status would otherwise bypass confirmation and
+	// validator gates and be picked up by the VERIFIED retry loop.
+	msg.Status = MessageStatusPending
 
 	// Store message in memory
 	q.messages[msg.ID] = msg
