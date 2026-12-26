@@ -316,8 +316,14 @@ func VerifyMultiSigAuthorization(tx *Transaction, signerRoster [][]byte) error {
 	if tx.Type != TxTypeMultiSig {
 		return fmt.Errorf("%w: VerifyMultiSigAuthorization called on non-MultiSig tx type 0x%x", ErrAuthUnknownTxType, byte(tx.Type))
 	}
+	if tx.MultiSigRequiredSigs == 0 {
+		return fmt.Errorf("%w: required_sigs must be >= 1", ErrAuthInvalidSignature)
+	}
 	if tx.MultiSigRequiredSigs > tx.MultiSigTotalSigners {
 		return fmt.Errorf("%w: required_sigs (%d) exceeds total_signers (%d)", ErrAuthInvalidSignature, tx.MultiSigRequiredSigs, tx.MultiSigTotalSigners)
+	}
+	if needed := (int(tx.MultiSigTotalSigners) + 7) / 8; len(tx.MultiSigSignerBitmap) < needed {
+		return fmt.Errorf("%w: signer bitmap length %d too short for %d signers", ErrAuthInvalidSignature, len(tx.MultiSigSignerBitmap), tx.MultiSigTotalSigners)
 	}
 	if len(tx.MultiSigSignatures) < tx.MultiSigRequiredSigs {
 		return fmt.Errorf("%w: collected signatures (%d) < required (%d)", ErrAuthInvalidSignature, len(tx.MultiSigSignatures), tx.MultiSigRequiredSigs)
