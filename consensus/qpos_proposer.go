@@ -345,6 +345,9 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 					q.coldStartEpochs[epoch] = struct{}{}
 				}
 			}
+			// Re-read the epoch seed under the write lock after any concurrent
+			// canonical import may have replaced the source-epoch accumulator.
+			seed, _ = q.epochSeedLocked(epoch)
 			q.mu.Unlock()
 		} else {
 			q.mu.RUnlock()
