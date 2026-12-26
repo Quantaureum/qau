@@ -3342,7 +3342,27 @@ func (s *StateDB) RevertToSnapshot(id int) {
 	// audit-fix CRITICAL: deep-copy to prevent aliasing
 	// Previous code directly assigned snapshot maps to dirty state, causing
 	// subsequent modifications to corrupt the snapshot data.
+	// R24-CRITICAL: accountCache and dirtyAccounts can share *Account pointers
+	// (getAccountLocked returns the cached pointer, which SetBalance/SetNonce
+	// mutate in place and store in dirtyAccounts). Restoring dirtyAccounts
+	// alone leaves the reverted mutations visible through the cache. Drop
+	// cache entries whose dirty state existed only after the snapshot and
+	// re-point cached entries at the restored copies.
+	oldDirty := s.dirtyAccounts
 	s.dirtyAccounts = s.deepCopyAccountsMap(snap.dirtyAccounts)
+	for addr := range oldDirty {
+		if _, stillDirty := s.dirtyAccounts[addr]; !stillDirty {
+			delete(s.accountCache, addr)
+			delete(s.cacheAccessTime, addr)
+		}
+	}
+	for addr, acc := range s.dirtyAccounts {
+		if _, cached := s.accountCache[addr]; cached {
+			accCopy := *acc
+			accCopy.Balance = new(big.Int).Set(acc.Balance)
+			s.accountCache[addr] = &accCopy
+		}
+	}
 	s.dirtyStorage = s.deepCopyStorageMap(snap.dirtyStorage)
 	// STATE- (2026-07-20): Restore storageCache to its state at
 	// snapshot time. Without this, cache entries populated during the
