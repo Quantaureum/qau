@@ -653,7 +653,9 @@ func (v *MessageValidator) ValidateMessage(msg *Message) error {
 		// SECURITY (audit 2026-06-24, M-6): Use message content hash for replay
 		// protection instead of From field, which can be spoofed.
 		msgHash := sha3.Sum256(msg.Payload)
-		key := fmt.Sprintf("%x-%d", msgHash[:], msg.Type)
+		// R24: same content from two different senders must not collide in
+		// the replay table (From is assigned by the transport layer).
+		key := fmt.Sprintf("%s-%x-%d", msg.From, msgHash[:], msg.Type)
 
 		// MEDIUM FIX: Use mutex-protected map for atomic Load-Compare-Store
 		// This prevents race conditions where two goroutines could simultaneously
@@ -805,7 +807,10 @@ func (v *MessageValidator) ValidateMessage(msg *Message) error {
 		!isTDilithium3SigningMessageType(msg.Type) &&
 		msg.Type != MsgTypeTDilithium3DKGActivationCertificate &&
 		msg.Type != MsgTypeTDilithium3ProposalTrigger {
-		msgHash := fmt.Sprintf("%x-%d", sha3.Sum256(msg.Payload), msg.Type)
+		// R24: bind content dedup to the transport-authenticated sender so a
+		// peer cannot pre-insert a deterministic payload (e.g. a seal
+		// request) to suppress the legitimate sender's message.
+		msgHash := fmt.Sprintf("%s-%x-%d", msg.From, sha3.Sum256(msg.Payload), msg.Type)
 		if v.IsDuplicate(msgHash) {
 			return ErrDuplicateMessage
 		}
