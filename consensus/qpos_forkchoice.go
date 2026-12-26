@@ -1596,6 +1596,12 @@ func (q *QPOS) reanchorSlotRoots(roots map[uint64]types.Hash, vrfAccUpdates map[
 		for k := range q.committeeCache {
 			delete(q.committeeCache, k)
 		}
+		// R25: the weighted proposer table folds the epoch liveness exclusion
+		// set at build time, so a reorg that rewrites the attestation census
+		// must drop cached tables too or nodes diverge on the proposer.
+		for k := range q.weightedCumCache {
+			delete(q.weightedCumCache, k)
+		}
 		// Only the accepted path reaches here: capture the QTD finality engine
 		// and the applied roots for the post-unlock re-drive.
 		qfs = q.qtdFinality

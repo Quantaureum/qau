@@ -43,6 +43,11 @@ const (
 	// maxUnverifiedPerIP bounds how many ENR-less candidates a single IP may
 	// occupy in the quarantine pool, preventing candidate-pool churn floods.
 	maxUnverifiedPerIP = 4
+
+	// unverifiedCandidateTTL bounds how long an ENR-less candidate stays in
+	// the quarantine pool without any activity. R25: an unauthenticated
+	// NEIGHBORS response could otherwise fill all 256 slots permanently.
+	unverifiedCandidateTTL = 5 * time.Minute
 )
 
 var (
@@ -340,7 +345,14 @@ func (t *Table) addUnverified(n *enode.Node) error {
 	}
 	if existing, ok := t.unverified[n.ID()]; ok {
 		existing.node = n
+		existing.added = time.Now()
 		return nil
+	}
+	now := time.Now()
+	for id, c := range t.unverified {
+		if now.Sub(c.added) > unverifiedCandidateTTL {
+			delete(t.unverified, id)
+		}
 	}
 	if ip := n.IP(); ip != nil {
 		ipStr := ip.String()
@@ -358,10 +370,24 @@ func (t *Table) addUnverified(n *enode.Node) error {
 		}
 	}
 	if len(t.unverified) >= maxUnverifiedCandidates {
-		// Fail closed: never evict existing candidates just to admit new ones.
-		return nil
+		// R25: evict the oldest candidate so stale/quarantine-filling entries
+		// cannot permanently block new ENR-less peers from discovery.
+		var oldestID enode.ID
+		var oldest time.Time
+		first := true
+		for id, c := range t.unverified {
+			if first || c.added.Before(oldest) {
+				oldestID = id
+				oldest = c.added
+				first = false
+			}
+		}
+		if first {
+			return nil
+		}
+		delete(t.unverified, oldestID)
 	}
-	t.unverified[n.ID()] = &unverifiedCandidate{node: n, added: time.Now()}
+	t.unverified[n.ID()] = &unverifiedCandidate{node: n, added: now}
 	return nil
 }
 

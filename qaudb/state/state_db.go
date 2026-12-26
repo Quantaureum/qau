@@ -2463,8 +2463,9 @@ func (s *StateDB) Commit(blockHeight ...uint64) (types.Hash, error) {
 			return types.Hash{}, fmt.Errorf("failed to write contract code hash=%x to batch: %w", codeHash[:8], err)
 		}
 	}
-	// Clear pending code writes — they're now in the batch.
-	s.pendingCodeWrites = make(map[types.Hash][]byte)
+	// R25: pendingCodeWrites is cleared only after batch.Write() succeeds
+	// (in the post-commit cleanup below). Clearing it here meant a failed
+	// write dropped the code blobs while keeping dirty accounts for retry.
 
 	// Commit storage
 	// SECURITY FIX: Added 0xFF separator to match GetStorage for consistent key format

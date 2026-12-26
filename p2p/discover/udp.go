@@ -801,7 +801,32 @@ func (t *UDPTransport) markVerified(ip string) {
 	if t.verifiedPeers == nil {
 		t.verifiedPeers = make(map[string]time.Time)
 	}
-	t.verifiedPeers[ip] = time.Now()
+	now := time.Now()
+	if _, exists := t.verifiedPeers[ip]; !exists && len(t.verifiedPeers) >= rateLimiterMaxEntries {
+		cutoff := now.Add(-verifiedPeerTTL)
+		for k, v := range t.verifiedPeers {
+			if v.Before(cutoff) {
+				delete(t.verifiedPeers, k)
+			}
+		}
+		for len(t.verifiedPeers) >= rateLimiterMaxEntries {
+			var oldestKey string
+			var oldest time.Time
+			first := true
+			for k, v := range t.verifiedPeers {
+				if first || v.Before(oldest) {
+					oldestKey = k
+					oldest = v
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(t.verifiedPeers, oldestKey)
+		}
+	}
+	t.verifiedPeers[ip] = now
 }
 
 // isVerified checks if an IP has recently sent a PING (endpoint proof).
