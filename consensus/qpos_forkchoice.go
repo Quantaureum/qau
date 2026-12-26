@@ -513,48 +513,41 @@ func (q *QPOS) setEpochBlockRootLocked(epoch uint64, blockRoot types.Hash) {
 	// any future seed changes and for the epochBlockRoots consumers like
 	// tryUpdateFinality.)
 	delete(q.shuffleCache, epoch+1)
-	// AUDIT (2026) CORE B-2 FIX: Prune epochBlockRoots to prevent
-	// unbounded memory growth. tryUpdateFinality only looks at prevEpoch =
-	// currentEpoch - 1, so entries older than finalizedEpoch - 1 are never
-	// read again. Prune when the map exceeds a reasonable threshold.
+	// AUDIT (2026) CORE B-2 FIX / R4-CORE-03 / R104-EPOCHROOT-PRUNE-JUSTIFIED:
+	// Prune epochBlockRoots to bound memory without deleting roots still needed
+	// by followers whose justified checkpoint lags the tip.
 	//
-	// AUDIT (2026) R4-CORE-03 FIX: The previous pruning cutoff was fixed
-	// at finalizedEpoch-1. When finality stalls (e.g., network partition,
-	// supermajority offline), finalizedEpoch stops advancing but the chain
-	// keeps producing blocks → epochBlockRoots grows without bound. Now we
-	// also prune based on the current epoch: entries older than
-	// currentEpoch-3 are safe to prune because tryUpdateFinality only reads
-	// prevEpoch = currentEpoch-1. Take the MAX of the two cutoffs.
+	// The old cutoff was finalizedEpoch-1 (and an inert wall-clock branch),
+	// which kept every entry above finalized-1 and deleted everything below
+	// it. When nodes restarted or diverged with different justified checkpoints,
+	// a node with a higher finalized epoch pruned the older Source.Epoch roots
+	// that lagging peers still attested with; ProcessAttestation then rejected
+	// those valid votes fail-closed (CONS-003) and finality froze cluster-wide.
+	//
+	// Retain the recent EpochRootRetentionEpochs window regardless of local
+	// finality, and always keep the justified/finalized checkpoints and their
+	// immediate predecessors (in-flight votes use Source = justifiedEpoch).
 	if len(q.epochBlockRoots) > 10 {
-		pruneCutoff := epoch
-		if q.finalizedEpoch > 1 {
-			pruneCutoff = q.finalizedEpoch - 1
+		retentionCutoff := uint64(0)
+		if epoch > EpochRootRetentionEpochs {
+			retentionCutoff = epoch - EpochRootRetentionEpochs
 		}
-		// R4-CORE-03: When finality stalls, fall back to a wall-clock
-		// cutoff based on the current epoch. Keep the last 3 epochs.
-		// NOTE: q.currentEpoch is currently never updated (dead); the branch
-		// is kept inert rather than removed pending a decision on reviving
-		// the field (see docs/qpos-weighted-consensus-plan.md).
-		if q.currentEpoch > 3 {
-			wallClockCutoff := q.currentEpoch - 3
-			if wallClockCutoff > pruneCutoff {
-				pruneCutoff = wallClockCutoff
+		protected := map[uint64]bool{}
+		addProtected := func(e uint64) {
+			if e > 0 {
+				protected[e] = true
+				if e > 1 {
+					protected[e-1] = true
+				}
 			}
 		}
-		// R104-EPOCHROOT-PRUNE-JUSTIFIED FIX (2026-08-31): NEVER prune the
-		// justified checkpoint epoch (nor its predecessor). Casper votes
-		// created after a restart carry Source.Epoch = justifiedEpoch, and
-		// ProcessAttestation hard-rejects them when the canonical root for
-		// that epoch is missing (fail-closed CONS-003 binding). With
-		// finalizedEpoch == 0 the old logic effectively kept only the
-		// newest root: every SetEpochBlockRoot(e) deleted everything below
-		// e, so justified could never advance again.
-		if q.justifiedEpoch > 1 && q.justifiedEpoch-1 < pruneCutoff {
-			pruneCutoff = q.justifiedEpoch - 1
-		}
-		for e := range q.epochBlockRoots {
-			if e < pruneCutoff {
-				delete(q.epochBlockRoots, e)
+		addProtected(q.justifiedEpoch)
+		addProtected(q.finalizedEpoch)
+		if retentionCutoff > 0 {
+			for e := range q.epochBlockRoots {
+				if e < retentionCutoff && !protected[e] {
+					delete(q.epochBlockRoots, e)
+				}
 			}
 		}
 	}

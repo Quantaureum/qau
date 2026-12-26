@@ -3,6 +3,15 @@ package consensus
 
 import "github.com/quantaureum/qau/types"
 
+// EpochRootRetentionEpochs is the number of recent completed epochs whose
+// canonical boundary roots QPOS retains for CONS-003 source-root validation.
+// Divergent local justified checkpoints are a normal consequence of restarts
+// and short partitions: peers may still vote with an older Source.Epoch until
+// they observe a 2/3 quorum and advance. Pruning those roots makes their valid
+// votes fail-closed and freezes finality. Retain a bounded window (small:
+// one 32-byte hash per epoch) and backfill the same window on startup.
+const EpochRootRetentionEpochs uint64 = 256
+
 // R101-FINALITY-RESUME (2026-08-30)
 //
 // Symptom (mainnet, reproduced in TestR101_*): after any node restart at a

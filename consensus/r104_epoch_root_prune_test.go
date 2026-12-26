@@ -49,20 +49,23 @@ func TestR104_PruneAfterJustifyAdvances(t *testing.T) {
 	q, _ := setupQPOSWithKeys(4)
 
 	q.mu.Lock()
-	q.justifiedEpoch = 70
-	q.finalizedEpoch = 68
+	q.justifiedEpoch = 1070
+	q.finalizedEpoch = 1068
 	q.mu.Unlock()
 
-	for e := uint64(60); e <= 90; e++ {
+	for e := uint64(700); e <= 1090; e++ {
 		q.SetEpochBlockRoot(e, types.Hash{byte(e)})
 	}
 
-	if !q.HasEpochRoot(69) {
+	if !q.HasEpochRoot(1069) {
 		t.Fatal("justified-1 root must survive prune")
 	}
-	// Old epochs before the justified guard window may be pruned; assert at
-	// least one old entry is gone so the prune still bounds growth.
-	if q.HasEpochRoot(60) && q.HasEpochRoot(61) && q.HasEpochRoot(62) {
+	if !q.HasEpochRoot(1070) {
+		t.Fatal("justified checkpoint root must survive prune")
+	}
+	// Roots outside both the retention window and the protected checkpoint
+	// window are still pruned so memory stays bounded.
+	if q.HasEpochRoot(700) || q.HasEpochRoot(701) || q.HasEpochRoot(702) {
 		t.Fatal("prune never removed pre-justified roots — memory would grow unbounded")
 	}
 }
