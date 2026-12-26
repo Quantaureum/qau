@@ -148,32 +148,26 @@ func (q *QPOS) tryUpdateFinality() {
 				}
 				continue
 			}
-			if att.Source.Epoch > q.justifiedEpoch {
-				// Source must be an already-justified checkpoint. If the
-				// attester claims a Source epoch we haven't justified yet,
-				// the attestation is invalid.
-				if fdiag {
-					dskipped[2]++
-				}
-				continue
-			}
+			// The Source checkpoint need not be this node's CURRENT
+			// justifiedEpoch: peers that are one or more epochs ahead may
+			// legitimately attest with a newer Source until we catch up.
+			// Safety is preserved by the canonical Source.Root binding below
+			// (and by Source.Epoch < Target.Epoch above); requiring
+			// Source.Epoch <= local justifiedEpoch froze lagging nodes
+			// permanently once cluster checkpoints diverged.
 			// CONS-003 (R8 2026-07-19 FIX): Bind att.Source.Root to the
-			// canonical justified root. The previous check only validated
-			// that att.Source.Epoch <= q.justifiedEpoch (the epoch NUMBER),
-			// but did NOT verify that att.Source.Root matches the canonical
-			// root recorded for that epoch. This violates Casper FFG
-			// accountable safety: an attacker could craft an attestation
-			// with Source.Epoch = a justified epoch, but Source.Root = a
-			// non-canonical root. Such an attestation would pass the
-			// epoch-number check and contribute weight toward justifying a
-			// Target that descends from a conflicting fork — enabling two
-			// conflicting checkpoints to both reach 2/3 supermajority
-			// (accountable safety failure). Now: for Source.Epoch > 0,
-			// require att.Source.Root to match the canonical root from
-			// getEpochBlockRootLocked(). Genesis epoch (Source.Epoch == 0)
-			// is exempted because the genesis root is fixed at node startup
-			// via genesis.json and is not stored in epochBlockRoots; nodes
-			// with a different genesis root are on a different chain anyway.
+			// canonical epoch root. The epoch-number check alone cannot stop
+			// an attestation whose Source.Epoch names a real epoch but whose
+			// Source.Root commits to a conflicting fork. Requiring
+			// Source.Root == getEpochBlockRootLocked(Source.Epoch) preserves
+			// accountable safety while allowing a lagging node to count
+			// votes from peers whose justified checkpoint is ahead of its
+			// own (the root is canonical chain data, backed on startup by
+			// the R101 retention-window backfill). Genesis epoch
+			// (Source.Epoch == 0) is exempted because the genesis root is
+			// fixed at node startup via genesis.json. Values are protected
+			// from pruning for the retention window; for Source.Epoch > 0,
+			// a missing root still fails closed.
 			if att.Source.Epoch > 0 {
 				canonicalSourceRoot := q.getEpochBlockRootLocked(att.Source.Epoch)
 				if canonicalSourceRoot == (types.Hash{}) {
