@@ -1766,7 +1766,10 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 				// Re-executing it could double-mint/double-unlock, so fail
 				// closed: mark FAILED for operator review instead of
 				// restoring it to the retry pipeline.
+				claimedSkip := false
 				if (status == MessageStatusVerified || status == MessageStatusExecuting) && claimChecker != nil && claimChecker.IsExecutionClaimed(msg.ID) {
+					claimedSkip = true
+					q.markFinalized(msg.ID)
 					if err := q.store.UpdateMessageStatus(ctx, msg.ID, status, MessageStatusFailed); err != nil {
 						q.logger.Warn("bridge: cannot move claimed message to FAILED on restore; leaving it un-retried (fail-closed)",
 							map[string]any{"message_id": msg.ID, "error": err.Error()})
@@ -1794,7 +1797,13 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 				// Terminal statuses (EXECUTED, EXPIRED) are NOT restored — they
 				// require no further processing. EXECUTING is restored as
 				// VERIFIED via the revert above (GHSA-w3wp-c3p7-qvpj).
+				// R28: a durably claimed message must never re-enter the retry
+				// pipeline on restore, and FAILED is retried — so skip it here
+				// entirely (the durable FAILED status stays for operator review).
 				if restoreStatus == MessageStatusPending || restoreStatus == MessageStatusVerified || restoreStatus == MessageStatusFailed {
+					if claimedSkip {
+						continue
+					}
 					q.messages[msg.ID] = msg
 					q.ensureStatusMap(restoreStatus)[msg.ID] = true
 					// R10-BR-002 FIX: Lazy-init inner per-chain maps, matching
