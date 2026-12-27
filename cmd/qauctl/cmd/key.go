@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,22 +69,43 @@ func newKeyListCmd() *cobra.Command {
 
 func newKeyImportCmd() *cobra.Command {
 	var passwordFile string
+	var keyFile string
 	cmd := &cobra.Command{
-		Use:   "import <private-key-hex>",
+		Use:   "import [<private-key-hex>]",
 		Short: "Import a private key",
-		Long:  "Import a private key from hex format and save it encrypted.",
-		Args:  cobra.ExactArgs(1),
+		Long:  "Import a private key from hex format and save it encrypted. Prefer --key-file (or stdin with `-`) so the raw key never appears in argv or shell history.",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if (len(args) == 1) == (keyFile != "") {
+				return fmt.Errorf("provide the private key either as an argument or with --key-file (not both)")
+			}
 			pwd, err := resolvePassword(passwordFile, "Enter password for key encryption: ", true)
 			if err != nil {
 				return err
 			}
 			defer crypto.ZeroBytesSecure(pwd)
-			return importKey(args[0], pwd)
+			keyHex := ""
+			if keyFile != "" {
+				var raw []byte
+				if keyFile == "-" {
+					raw, err = io.ReadAll(os.Stdin)
+				} else {
+					raw, err = os.ReadFile(keyFile)
+				}
+				if err != nil {
+					return fmt.Errorf("failed to read key file: %w", err)
+				}
+				defer crypto.ZeroBytesSecure(raw)
+				keyHex = strings.TrimSpace(string(raw))
+			} else {
+				keyHex = args[0]
+			}
+			return importKey(keyHex, pwd)
 		},
 	}
 	// AUDIT (2026) KEYS-12: Use --password-file instead of --password.
 	cmd.Flags().StringVar(&passwordFile, "password-file", "", "Read password from file (alternatives: QAU_KEYSTORE_PASSWORD env var or interactive prompt)")
+	cmd.Flags().StringVar(&keyFile, "key-file", "", "Read the private key hex from a file (use \"-\" for stdin) instead of argv")
 	return cmd
 }
 
