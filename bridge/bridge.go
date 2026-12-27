@@ -2925,19 +2925,21 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 	// Moving both after persist ensures the message can be retried on failure.
 	q.mu.Unlock()
 
-	// Persist final status; roll back in-memory on failure
+	// Persist final status. ExecuteMessage has already succeeded on the target
+	// chain, so the in-memory status MUST stay EXECUTED even if persistence
+	// fails: rolling it back to VERIFIED would let the VERIFIED retry loop
+	// re-execute a bridge message that was already minted/unlocked.
 	if q.store != nil {
 		if err := q.store.UpdateMessageStatus(ctx, msg.ID, oldStatus, newStatus); err != nil {
 			q.mu.Lock()
-			msg.Status = oldStatus
-			// audit-fix NEW-15: rollback internal message status on persist failure.
-			if internalMsg, ok := q.messages[msg.ID]; ok {
-				internalMsg.Status = oldStatus
-			}
-			delete(q.messagesByStatus[newStatus], msg.ID)
-			q.ensureStatusMap(oldStatus)[msg.ID] = true
+			q.markFinalized(msg.ID)
 			q.mu.Unlock()
-			return fmt.Errorf("failed to persist final status %s: %w", newStatus, err)
+			q.logger.Error("message executed but final status persist failed; keeping EXECUTED in memory to prevent re-execution", map[string]any{
+				"messageID": msg.ID,
+				"status":    string(newStatus),
+				"error":     err.Error(),
+			})
+			return fmt.Errorf("message executed but failed to persist final status %s: %w", newStatus, err)
 		}
 	}
 

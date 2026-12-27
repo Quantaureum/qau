@@ -69,6 +69,13 @@ const (
 	// PING sources cannot fill the global semaphore and starve honest peers'
 	// endpoint verification.
 	maxConcurrentVerificationPINGsPerIP = 4
+
+	// verificationSlotTTL is the maximum lifetime of an in-flight
+	// verification slot regardless of whether the pending request has been
+	// swept yet. A spoofed source never answers the verification PING, so
+	// without an independent expiry the slot would stay pinned until the
+	// 30s pending-cleanup ticker runs.
+	verificationSlotTTL = udpRespTimeout + time.Second
 )
 
 var (
@@ -166,6 +173,13 @@ type UDPTransport struct {
 	// many-source PING flood cannot fill the shared pending table.
 	// Guarded by rateLimiterMu.
 	verificationInFlightTotal int
+
+	// verificationInFlightAt records when each source IP last acquired a
+	// verification slot. Slots older than verificationSlotTTL are reclaimed
+	// by tryAcquireVerificationSlot so spoofed-source PINGs cannot pin the
+	// global pool while waiting for the coarse pending-cleanup ticker.
+	// Guarded by rateLimiterMu.
+	verificationInFlightAt map[string]time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -755,6 +769,10 @@ func (t *UDPTransport) tryAcquireVerificationSlot(ip string) bool {
 	if t.verificationInFlight == nil {
 		t.verificationInFlight = make(map[string]int)
 	}
+	if t.verificationInFlightAt == nil {
+		t.verificationInFlightAt = make(map[string]time.Time)
+	}
+	t.pruneExpiredVerificationSlotsLocked(time.Now())
 	if t.verificationInFlight[ip] >= maxConcurrentVerificationPINGsPerIP {
 		return false
 	}
@@ -767,7 +785,28 @@ func (t *UDPTransport) tryAcquireVerificationSlot(ip string) bool {
 	}
 	t.verificationInFlight[ip]++
 	t.verificationInFlightTotal++
+	t.verificationInFlightAt[ip] = time.Now()
 	return true
+}
+
+// pruneExpiredVerificationSlotsLocked reclaims slots whose owner never
+// completed the PING/PONG exchange within verificationSlotTTL. Caller must
+// hold rateLimiterMu.
+func (t *UDPTransport) pruneExpiredVerificationSlotsLocked(now time.Time) {
+	for ip, at := range t.verificationInFlightAt {
+		if now.Sub(at) < verificationSlotTTL {
+			continue
+		}
+		if n := t.verificationInFlight[ip]; n > 0 {
+			if t.verificationInFlightTotal >= n {
+				t.verificationInFlightTotal -= n
+			} else {
+				t.verificationInFlightTotal = 0
+			}
+			delete(t.verificationInFlight, ip)
+		}
+		delete(t.verificationInFlightAt, ip)
+	}
 }
 
 // releaseVerificationSlot frees one per-IP verification PING slot.
@@ -775,8 +814,13 @@ func (t *UDPTransport) releaseVerificationSlot(ip string) {
 	t.rateLimiterMu.Lock()
 	defer t.rateLimiterMu.Unlock()
 
-	if n := t.verificationInFlight[ip]; n <= 1 {
+	n := t.verificationInFlight[ip]
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
 		delete(t.verificationInFlight, ip)
+		delete(t.verificationInFlightAt, ip)
 	} else {
 		t.verificationInFlight[ip] = n - 1
 	}
