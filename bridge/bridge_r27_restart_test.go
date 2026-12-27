@@ -61,6 +61,9 @@ func TestR27_ClaimedExecutionIsNotReexecutedAfterRestart(t *testing.T) {
 	if got := qnt09LiveStatus(b2, "r27-claim-1"); got == MessageStatusVerified {
 		t.Fatalf("claimed message restored as VERIFIED after restart (status=%s)", got)
 	}
+	if _, requeued := b2.messages["r27-claim-1"]; requeued {
+		t.Fatal("durably claimed message was re-queued into the live retry pipeline after restart")
+	}
 	dst2 := &qnt09GatedAdapter{chainID: "r27-dst"}
 	src2 := &qnt09GatedAdapter{chainID: "r27-src"}
 	b2.adapters["r27-src"] = src2

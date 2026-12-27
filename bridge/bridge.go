@@ -1766,9 +1766,8 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 				// Re-executing it could double-mint/double-unlock, so fail
 				// closed: mark FAILED for operator review instead of
 				// restoring it to the retry pipeline.
-				claimedSkip := false
-				if (status == MessageStatusVerified || status == MessageStatusExecuting) && claimChecker != nil && claimChecker.IsExecutionClaimed(msg.ID) {
-					claimedSkip = true
+				claimedSkip := claimChecker != nil && claimChecker.IsExecutionClaimed(msg.ID)
+				if claimedSkip && (status == MessageStatusVerified || status == MessageStatusExecuting) {
 					q.markFinalized(msg.ID)
 					if err := q.store.UpdateMessageStatus(ctx, msg.ID, status, MessageStatusFailed); err != nil {
 						q.logger.Warn("bridge: cannot move claimed message to FAILED on restore; leaving it un-retried (fail-closed)",

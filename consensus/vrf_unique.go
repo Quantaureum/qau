@@ -26,7 +26,8 @@ import (
 // verified, so blocks are still proposer-authenticated, but changing K no
 // longer changes the output: a proposer has exactly one output per seed and
 // cannot grind. Before activation the legacy proof-derived output is kept
-// byte-identical for historical replay. 0 disables the v2 derivation.
+// byte-identical for historical replay. 0 (default) enables the unique v2
+// derivation from epoch 0 (fail-closed); a non-zero value schedules it.
 //
 // Residual property (documented in docs/RANDOMNESS-API.md): v2 output is not
 // secret-derived; it becomes computable as soon as the seed (parent block
@@ -49,7 +50,7 @@ func VRFUniqueOutputActivation() uint64 {
 
 func vrfUniqueOutputActive(epoch uint64) bool {
 	a := vrfUniqueOutputActivationEpoch.Load()
-	return a != 0 && epoch >= a
+	return a == 0 || epoch >= a
 }
 
 // computeVRFOutputUniqueV2 derives the unique, non-grindable v2 output from
