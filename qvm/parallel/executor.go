@@ -316,12 +316,16 @@ func (pe *ParallelExecutor) ExecuteBlock(
 
 	select {
 	case <-pe.scheduler.Done():
-		// All transactions completed successfully
+		// All transactions completed successfully; stop and join every worker
+		// before applying state so a lingering worker from this block can
+		// never pop a transaction from the next ExecuteBlock call.
+		close(pe.stopCh)
+		<-done
 	case <-done:
 		// Workers finished (possibly due to error)
 	case err := <-pe.errCh:
 		close(pe.stopCh)
-		pe.wg.Wait()
+		<-done
 		return nil, err
 	}
 

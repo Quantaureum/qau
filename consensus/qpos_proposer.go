@@ -519,17 +519,36 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 
 	if q.HasChambers() {
 		if !q.CanPropose(proposerIdx, slot) {
-			for offset := 1; offset < len(shuffledCopy); offset++ {
-				altIdx := shuffledCopy[(int(slotInEpoch)+offset)%len(shuffledCopy)]
-				if altIdx >= n {
-					altIdx = altIdx % n
+			// R28-LOW: chamber fallback must enforce the same slashed/inactive
+			// eligibility as the primary selection, and prefer non-excluded
+			// candidates while keeping the legacy fail-open fallback when every
+			// eligible candidate is excluded by the liveness gate.
+			pickChamberAlt := func(skipExcluded bool) *Validator {
+				for offset := 1; offset < len(shuffledCopy); offset++ {
+					altIdx := shuffledCopy[(int(slotInEpoch)+offset)%len(shuffledCopy)]
+					if altIdx >= n {
+						altIdx = altIdx % n
+					}
+					if q.IsSlashed(altIdx) || !isValidatorActive(validators, altIdx) {
+						continue
+					}
+					if skipExcluded && proposerLivenessExcludedIdx(excluded, validators, altIdx) {
+						continue
+					}
+					if q.CanPropose(altIdx, slot) {
+						// audit-fix MEDIUM-1: Use local `validators` snapshot captured
+						// under q.mu instead of q.validators, which may have been
+						// replaced by updateValidatorSet after the lock was released.
+						return validators.GetValidatorByIndex(altIdx)
+					}
 				}
-				if q.CanPropose(altIdx, slot) {
-					// audit-fix MEDIUM-1: Use local `validators` snapshot captured
-					// under q.mu instead of q.validators, which may have been
-					// replaced by updateValidatorSet after the lock was released.
-					proposer = validators.GetValidatorByIndex(altIdx)
-					break
+				return nil
+			}
+			if alt := pickChamberAlt(len(excluded) > 0); alt != nil {
+				proposer = alt
+			} else if len(excluded) > 0 {
+				if alt := pickChamberAlt(false); alt != nil {
+					proposer = alt
 				}
 			}
 		}

@@ -88,7 +88,7 @@ symbol()                      0x95d89b41 → "stQAU"
 ### QSwap Router
 
 ```
-addLiquidity(uint256 tokenAmt, uint256 deadline)        0x9cd441da   (payable: QAU sent together with tokenAmt)
+addLiquidity(uint256 tokenAmt, uint256 minLpOut, uint256 deadline) 0x422f1043   (payable: QAU sent together with tokenAmt; reverts if LP minted < minLpOut)
 removeLiquidity(uint256 lp, uint256 deadline)           0x9d7de6b3   (needs prior approve(pair, lp))
 swapExactQauForToken(uint256 minOut, uint256 deadline)  0x37c689b3   (payable: QAU in)
 swapTokenForQau(uint256 tokenIn, uint256 minQauOut, uint256 deadline) 0x60654f00  (needs approve(router, tokenIn))
@@ -173,8 +173,8 @@ TX:
 Data(selector=095ea7b3) + pad32(router) + pad32(tokenAmt)
 to = stqau contract, value = 0
 
-// Step 2: router.addLiquidity(tokenAmt, deadline) carrying QAU
-Data(selector=9cd441da) + pad32(tokenAmt) + pad32(deadline)
+// Step 2: router.addLiquidity(tokenAmt, minLpOut, deadline) carrying QAU
+Data(selector=422f1043) + pad32(tokenAmt) + pad32(minLpOut) + pad32(deadline)
 to = router, value = <the staked QAU amount>
 ```
 
