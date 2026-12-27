@@ -4462,6 +4462,19 @@ func (s *StateDB) pruneStateData(pruneBeforeBlock uint64) error {
 					continue
 				}
 
+				// R27 (2026-12-27): never delete an account row from BoltDB
+				// while a Verkle tree holds its leaf. Pruning has no trie
+				// Delete path, so removing the durable account leaves the
+				// tree root diverged from the durable account set; a crash
+				// marker rebuild (or snap import) would then re-derive a
+				// different root and fail closed. Keeping effectively-empty
+				// accounts costs only a little storage and preserves the
+				// account/trie invariant.
+				if s.stateTrie != nil {
+					s.addressRefs[addr] = 1
+					continue
+				}
+
 				// No more references, safe to delete
 				delete(s.addressRefs, addr)
 

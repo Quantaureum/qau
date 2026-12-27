@@ -1706,6 +1706,7 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 	// re-execute it (double-spend). Now EXECUTED is included in the restore set
 	// and markFinalized is called for it (alongside Failed/Expired).
 	if q.store != nil {
+		claimChecker, _ := q.store.(interface{ IsExecutionClaimed(string) bool })
 		nonTerminalStatuses := []BridgeMessageStatus{
 			MessageStatusPending,
 			MessageStatusVerified,
@@ -1759,6 +1760,22 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 				// error), the retry path's VERIFIED→EXECUTING CAS will keep
 				// failing against the stale EXECUTING record and the message
 				// will NOT execute (fail-closed, diagnosable via the log below).
+				// R27: a durable execution claim without a durable terminal
+				// status means the executer was dispatched but the outcome
+				// was never recorded (crash or failed EXECUTED persist).
+				// Re-executing it could double-mint/double-unlock, so fail
+				// closed: mark FAILED for operator review instead of
+				// restoring it to the retry pipeline.
+				if (status == MessageStatusVerified || status == MessageStatusExecuting) && claimChecker != nil && claimChecker.IsExecutionClaimed(msg.ID) {
+					if err := q.store.UpdateMessageStatus(ctx, msg.ID, status, MessageStatusFailed); err != nil {
+						q.logger.Warn("bridge: cannot move claimed message to FAILED on restore; leaving it un-retried (fail-closed)",
+							map[string]any{"message_id": msg.ID, "error": err.Error()})
+					} else {
+						msg.Status = MessageStatusFailed
+						status = MessageStatusFailed
+					}
+				}
+
 				restoreStatus := status
 				if status == MessageStatusExecuting {
 					msg.Status = MessageStatusVerified
@@ -2850,6 +2867,16 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 		}
 	}
 
+	// R27: record the execution claim durably BEFORE dispatching the target
+	// chain call, so a crash or failed EXECUTED persist can never make a
+	// restart re-execute a message that may already have been delivered.
+	if q.store != nil {
+		if claimer, ok := q.store.(interface{ MarkExecutionClaimed(string) error }); ok {
+			if err := claimer.MarkExecutionClaimed(msg.ID); err != nil {
+				return fmt.Errorf("failed to persist execution claim for %s: %w", msg.ID, err)
+			}
+		}
+	}
 	success, err := adapter.ExecuteMessage(ctx, msg)
 	if err != nil {
 		return err

@@ -53,6 +53,10 @@ var (
 	// stays consumed across restarts and can never be reused to refund
 	// another lock.
 	burnProofConsumptionBucket = []byte("bridge_burn_proof_consumption")
+	// R27: records that a target-chain execution was dispatched for a message
+	// id. On restart a claimed-but-not-EXECUTED message is treated as
+	// terminal instead of being re-executed (at-most-once bridge delivery).
+	executionClaimBucket = []byte("bridge_execution_claim")
 )
 
 // NewBoltMessageStore opens (or creates) a bbolt file for persisting bridge messages.
@@ -111,6 +115,9 @@ func NewBoltMessageStore(dbPath string) (*BoltMessageStore, error) {
 		// one-time-consumption registry.
 		if _, err := tx.CreateBucketIfNotExists(burnProofConsumptionBucket); err != nil {
 			return fmt.Errorf("create burn_proof_consumption bucket: %w", err)
+		}
+		if _, err := tx.CreateBucketIfNotExists(executionClaimBucket); err != nil {
+			return fmt.Errorf("create execution_claim bucket: %w", err)
 		}
 		return nil
 	}); err != nil {
@@ -599,4 +606,37 @@ func removeStatusIndex(sb *bolt.Bucket, msgID string) error {
 		}
 	}
 	return nil
+}
+
+// MarkExecutionClaimed durably records that ExecuteMessage is about to be
+// dispatched for msgID. If the node crashes or the final EXECUTED status
+// fails to persist, restart recovery sees the claim and refuses to execute
+// the message a second time.
+func (s *BoltMessageStore) MarkExecutionClaimed(msgID string) error {
+	if msgID == "" {
+		return fmt.Errorf("message_store: MarkExecutionClaimed empty id")
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(executionClaimBucket)
+		if b == nil {
+			return fmt.Errorf("message_store: bucket %q not found", executionClaimBucket)
+		}
+		return b.Put([]byte(msgID), []byte{1})
+	})
+}
+
+// IsExecutionClaimed reports whether a durable execution claim exists.
+func (s *BoltMessageStore) IsExecutionClaimed(msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	claimed := false
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(executionClaimBucket)
+		if b != nil && b.Get([]byte(msgID)) != nil {
+			claimed = true
+		}
+		return nil
+	})
+	return claimed
 }
