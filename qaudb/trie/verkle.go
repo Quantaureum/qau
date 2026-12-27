@@ -929,6 +929,10 @@ func (p *VerkleProof) verifyInclusion(root types.Hash) bool {
 			if leaf.SuffixValues == nil {
 				return false
 			}
+			// R28: the leaf must actually cover the query key's 31-byte stem.
+			if keyToStem(leaf.Key) != keyToStem(p.Key) {
+				return false
+			}
 			suffix := keyToSuffix(p.Key)
 			storedVal, exists := leaf.SuffixValues[suffix]
 			if !exists {
