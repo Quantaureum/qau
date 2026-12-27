@@ -84,10 +84,15 @@ func GenerateRefreshDeltasWithThreshold(participantID int, allParticipantIDs []i
 		return nil, fmt.Errorf("t0 delta generation failed: %w", err)
 	}
 
+	// R28: hash in sorted recipient order so the commitment matches
+	// ComputeRefreshCommitment regardless of caller map iteration order.
+	sortedIDs := append([]int(nil), allParticipantIDs...)
+	sort.Ints(sortedIDs)
+
 	h := sha256.New()
 	h.Write([]byte("QTD_REFRESH_V1"))
 	h.Write([]byte{byte(participantID)})
-	for _, id := range allParticipantIDs {
+	for _, id := range sortedIDs {
 		h.Write(VecToBytes(s1Deltas[id]))
 		h.Write(VecToBytes(s2Deltas[id]))
 		h.Write(VecToBytes(t0Deltas[id]))
