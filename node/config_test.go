@@ -1652,3 +1652,22 @@ func TestConfigValidate_CensusVerifyRequiresCanonicalOrder(t *testing.T) {
 		}
 	})
 }
+
+// M4-F4 migration: a network that already armed census verification at an
+// earlier epoch (mainnet) may schedule canonical reward order later with the
+// explicit migration flag; without the flag the ordering invariant stays.
+func TestConfigValidate_CanonicalOrderMigrationFlag(t *testing.T) {
+	cfg := &Config{
+		NetworkID: DevnetNetworkID,
+		DataDir:   t.TempDir(),
+		EpochRewardsCanonicalOrderActivationEpoch: 27000,
+		EpochRewardsCensusVerifyActivationEpoch:   23802,
+		AllowCanonicalOrderAfterCensusVerify:      true,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("explicit migration flag must allow later canonical order: %v", err)
+	}
+	if got := DefaultConfig().EpochRewardsCanonicalOrderActivationEpoch; got != DefaultCanonicalOrderActivationEpoch || got == 0 {
+		t.Fatalf("DefaultConfig canonical activation = %d, want %d", got, DefaultCanonicalOrderActivationEpoch)
+	}
+}

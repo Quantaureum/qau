@@ -231,12 +231,24 @@ type Config struct {
 	QTDSealerBindingActivationEpoch uint64 `json:"qtdSealerBindingActivationEpoch,omitempty"`
 	// EpochRewardsCanonicalOrderActivationEpoch is the first epoch whose
 	// epoch-reward census indices are translated through the address-sorted
-	// validator set instead of the live insertion-order set (M4-F4). 0 / unset
-	// = disabled: the legacy live-order translation runs byte-for-byte as
-	// before. MUST be identical on every node — the translation decides which
-	// address receives rewards[idx], so a divergent value forks the chain at
-	// the activation epoch. See node/epoch_reward_order.go.
+	// validator set instead of the live insertion-order set (M4-F4). The
+	// default schedules a coordinated future network upgrade (27000); a
+	// config may set any epoch consistent across all nodes. 0 explicitly keeps
+	// the legacy live-order translation and is only valid for historical
+	// replay/emergency use; production mainnet deployments should leave the
+	// scheduled value in place. MUST be identical on every node — the
+	// translation decides which address receives rewards[idx], so a divergent
+	// value forks the chain at the activation epoch. See node/epoch_reward_order.go.
 	EpochRewardsCanonicalOrderActivationEpoch uint64 `json:"epochRewardsCanonicalOrderActivationEpoch,omitempty"`
+	// AllowCanonicalOrderAfterCensusVerify permits migrating a network whose
+	// census-signature verification was armed earlier (for example mainnet at
+	// epoch 23802) to the canonical address-sorted order at a later coordinated
+	// epoch. Epochs in [censusVerify, canonicalOrder) keep the deployed legacy
+	// live-order resolution; epochs >= canonicalOrder use canonical order for
+	// both rewards and census verification. Set this only with a future
+	// canonical activation on every node; it is an explicit migration switch,
+	// not a way to disable the ordering invariant for fresh networks.
+	AllowCanonicalOrderAfterCensusVerify bool `json:"allowCanonicalOrderAfterCensusVerify,omitempty"`
 	// EpochRewardsCensusPropStrictActivationEpoch is the first epoch whose
 	// epoch-boundary census proposer table is interpreted with the strict
 	// fail-closed semantics (CENSUS-PROP-STRICT): an attested slot with no
@@ -959,12 +971,22 @@ const (
 )
 
 // DefaultConfig returns the default node configuration (Production mode)
+// DefaultCanonicalOrderActivationEpoch schedules the M4-F4 canonical
+// address-sorted reward-order activation far enough ahead for a coordinated
+// fleet restart while preserving all historical epochs byte-for-byte.
+const DefaultCanonicalOrderActivationEpoch uint64 = 27000
+
 func DefaultConfig() *Config {
 	return &Config{
-		Name:            "qau-node",
-		NodeID:          "node-1",
-		DataDir:         "./data",
-		NetworkID:       MainnetNetworkID, // Production: 1668
+		Name:      "qau-node",
+		NodeID:    "node-1",
+		DataDir:   "./data",
+		NetworkID: MainnetNetworkID, // Production: 1668
+		// Coordinated M4-F4 canonical reward-order activation (see
+		// consensus/epoch_reward_order.go). Tests use epochs far below this;
+		// mainnet is below this at the time of the upgrade and every node
+		// must carry the same value before the epoch boundary.
+		EpochRewardsCanonicalOrderActivationEpoch: DefaultCanonicalOrderActivationEpoch,
 		ListenAddr:      "127.0.0.1:9000", // FIX: bind to localhost by default; use 0.0.0.0:9000 + ExternalIP for production
 		MaxPeers:        50,
 		EnableDHT:       true, // Enable DHT discovery by default (like Ethereum discv4)
@@ -1456,7 +1478,8 @@ func (c *Config) Validate() error {
 	// should be armed at or before the census-verify epoch.
 	if c.EpochRewardsCensusVerifyActivationEpoch != 0 &&
 		c.EpochRewardsCanonicalOrderActivationEpoch != 0 &&
-		c.EpochRewardsCensusVerifyActivationEpoch < c.EpochRewardsCanonicalOrderActivationEpoch {
+		c.EpochRewardsCensusVerifyActivationEpoch < c.EpochRewardsCanonicalOrderActivationEpoch &&
+		!c.AllowCanonicalOrderAfterCensusVerify {
 		return fmt.Errorf(
 			"epochRewardsCensusVerifyActivationEpoch (%d) must not be earlier than "+
 				"epochRewardsCanonicalOrderActivationEpoch (%d): below the canonical-order "+
