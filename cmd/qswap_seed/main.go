@@ -219,7 +219,6 @@ func main() {
 	fmt.Printf("deployer: %s\nrpc: %s  chainID: %d\nstqau: %s\nrouter: %s\namount: %d QAU\n\n",
 		fromHex, rpcURL, chainID, stqau, router, amountQAU)
 
-	one := big.NewInt(1)
 	e18 := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 	amt := new(big.Int).Mul(big.NewInt(amountQAU), e18)
 
@@ -235,33 +234,51 @@ func main() {
 		fatal("exchangeRate != 1e18 — pool is not empty, refusing blind seed (confirm manually if intentionally topping up)")
 	}
 
-	nonce, _ := new(big.Int).SetString(strings.TrimPrefix(rpcStr("eth_getTransactionCount", []string{fromHex, "latest"}), "0x"), 16)
-	n0 := nonce.Uint64()
-
-	// 1. stqau.deposit()
-	sendTx("1.stqau.deposit", priv, from, stqau, []byte{0xd0, 0xe3, 0x0d, 0xb0}, amt, n0, chainID)
-
-	// stQAU balance should equal amt (first deposit is 1:1)
+	nextNonce := func() uint64 {
+		n, _ := new(big.Int).SetString(strings.TrimPrefix(rpcStr("eth_getTransactionCount", []string{fromHex, "latest"}), "0x"), 16)
+		return n.Uint64()
+	}
+	fromWord := pad32(new(big.Int).SetBytes(hexToBytes(fromHex)))
 	stSelBal := []byte{0x70, 0xa0, 0x82, 0x31} // balanceOf(address)
-	stBal := new(big.Int).SetBytes(ethCall(stqau, append(stSelBal, pad32(new(big.Int).SetBytes(hexToBytes(fromHex)))...)))
+	stBal := new(big.Int).SetBytes(ethCall(stqau, append(append([]byte{}, stSelBal...), fromWord...)))
 	fmt.Printf("  deployer stQAU balance: %s (expected %s)\n", stBal.String(), amt.String())
-	if stBal.Cmp(amt) != 0 {
-		fatal("stQAU mint mismatch: %s != %s", stBal, amt)
+
+	// Resume-safe seed: skip deposit when the deployer already holds the
+	// target stQAU amount (for example after a failed addLiquidity retry).
+	if stBal.Cmp(amt) < 0 {
+		// 1. stqau.deposit()
+		sendTx("1.stqau.deposit", priv, from, stqau, []byte{0xd0, 0xe3, 0x0d, 0xb0}, amt, nextNonce(), chainID)
+		stBal = new(big.Int).SetBytes(ethCall(stqau, append(append([]byte{}, stSelBal...), fromWord...)))
+		fmt.Printf("  deployer stQAU balance after deposit: %s\n", stBal.String())
+		if stBal.Cmp(amt) < 0 {
+			fatal("stQAU mint mismatch: %s < %s", stBal, amt)
+		}
+	} else {
+		fmt.Printf("  skipping stqau.deposit (deployer already holds %s stQAU)\n", stBal.String())
 	}
 
-	// 2. stqau.approve(router, amt)
-	selApprove := []byte{0x09, 0x5e, 0xa7, 0xb3}
-	ad := append(append([]byte{}, selApprove...), pad32(new(big.Int).SetBytes(hexToBytes(router)))...)
-	ad = append(ad, pad32(amt)...)
-	sendTx("2.stqau.approve(router)", priv, from, stqau, ad, one.Mul(one, big.NewInt(0)), n0+1, chainID)
+	// 2. stqau.approve(router, amt) if allowance is insufficient
+	selAllowance := []byte{0xdd, 0x62, 0xed, 0x3e} // allowance(address,address)
+	routerWord := pad32(new(big.Int).SetBytes(hexToBytes(router)))
+	allowance := new(big.Int).SetBytes(ethCall(stqau, append(append(append([]byte{}, selAllowance...), fromWord...), routerWord...)))
+	if allowance.Cmp(amt) < 0 {
+		selApprove := []byte{0x09, 0x5e, 0xa7, 0xb3}
+		ad := append(append([]byte{}, selApprove...), routerWord...)
+		ad = append(ad, pad32(amt)...)
+		sendTx("2.stqau.approve(router)", priv, from, stqau, ad, big.NewInt(0), nextNonce(), chainID)
+	} else {
+		fmt.Printf("  skipping stqau.approve (allowance %s >= %s)\n", allowance.String(), amt.String())
+	}
 
-	// 3. router.addLiquidity(amt, deadline){value: amt QAU}
-	// Audit 2026-12-15: router ABI requires trailing deadline word.
-	selAddLiq := []byte{0x9c, 0xd4, 0x41, 0xda}
+	// 3. router.addLiquidity(amt, minLpOut, deadline){value: amt QAU}
+	// Current router ABI (selector 0x422f1043) enforces the on-chain LP floor.
+	selAddLiq := []byte{0x42, 0x2f, 0x10, 0x43}
+	minLpOut := big.NewInt(0)
 	deadline := big.NewInt(2_000_000_000)
 	calldata := append(append([]byte{}, selAddLiq...), pad32(amt)...)
+	calldata = append(calldata, pad32(minLpOut)...)
 	calldata = append(calldata, pad32(deadline)...)
-	sendTx("3.router.addLiquidity", priv, from, router, calldata, amt, n0+2, chainID)
+	sendTx("3.router.addLiquidity", priv, from, router, calldata, amt, nextNonce(), chainID)
 
 	// final check: pair reserves are not directly readable via router.slot0 — omitted;
 	// but we do confirm the contract's native-coin movement:
