@@ -25,6 +25,49 @@ type qvmStateDBAdapter struct {
 	// without synchronization, causing data races when multiple goroutines
 	// executed transactions in parallel.
 	mu sync.Mutex
+
+	// run-27: Snapshot/RevertToSnapshot also journal EIP-2929 access-list
+	// warming and SELFDESTRUCT flags, mirroring qvmasync.StateDBAdapter. The
+	// underlying state DB cannot restore these adapter-local maps on revert.
+	accessSnapshots []adapterAccessSnapshot
+	snapshotIDMap   map[int]int
+}
+
+// adapterAccessSnapshot is the adapter-local journal entry taken at Snapshot.
+type adapterAccessSnapshot struct {
+	addressAccess  map[qvm.Address]bool
+	slotAccess     map[qvm.Address]map[qvm.Hash]bool
+	selfDestructed map[qvm.Address]bool
+}
+
+func copyAdapterBoolMap(in map[qvm.Address]bool) map[qvm.Address]bool {
+	if in == nil {
+		return nil
+	}
+	out := make(map[qvm.Address]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func copyAdapterSlotMap(in map[qvm.Address]map[qvm.Hash]bool) map[qvm.Address]map[qvm.Hash]bool {
+	if in == nil {
+		return nil
+	}
+	out := make(map[qvm.Address]map[qvm.Hash]bool, len(in))
+	for addr, slots := range in {
+		if slots == nil {
+			out[addr] = nil
+			continue
+		}
+		cp := make(map[qvm.Hash]bool, len(slots))
+		for h, v := range slots {
+			cp[h] = v
+		}
+		out[addr] = cp
+	}
+	return out
 }
 
 // newQVMStateDBAdapter creates a new adapter wrapping the parallel StateDB.
@@ -138,13 +181,47 @@ func (a *qvmStateDBAdapter) Empty(addr qvm.Address) bool {
 		a.stateDB.GetCodeSize(tAddr) == 0
 }
 
-// Snapshot returns a snapshot of the current state.
+// Snapshot returns a snapshot of the current state, including a copy of the
+// adapter-local access-list and SELFDESTRUCT journals so a revert restores them.
 func (a *qvmStateDBAdapter) Snapshot() int {
-	return a.stateDB.Snapshot()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	snap := adapterAccessSnapshot{
+		addressAccess:  copyAdapterBoolMap(a.addressAccess),
+		slotAccess:     copyAdapterSlotMap(a.slotAccess),
+		selfDestructed: copyAdapterBoolMap(a.selfDestructed),
+	}
+	id := a.stateDB.Snapshot()
+	if id < 0 {
+		// Underlying StateDB sentinel for depth exhaustion: no journal entry.
+		return -1
+	}
+	if a.snapshotIDMap == nil {
+		a.snapshotIDMap = make(map[int]int)
+	}
+	a.snapshotIDMap[id] = len(a.accessSnapshots)
+	a.accessSnapshots = append(a.accessSnapshots, snap)
+	return id
 }
 
-// RevertToSnapshot reverts to a previous snapshot.
+// RevertToSnapshot reverts to a previous snapshot, restoring the adapter's
+// access-list and SELFDESTRUCT maps to their captured values.
 func (a *qvmStateDBAdapter) RevertToSnapshot(id int) {
+	a.mu.Lock()
+	if idx, ok := a.snapshotIDMap[id]; ok && idx >= 0 && idx < len(a.accessSnapshots) {
+		snap := a.accessSnapshots[idx]
+		a.addressAccess = snap.addressAccess
+		a.slotAccess = snap.slotAccess
+		a.selfDestructed = snap.selfDestructed
+		a.accessSnapshots = a.accessSnapshots[:idx]
+		for sid, i := range a.snapshotIDMap {
+			if i >= idx {
+				delete(a.snapshotIDMap, sid)
+			}
+		}
+	}
+	a.mu.Unlock()
 	a.stateDB.RevertToSnapshot(id)
 }
 

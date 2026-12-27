@@ -54,8 +54,10 @@ func TestAudit_ValidateSkeletonHeaderBindsEpochToSlot(t *testing.T) {
 		t.Fatalf("ahead-of-epoch checkpoint: err = %v, want ErrInvalidFinalityCheckpoint", err)
 	}
 
-	header.JustifiedEpoch = header.Epoch
-	header.FinalizedEpoch = header.Epoch
+	// Checkpoints must reference already-completed epochs (strict R9 header
+	// finality rule is active by default): epoch-1 checkpoints are valid.
+	header.JustifiedEpoch = header.Epoch - 1
+	header.FinalizedEpoch = header.Epoch - 1
 	if err := v.ValidateSkeletonHeader(header, parent); err != nil {
 		t.Fatalf("valid skipped header rejected: %v", err)
 	}

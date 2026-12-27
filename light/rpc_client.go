@@ -20,6 +20,11 @@ type RPCClient struct {
 	httpClient *http.Client
 }
 
+// maxRPCResponseBytes bounds how much of an upstream HTTP response the light
+// client will read, so a malicious or compromised full node cannot make the
+// light node allocate unbounded memory.
+const maxRPCResponseBytes = 16 << 20
+
 // RPC error definitions
 var (
 	ErrRPCRequestFailed = errors.New("RPC request failed")
@@ -94,9 +99,12 @@ func (c *RPCClient) call(method string, params []any) (any, error) {
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRPCRequestFailed, err)
+	}
+	if len(respBody) > maxRPCResponseBytes {
+		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrRPCResponse, maxRPCResponseBytes)
 	}
 
 	var rpcResp rpcResponse

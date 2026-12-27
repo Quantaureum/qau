@@ -348,6 +348,36 @@ func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 	return nil
 }
 
+// AllowMethod charges only the per-method token bucket for the request's
+// client IP. Callers invoke it after a request-level Allow(r, "") charged the
+// global/per-IP buckets and enforced the ban check, so the declared method can
+// be parsed after the request has already been rate-accounted (run-19).
+func (rl *RateLimiter) AllowMethod(r *http.Request, method string) error {
+	rl.mu.RLock()
+	enabled := rl.config.Enabled
+	trustedProxies := rl.config.TrustedProxies
+	rl.mu.RUnlock()
+	if !enabled || method == "" {
+		return nil
+	}
+
+	rl.mu.RLock()
+	limit, hasMethodLimit := rl.config.PerMethodRateLimit[method]
+	rl.mu.RUnlock()
+	if !hasMethodLimit {
+		return nil
+	}
+
+	clientIP := getClientIPWithTrust(r, trustedProxies)
+	rl.mu.Lock()
+	methodOK := rl.checkMethodLimit(clientIP, method, limit)
+	rl.mu.Unlock()
+	if !methodOK {
+		return ErrRateLimitExceeded
+	}
+	return nil
+}
+
 // checkGlobalLimit checks and updates global rate limit
 func (rl *RateLimiter) checkGlobalLimit() bool {
 	now := time.Now()

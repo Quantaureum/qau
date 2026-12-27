@@ -291,6 +291,11 @@ type Syncer struct {
 	// post-account bytecode/storage data phase has verified every wanted item.
 	snapPendingPivotHeight uint64
 	snapPendingPivotRoot   types.Hash
+	// Audit run-11: watchdog for the post-account bytecode/storage data phase.
+	// Re-armed on every accepted progress chunk; aborts the snap session when
+	// the pinned server stalls. Guarded by s.mu.
+	snapDataWatchdogGen uint64
+	snapDataWatchdog    *time.Timer
 
 	// ETHEREUM-PARITY SYNC (2026-08-13): extended sync protocol client state.
 	forkID             [32]byte                           // cached fork id broadcast in status (genesis+networkID derived)
@@ -4867,6 +4872,7 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	s.snapStorageWanted = make(map[types.Address]bool)
 	s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	s.snapCodeWanted = make(map[types.Hash]bool)
+	s.stopSnapDataWatchdogLocked()
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
 	s.snapPendingPivotHeight = 0
@@ -5428,7 +5434,11 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 	s.snapDataBytes = 0
 	s.snapStorageReqStart = make(map[types.Address]types.Hash)
 	s.snapStoragePages = make(map[types.Address]uint32)
-	if !s.snapDataPhase {
+	if s.snapDataPhase {
+		// Audit run-11: start the stall watchdog for the pinned data phase.
+		s.armSnapDataWatchdogLocked()
+	} else {
+		s.stopSnapDataWatchdogLocked()
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
 		// Nothing to fetch after the account phase: the verified account set
@@ -5463,6 +5473,7 @@ func (s *Syncer) maybeFinishSnapDataPhaseLocked() {
 	}
 	if len(s.snapCodeWanted) == 0 && len(s.snapStorageWanted) == 0 {
 		s.snapDataPhase = false
+		s.stopSnapDataWatchdogLocked()
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
 		// AUDIT run-10: every wanted code hash and storage account has now
@@ -5518,11 +5529,53 @@ func (s *Syncer) promoteSnapVerifiedStateLocked() {
 // snap session (audit 2026-12-15).
 const maxSnapDataBytes uint64 = 2 << 30
 
+// snapDataStallTimeout bounds how long the pinned snap server may go without
+// delivering accepted bytecode/storage progress before the data phase is
+// aborted (fail-closed to full sync). Variable so tests can override it.
+var snapDataStallTimeout = 60 * time.Second
+
+// armSnapDataWatchdogLocked (re)arms the bytecode/storage data-phase stall
+// watchdog. Caller must hold s.mu.
+func (s *Syncer) armSnapDataWatchdogLocked() {
+	if !s.snapDataPhase {
+		return
+	}
+	s.snapDataWatchdogGen++
+	gen := s.snapDataWatchdogGen
+	if s.snapDataWatchdog != nil {
+		s.snapDataWatchdog.Stop()
+	}
+	s.snapDataWatchdog = time.AfterFunc(snapDataStallTimeout, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.snapDataPhase && s.snapDataWatchdogGen == gen {
+			syncLog.Error("Snap sync: ABORTING — pinned server stalled the bytecode/storage data phase for %s", snapDataStallTimeout)
+			s.abortSnapSessionLocked("snap data phase stalled")
+		}
+	})
+}
+
+// stopSnapDataWatchdogLocked disarms the data-phase stall watchdog. Caller
+// must hold s.mu.
+func (s *Syncer) stopSnapDataWatchdogLocked() {
+	s.snapDataWatchdogGen++
+	if s.snapDataWatchdog != nil {
+		s.snapDataWatchdog.Stop()
+		s.snapDataWatchdog = nil
+	}
+}
+
 // abortSnapSession fails closed: discards imported snap data, closes the
 // session, and switches to full sync.
 func (s *Syncer) abortSnapSession(reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.abortSnapSessionLocked(reason)
+}
+
+// abortSnapSessionLocked is abortSnapSession with s.mu already held.
+func (s *Syncer) abortSnapSessionLocked(reason string) {
+	s.stopSnapDataWatchdogLocked()
 	if s.stateDB != nil {
 		if err := s.stateDB.ClearSnapImport(); err != nil {
 			syncLog.Error("Snap sync: failed to clear imported state: %v", err)
@@ -5597,6 +5650,9 @@ func (s *Syncer) HandleSnapBytecodeResponse(from p2p.PeerID, resp *p2p.SnapBytec
 		s.mu.Lock()
 		delete(s.snapCodeWanted, entry.Hash)
 		s.maybeFinishSnapDataPhaseLocked()
+		if s.snapDataPhase {
+			s.armSnapDataWatchdogLocked()
+		}
 		s.mu.Unlock()
 	}
 }
@@ -5702,6 +5758,9 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	}
 	s.snapStoragePending[addr] = append(s.snapStoragePending[addr], resp.Entries...)
+	if len(resp.Entries) > 0 {
+		s.armSnapDataWatchdogLocked()
+	}
 	s.mu.Unlock()
 
 	// FIX (2026-08-15): a Truncated storage response
@@ -5792,6 +5851,9 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 	s.mu.Lock()
 	delete(s.snapStorageWanted, addr)
 	s.maybeFinishSnapDataPhaseLocked()
+	if s.snapDataPhase {
+		s.armSnapDataWatchdogLocked()
+	}
 	s.mu.Unlock()
 }
 

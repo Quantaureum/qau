@@ -149,8 +149,18 @@ export class Wallet implements Signer {
     provider?: Provider,
   ): Wallet {
     const w = new Wallet(kp.privateKey, kp.publicKey, provider);
-    Object.defineProperty(w, '_mnemonic', { value: mnemonic, writable: false });
-    Object.defineProperty(w, '_path', { value: path, writable: false });
+    // configurable: true so destroy() can delete these own properties without
+    // throwing in strict mode (a non-configurable delete raises TypeError).
+    Object.defineProperty(w, '_mnemonic', {
+      value: mnemonic,
+      writable: false,
+      configurable: true,
+    });
+    Object.defineProperty(w, '_path', {
+      value: path,
+      writable: false,
+      configurable: true,
+    });
     return w;
   }
 
@@ -273,8 +283,16 @@ export class Wallet implements Signer {
     this.#ensureNotDestroyed();
     const w = new Wallet(this.#privateKey, this.#publicKeyBytes, provider);
     if (this.mnemonic && this.path) {
-      Object.defineProperty(w, '_mnemonic', { value: this.mnemonic, writable: false });
-      Object.defineProperty(w, '_path', { value: this.path, writable: false });
+      Object.defineProperty(w, '_mnemonic', {
+        value: this.mnemonic,
+        writable: false,
+        configurable: true,
+      });
+      Object.defineProperty(w, '_path', {
+        value: this.path,
+        writable: false,
+        configurable: true,
+      });
     }
     return w;
   }
@@ -305,9 +323,13 @@ export class Wallet implements Signer {
     if (this.#destroyed) {
       return;
     }
-    this.#privateKey.fill(0);
-    delete (this as { _mnemonic?: string })._mnemonic;
+    // Mark destroyed first so every accessor fails closed even if clearing a
+    // property below were somehow impossible. Reflect.deleteProperty never
+    // throws (unlike strict-mode `delete` on a non-configurable property).
     this.#destroyed = true;
+    this.#privateKey.fill(0);
+    Reflect.deleteProperty(this, '_mnemonic');
+    Reflect.deleteProperty(this, '_path');
   }
 
   /**

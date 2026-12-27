@@ -12,10 +12,11 @@ import (
 )
 
 var (
-	ErrSyncCommitteeNotAvailable  = errors.New("sync committee not available")
-	ErrInsufficientSyncSignatures = errors.New("insufficient sync committee signatures")
-	ErrInvalidSyncCommitteeBits   = errors.New("invalid sync committee bitfield")
-	ErrSyncCommitteeSigMismatch   = errors.New("sync committee signature count mismatch with bitfield")
+	ErrSyncCommitteeNotAvailable   = errors.New("sync committee not available")
+	ErrInsufficientSyncSignatures  = errors.New("insufficient sync committee signatures")
+	ErrInvalidSyncCommitteeBits    = errors.New("invalid sync committee bitfield")
+	ErrSyncCommitteeSigMismatch    = errors.New("sync committee signature count mismatch with bitfield")
+	ErrSyncCommitteePeriodMismatch = errors.New("header epoch outside loaded sync committee period")
 )
 
 // MinSyncCommitteeSignatures returns the minimum number of sync committee
@@ -103,6 +104,13 @@ func (v *SyncCommitteeVerifier) VerifyBlockHeader(header *encoding.BlockHeader) 
 			return ErrSyncCommitteeNotAvailable
 		}
 		return nil // No sync committee data and no committee configured — pre-sync-committee block
+	}
+
+	// Bind the header to the loaded committee period: a committee for period P
+	// must not verify headers whose epoch falls in any other period.
+	if headerPeriod := header.Epoch / consensus.SyncCommitteePeriod; headerPeriod != v.currentCommittee.Period {
+		return fmt.Errorf("%w: header epoch %d (period %d) does not match loaded committee period %d",
+			ErrSyncCommitteePeriodMismatch, header.Epoch, headerPeriod, v.currentCommittee.Period)
 	}
 
 	committeeSize := len(v.currentCommittee.ValidatorPubKeys)

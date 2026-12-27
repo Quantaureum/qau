@@ -2999,12 +2999,7 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 					"peerID":      string(peerID),
 					"existingDir": existing.Direction.String(),
 				})
-				conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
-				if !h.isBootstrapPeer(peerID) {
-					// Release the sybil-resistance IP quota charged by CheckConnection.
-					h.sybilResistance.OnDisconnect(peerID, peer.Addr)
-				}
-				return fmt.Errorf("duplicate connection: keeping existing")
+				return h.rejectDuplicatePeer(peer)
 			}
 		} else {
 			if dir == DirInbound {
@@ -3024,12 +3019,7 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 					"peerID":      string(peerID),
 					"existingDir": existing.Direction.String(),
 				})
-				conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
-				if !h.isBootstrapPeer(peerID) {
-					// Release the sybil-resistance IP quota charged by CheckConnection.
-					h.sybilResistance.OnDisconnect(peerID, peer.Addr)
-				}
-				return fmt.Errorf("duplicate connection: keeping existing")
+				return h.rejectDuplicatePeer(peer)
 			}
 		}
 	} else {
@@ -3049,6 +3039,23 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 	go h.writeLoop(peer)
 
 	return nil
+}
+
+// rejectDuplicatePeer tears down a newly-created peer that lost duplicate
+// connection resolution. The peer's child context is cancelled (run-19: it was
+// previously left registered under h.ctx for the host's lifetime), the
+// connection is closed, and the sybil-resistance IP quota is released.
+func (h *Host) rejectDuplicatePeer(peer *Peer) error {
+	if peer != nil {
+		peer.stop()
+		if peer.Conn != nil {
+			peer.Conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
+		}
+		if !h.isBootstrapPeer(peer.ID) {
+			h.sybilResistance.OnDisconnect(peer.ID, peer.Addr)
+		}
+	}
+	return fmt.Errorf("duplicate connection: keeping existing")
 }
 
 func (h *Host) isBootstrapPeer(id PeerID) bool {
@@ -3929,6 +3936,26 @@ func (h *Host) readLoop(peer *Peer) {
 				h.peerScorer.RecordProtocolViolation(peer.ID)
 			}
 			return
+		}
+
+		// AUDIT run-20: validate the declared length against the per-type
+		// validator BEFORE allocating or reading the payload. Rejecting here
+		// means the stream is not drained, so the connection is closed
+		// (the same handling as an over-MaxMsgSize length above).
+		if h.messageValidator != nil {
+			if verr := h.messageValidator.ValidateRawHeader(header); verr != nil {
+				logging.Global().Warn("readLoop: header validation failed, disconnecting peer", map[string]any{
+					"peerID":  string(peer.ID),
+					"addr":    peer.Addr,
+					"msgType": header[0] &^ MsgFlagCompressed,
+					"length":  length,
+					"error":   verr.Error(),
+				})
+				if h.handleMalformedMessageWithIP(peer.ID, peer.Addr, verr) {
+					h.peerScorer.RecordProtocolViolation(peer.ID)
+				}
+				return
+			}
 		}
 
 		payload := make([]byte, length)

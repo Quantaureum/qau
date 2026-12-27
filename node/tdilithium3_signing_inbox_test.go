@@ -398,3 +398,29 @@ func TestTDilithium3SigningInboxRouting(t *testing.T) {
 		}
 	})
 }
+
+// R14-low: one signer must not be able to exhaust the shared replay table and
+// block honest peers' later round messages.
+func TestTDilithium3SigningInboxPerSenderReplayCap(t *testing.T) {
+	fixture := tdilithium3SigningInboxTestFixtureFor(t)
+	inbox, err := newTDilithium3SigningInboxFromIdentitySnapshot(fixture.context, fixture.identities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := tdilithium3SigningTestPayload(t, p2p.MsgTypeTDilithium3SigningCommit)
+	limit := tdilithium3SigningReplayCapacity / len(fixture.context.Signers)
+	for seq := uint32(1); seq <= uint32(limit); seq++ {
+		if err := inbox.accept(fixture.packet(t, 1, p2p.MsgTypeTDilithium3SigningCommit, seq, payload)); err != nil {
+			t.Fatalf("sequence %d: %v", seq, err)
+		}
+		<-inbox.messages
+	}
+	if err := inbox.accept(fixture.packet(t, 1, p2p.MsgTypeTDilithium3SigningCommit, uint32(limit+1), payload)); err == nil {
+		t.Fatal("sender exceeding per-sender replay cap was accepted")
+	}
+	// Another signer remains deliverable because the global table is not full.
+	if err := inbox.accept(fixture.packet(t, 3, p2p.MsgTypeTDilithium3SigningCommit, 1, payload)); err != nil {
+		t.Fatalf("honest signer blocked by another sender's replay entries: %v", err)
+	}
+	<-inbox.messages
+}

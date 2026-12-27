@@ -251,6 +251,21 @@ func (inbox *tdilithium3DKGInbox) accept(message p2p.PeerMessage) error {
 		}
 		return nil
 	}
+	// R14-low: per-sender share of the replay table prevents one participant
+	// from consuming all slots and denying later messages from honest peers.
+	perSenderLimit := tdilithium3DKGReplayCapacity / max(1, len(inbox.session.Committee.Participants))
+	if perSenderLimit < 1 {
+		perSenderLimit = 1
+	}
+	senderSeen := 0
+	for seenKey := range inbox.seen {
+		if seenKey.senderID == envelope.SenderID {
+			senderSeen++
+		}
+	}
+	if senderSeen >= perSenderLimit {
+		return fmt.Errorf("Dilithium3 DKG replay window exhausted for sender %d", envelope.SenderID)
+	}
 	if len(inbox.seen) >= tdilithium3DKGReplayCapacity {
 		return fmt.Errorf("Dilithium3 DKG replay window exhausted")
 	}

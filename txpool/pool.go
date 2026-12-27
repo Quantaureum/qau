@@ -946,6 +946,16 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 			var ch types.Hash
 			copy(ch[:], tx.Data)
 			if regErr := p.commitReveal.RegisterCommitment(ch, tx.From); regErr != nil {
+				// R12-low: roll the rejected commit out of every pool index;
+				// it must not stay queued, occupy a slot, or be selectable.
+				delete(p.all, hash)
+				delete(p.txTimestamps, hash)
+				list.Remove(tx.Nonce)
+				if list.Len() == 0 {
+					delete(p.pending, tx.From)
+				}
+				p.priced.Remove(hash)
+				p.evictionHeap.Remove(hash)
 				errs[i] = regErr
 				continue
 			}

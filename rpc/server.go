@@ -962,25 +962,30 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only accept POST requests
+	// Only accept POST requests. Every method that reaches the RPC listener is
+	// rate-accounted and ban-enforced (run-21): non-POST methods charge the
+	// request-level buckets before the 405 response.
 	if r.Method != http.MethodPost {
+		if s.rateLimiter != nil {
+			if err := s.rateLimiter.Allow(r, ""); err != nil {
+				http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+				return
+			}
+		}
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// AUDIT (2026-12-24, run-08): charge the rate limiter before body parsing
-	// and authentication, including for requests rejected early (bad
-	// Content-Type/Content-Encoding, oversized body, malformed JSON). An empty
-	// method still charges the per-IP and global buckets and enforces bans.
-	earlyRateLimit := func() bool {
-		if s.rateLimiter == nil {
-			return true
-		}
+	// AUDIT (2026-12-24, run-08; extended run-19): charge the request-level
+	// rate limiter (global + per-IP buckets and the IP ban check) BEFORE
+	// reading or parsing the request body, so an over-quota anonymous client
+	// cannot force body read/parse work. The per-method bucket is charged
+	// after the method name is parsed via AllowMethod.
+	if s.rateLimiter != nil {
 		if err := s.rateLimiter.Allow(r, ""); err != nil {
 			s.writeError(w, nil, NewError(ErrCodeUnauthorized, "rate limit exceeded"))
-			return false
+			return
 		}
-		return true
 	}
 
 	// audit-fix M-5: Validate Content-Type to prevent CSRF via form submissions.
@@ -991,9 +996,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// application/json-patch+json.
 	contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if contentType != "application/json" && !strings.HasPrefix(contentType, "application/json;") {
-		if !earlyRateLimit() {
-			return
-		}
 		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 		return
 	}
@@ -1012,9 +1014,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	contentEncoding := strings.TrimSpace(r.Header.Get("Content-Encoding"))
 	contentEncoding = strings.ToLower(contentEncoding)
 	if contentEncoding != "" && contentEncoding != "identity" {
-		if !earlyRateLimit() {
-			return
-		}
 		http.Error(w, "Content-Encoding must be identity or omitted", http.StatusUnsupportedMediaType)
 		return
 	}
@@ -1032,9 +1031,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// check below (line ~722). Previously a body of exactly maxBodySize
 	// passed this header check but was rejected after reading, wasting I/O.
 	if r.ContentLength >= s.maxBodySize {
-		if !earlyRateLimit() {
-			return
-		}
 		s.writeError(w, nil, NewError(ErrCodeInvalidRequest, "request body too large"))
 		return
 	}
@@ -1042,9 +1038,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// audit-remediation: read request body with configurable size limit
 	body, err := io.ReadAll(io.LimitReader(r.Body, s.maxBodySize))
 	if err != nil {
-		if !earlyRateLimit() {
-			return
-		}
 		s.writeError(w, nil, ErrParse)
 		return
 	}
@@ -1057,9 +1050,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// audit-remediation: check actual body size
 	if int64(len(body)) >= s.maxBodySize {
-		if !earlyRateLimit() {
-			return
-		}
 		s.writeError(w, nil, NewError(ErrCodeInvalidRequest, "request body too large"))
 		return
 	}
@@ -1070,18 +1060,12 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	var batchMessages []json.RawMessage
 	if err := json.Unmarshal(body, &batchMessages); err == nil && len(batchMessages) > 0 {
 		if len(batchMessages) > s.maxBatchSize {
-			if !earlyRateLimit() {
-				return
-			}
 			s.writeError(w, nil, NewError(ErrCodeInvalidRequest, "batch size limit exceeded"))
 			return
 		}
 		// Now unmarshal to full Request objects
 		var batch []Request
 		if err := json.Unmarshal(body, &batch); err != nil {
-			if !earlyRateLimit() {
-				return
-			}
 			s.writeError(w, nil, ErrParse)
 			return
 		}
@@ -1092,9 +1076,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		if s.maxParamsLen > 0 {
 			for _, breq := range batch {
 				if len(breq.Params) > s.maxParamsLen {
-					if !earlyRateLimit() {
-						return
-					}
 					s.writeError(w, breq.ID, NewError(ErrCodeInvalidRequest, "params size exceeds limit"))
 					return
 				}
@@ -1109,23 +1090,19 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// methods). An operator who restricted the RPC to their own network
 		// therefore still served the whole public surface over HTTP batch.
 		//
-		// audit-fix R5-H1: auth+ratelimit for batch requests
+		// audit-fix R5-H1: auth+ratelimit for batch requests. The first
+		// element's global/per-IP token was already charged before the body was
+		// read (run-19); charge the remaining elements here and charge the
+		// per-method bucket for every element via AllowMethod.
 		if s.rateLimiter != nil {
-			// audit-fix HIGH-RATELIMIT: Consume tokens for each request in the batch.
-			// Previously called Allow(r, "batch") once, allowing 100x bypass of limits.
-			// L12-034 [P3] NOTE: All batch elements share the same "batch_element" per-method
-			// rate limit bucket, regardless of their actual RPC method names. This differs from
-			// single requests which use req.Method as the bucket key (line ~828). Consequence:
-			// batch and single requests maintain SEPARATE per-method rate limit budgets, so an
-			// attacker splitting traffic between batch and single could effectively double their
-			// per-method allowance. The global and per-IP rate limits still apply uniformly to
-			// both paths, bounding the total amplification. Using a shared bucket here is
-			// intentional for simplicity; a future hardening could use batch[i].Method instead.
 			for i := 0; i < len(batch); i++ {
-				// FIX: Use the actual method name as the rate limit bucket key
-				// instead of a shared "batch_element" bucket. This ensures batch
-				// requests count against the same per-method budget as single requests.
-				if err := s.rateLimiter.Allow(r, batch[i].Method); err != nil {
+				if i > 0 {
+					if err := s.rateLimiter.Allow(r, ""); err != nil {
+						s.writeError(w, nil, NewError(ErrCodeUnauthorized, "rate limit exceeded in batch"))
+						return
+					}
+				}
+				if err := s.rateLimiter.AllowMethod(r, batch[i].Method); err != nil {
 					s.writeError(w, nil, NewError(ErrCodeUnauthorized, "rate limit exceeded in batch"))
 					return
 				}
@@ -1223,16 +1200,15 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// AUDIT (2026-12-24, run-08): charge the rate limiter for the
-	// single-request path before full JSON parsing and authentication,
-	// mirroring the batch ordering. The method is peeked for the per-method
-	// bucket; malformed bodies still charge the per-IP/global buckets.
+	// AUDIT (2026-12-24, run-08; extended run-19): the request-level buckets
+	// were already charged before the body was read. Peek the method for the
+	// per-method bucket only.
 	var methodPeek struct {
 		Method string `json:"method"`
 	}
 	_ = json.Unmarshal(body, &methodPeek)
 	if s.rateLimiter != nil {
-		if err := s.rateLimiter.Allow(r, methodPeek.Method); err != nil {
+		if err := s.rateLimiter.AllowMethod(r, methodPeek.Method); err != nil {
 			s.writeError(w, nil, NewError(ErrCodeUnauthorized, "rate limit exceeded"))
 			return
 		}
@@ -1338,47 +1314,21 @@ func (s *Server) handleBatch(w http.ResponseWriter, ctx context.Context, batch [
 		return
 	}
 
-	// RP-01 FIX (R45): Extract the *http.Request from context to avoid
-	// passing nil to Allow(), which would panic if the rate limiter
-	// dereferences it for IP-based limiting.
-	var httpReq *http.Request
-	if val := ctx.Value(contextKeyHTTPRequest{}); val != nil {
-		if r, ok := val.(*http.Request); ok {
-			httpReq = r
-		}
-	}
-
 	// RPC-R9-H4 FIX: Pass 1 — pre-validate ALL rate limits BEFORE invoking
 	// any handler. This eliminates the timing side-channel that leaked
 	// per-method rate-limit state via handler execution latency.
 	//  each request in the batch is still individually rate-limited
 	// against the same limiter, so a batch of N requests consumes N tokens
 	// from the rate limit budget (preserved behavior).
-	rateLimited := make([]bool, len(batch))
-	if s.rateLimiter != nil && s.enableRateLimit {
-		for i := range batch {
-			if err := s.rateLimiter.Allow(httpReq, batch[i].Method); err != nil {
-				rateLimited[i] = true
-			}
-		}
-	}
+	// Rate limiting is performed by handleHTTP before this function is
+	// reached: request-level buckets are charged before the body is read and
+	// per-method buckets for every element before any handler runs (run-19).
+	// Re-charging the limiter here double-counted every HTTP batch element.
 
 	// Pass 2 — invoke handlers only for requests that passed rate limiting.
 	responses := make([]*Response, 0, len(batch))
 	for i := range batch {
 		req := batch[i]
-		if rateLimited[i] {
-			resp := &Response{
-				JSONRPC: JSONRPCVersion,
-				ID:      req.ID,
-				Error: NewError(ErrCodeInvalidRequest,
-					"rate limit exceeded for batch request"),
-			}
-			if req.ID != nil {
-				responses = append(responses, resp)
-			}
-			continue
-		}
 		// RPC-P0-01 FIX (R31, 2026-07-27): Per-request panic recovery.
 		// Without this, a single panic in handleRequest (nil pointer, array
 		// out of bounds, etc.) would propagate up through the entire batch

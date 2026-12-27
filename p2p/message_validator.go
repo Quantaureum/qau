@@ -425,6 +425,11 @@ func NewMessageValidator() *MessageValidator {
 	// + sealerCount(4) + sealers(4*N, N bounded by executive chamber size ~11).
 	v.RegisterValidator(MsgTypeQTDSealAnnouncement, &QTDSealAnnouncementValidator{})
 	v.RegisterValidator(MsgTypeQTDSealRequest, &QTDSealRequestValidator{})
+	// Run-02 residual: QTD partial seals (27) and the handshake PoW nonce (14)
+	// were still unregistered, so honest frames were rejected in readLoop as
+	// ErrInvalidMessageType and penalized as bad_message.
+	v.RegisterValidator(MsgTypeQTDPartialSeal, &QTDPartialSealValidator{})
+	v.RegisterValidator(MsgTypeProofOfWork, &sizeRangeValidator{minSize: 8, maxSize: 8})
 	v.RegisterValidator(MsgTypeChallenge, &ChallengeValidator{})
 	v.RegisterValidator(MsgTypeChallengeResponse, &ChallengeResponseValidator{})
 	v.RegisterValidator(MsgTypeBatch, &BatchMessageValidator{})
@@ -917,18 +922,19 @@ func (v *MessageValidator) IsDuplicate(msgHash string) bool {
 	return false
 }
 
-// ValidateRawMessage validates raw message data before decoding
-// This is used for early rejection of oversized messages
-// Requirements: 3.3
-func (v *MessageValidator) ValidateRawMessage(data []byte) error {
-	if len(data) < MsgHeaderSize {
+// ValidateRawHeader validates the fixed 17-byte message header (type and
+// declared payload length) against the per-type validator. The P2P read loop
+// calls it BEFORE allocating or reading the attacker-declared payload
+// (run-20), so an oversized declaration is rejected without the allocation.
+func (v *MessageValidator) ValidateRawHeader(header []byte) error {
+	if len(header) < MsgHeaderSize {
 		return ErrMalformedMessage
 	}
 
 	// Extract message type, clearing compression flag if present
-	msgTypeWithFlags := data[0]
+	msgTypeWithFlags := header[0]
 	msgType := msgTypeWithFlags &^ MsgFlagCompressed // Clear compression flag (0x80)
-	length := binary.BigEndian.Uint32(data[1:5])
+	length := binary.BigEndian.Uint32(header[1:5])
 
 	// Get validator for this message type
 	validator, exists := v.validators[msgType]
@@ -943,6 +949,13 @@ func (v *MessageValidator) ValidateRawMessage(data []byte) error {
 	}
 
 	return nil
+}
+
+// ValidateRawMessage validates raw message data before decoding
+// This is used for early rejection of oversized messages
+// Requirements: 3.3
+func (v *MessageValidator) ValidateRawMessage(data []byte) error {
+	return v.ValidateRawHeader(data)
 }
 
 // GetMaxSizeForType returns the maximum allowed size for a message type
@@ -1283,6 +1296,28 @@ func (v *QTDSealRequestValidator) MaxSize() uint64 { return 48 }
 func (v *QTDSealRequestValidator) Validate(payload []byte) error {
 	if len(payload) != 40 && len(payload) != 48 {
 		return fmt.Errorf("%w: QTD seal request requires 40 bytes (or 48 with a retry ordinal)", ErrInvalidMessageFormat)
+	}
+	return nil
+}
+
+// QTDPartialSealValidator bounds MsgTypeQTDPartialSeal frames. Payload:
+// slot(8) || validatorIndex(8) || sigLen(4) || signature(sigLen).
+// sigLen is capped at 4096 to match node/qtd_seal.go's hard cap.
+type QTDPartialSealValidator struct{}
+
+func (v *QTDPartialSealValidator) MinSize() uint64 { return 20 }
+func (v *QTDPartialSealValidator) MaxSize() uint64 { return 20 + 4096 }
+
+func (v *QTDPartialSealValidator) Validate(payload []byte) error {
+	if len(payload) < 20 {
+		return fmt.Errorf("%w: QTD partial seal requires at least 20 bytes", ErrInvalidMessageFormat)
+	}
+	sigLen := binary.BigEndian.Uint32(payload[16:20])
+	if sigLen > 4096 {
+		return fmt.Errorf("%w: QTD partial seal sigLen %d exceeds 4096", ErrInvalidMessageFormat, sigLen)
+	}
+	if uint64(len(payload)) < 20+uint64(sigLen) {
+		return fmt.Errorf("%w: QTD partial seal payload shorter than declared signature", ErrInvalidMessageFormat)
 	}
 	return nil
 }

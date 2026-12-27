@@ -133,6 +133,10 @@ type UDPTransport struct {
 	// SECURITY (audit P2-06): IP rate limiter for FINDNODE to prevent
 	// reflection amplification attacks (16.5x amplification factor).
 	findNodeRateLimiter map[string]*ipRateEntry
+	// findNodeLimiterSwept throttles expired-entry sweeps so a unique-IP
+	// flood cannot force an O(n) scan under rateLimiterMu on every insert.
+	// Guarded by rateLimiterMu.
+	findNodeLimiterSwept time.Time
 
 	// SECURITY (audit P2P-08): PING rate limiter to prevent PING reflection
 	// abuse (unlimited PONG responses to spoofed/source-flooded PINGs).
@@ -396,7 +400,11 @@ func (t *UDPTransport) handlePing(from *net.UDPAddr, payload []byte) {
 	// active the PONG carries the address cookie that the peer echoes on its
 	// FINDNODE frames. When the gate is inactive this is skipped and the
 	// frame stays legacy-identical.
-	if t.wireAuthOn {
+	//
+	// Run-13/run-16: only attach the 44-byte cookie when the PING carries the
+	// standard 32-byte node-ID echo. Before, any 5-byte spoofed PING (type +
+	// reqID) elicited a 49-byte PONG (~10x UDP reflection amplification).
+	if t.wireAuthOn && len(payload) == 4+wireAuthPongEchoSize {
 		if cookie := t.issueWireAuthCookie(from); cookie != nil {
 			pongPacket = append(pongPacket, cookie.encode()...)
 		}
@@ -659,11 +667,25 @@ func (t *UDPTransport) allowFindNode(ip string) bool {
 
 	entry, exists := t.findNodeRateLimiter[ip]
 	if !exists || now.After(entry.windowEnd) {
-		// Clean up expired entries to prevent unbounded map growth
-		if len(t.findNodeRateLimiter) > 1000 {
-			for k, v := range t.findNodeRateLimiter {
-				if now.After(v.windowEnd) {
+		// Hard-cap the map (run-15). The previous code only swept expired
+		// entries when len > 1000 and never enforced a size limit, rescanning
+		// the whole map under rateLimiterMu on every new source IP. Mirror
+		// allowPing's bounded policy and throttle full sweeps to one per
+		// rate window; between sweeps make room in O(1) by dropping one
+		// arbitrary entry.
+		if !exists && len(t.findNodeRateLimiter) >= rateLimiterMaxEntries {
+			if now.Sub(t.findNodeLimiterSwept) >= pingRateWindow {
+				for k, v := range t.findNodeRateLimiter {
+					if now.After(v.windowEnd) {
+						delete(t.findNodeRateLimiter, k)
+					}
+				}
+				t.findNodeLimiterSwept = now
+			}
+			for len(t.findNodeRateLimiter) >= rateLimiterMaxEntries {
+				for k := range t.findNodeRateLimiter {
 					delete(t.findNodeRateLimiter, k)
+					break
 				}
 			}
 		}

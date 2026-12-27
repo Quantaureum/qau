@@ -356,6 +356,22 @@ func (inbox *tdilithium3SigningInbox) accept(message p2p.PeerMessage) error {
 		}
 		return nil
 	}
+	// R14-low: per-sender share of the replay table prevents one committee
+	// member from authenticating capacity/1 envelopes and denying delivery
+	// to honest signers for the rest of the session.
+	perSenderLimit := tdilithium3SigningReplayCapacity / max(1, len(inbox.context.Signers))
+	if perSenderLimit < 1 {
+		perSenderLimit = 1
+	}
+	senderSeen := 0
+	for seenKey := range inbox.seen {
+		if seenKey.senderID == envelope.SenderID {
+			senderSeen++
+		}
+	}
+	if senderSeen >= perSenderLimit {
+		return fmt.Errorf("Dilithium3 signing replay window exhausted for sender %d", envelope.SenderID)
+	}
 	if len(inbox.seen) >= tdilithium3SigningReplayCapacity {
 		return fmt.Errorf("Dilithium3 signing replay window exhausted")
 	}

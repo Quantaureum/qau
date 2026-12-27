@@ -544,13 +544,16 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 				}
 				return nil
 			}
-			if alt := pickChamberAlt(len(excluded) > 0); alt != nil {
-				proposer = alt
+			var alt *Validator
+			if a := pickChamberAlt(len(excluded) > 0); a != nil {
+				alt = a
 			} else if len(excluded) > 0 {
-				if alt := pickChamberAlt(false); alt != nil {
-					proposer = alt
-				}
+				alt = pickChamberAlt(false)
 			}
+			if alt == nil {
+				return nil, fmt.Errorf("no eligible proposer can propose slot %d (chambers gate)", slot)
+			}
+			proposer = alt
 		}
 		// Audit run-10: this lookup is a read-only query used by public RPC
 		// handlers, election verifiers and network auth checks. Mutating the
