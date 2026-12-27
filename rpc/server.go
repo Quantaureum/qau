@@ -1109,15 +1109,6 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		// methods). An operator who restricted the RPC to their own network
 		// therefore still served the whole public surface over HTTP batch.
 		//
-		// The allowlist decision depends only on the client IP, so it is made
-		// once for the batch here, before dispatch. This is the HTTP sibling of
-		// the WebSocket batch gap fixed by R15-01.
-		if s.authManager != nil {
-			if err := s.authManager.CheckGlobalIPWhitelist(r); err != nil {
-				s.writeError(w, nil, NewError(ErrCodeUnauthorized, err.Error()))
-				return
-			}
-		}
 		// audit-fix R5-H1: auth+ratelimit for batch requests
 		if s.rateLimiter != nil {
 			// audit-fix HIGH-RATELIMIT: Consume tokens for each request in the batch.
@@ -1138,6 +1129,17 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 					s.writeError(w, nil, NewError(ErrCodeUnauthorized, "rate limit exceeded in batch"))
 					return
 				}
+			}
+		}
+		// The allowlist decision depends only on the client IP, so it is made
+		// once for the batch here, before dispatch. This is the HTTP sibling of
+		// the WebSocket batch gap fixed by R15-01. It runs AFTER the rate
+		// limiter so non-whitelisted callers still consume tokens and accrue
+		// ban violations, matching the single-request ordering.
+		if s.authManager != nil {
+			if err := s.authManager.CheckGlobalIPWhitelist(r); err != nil {
+				s.writeError(w, nil, NewError(ErrCodeUnauthorized, err.Error()))
+				return
 			}
 		}
 		// SECURITY FIX (P1): Previously only batch[0].Method was validated.
