@@ -12,6 +12,8 @@ import (
 // original value is the value at the start of the current transaction, not the
 // value committed at the start of the block.
 func TestRun18_GetCommittedStateIsTransactionScoped(t *testing.T) {
+	SetTxScopedOriginalStorageEnabled(true)
+	t.Cleanup(func() { SetTxScopedOriginalStorageEnabled(false) })
 	sdb := NewStateDB(db.NewMemDB())
 	addr := testAddr(0x91)
 	var key, valA, valB, valC types.Hash
@@ -40,5 +42,25 @@ func TestRun18_GetCommittedStateIsTransactionScoped(t *testing.T) {
 	sdb.SetStorage(addr, key, valC)
 	if got := sdb.GetCommittedState(addr, key); got != valB {
 		t.Fatalf("tx2 original after write = %x, want %x", got, valB)
+	}
+}
+
+func TestRun18_LegacyCommittedStateDefault(t *testing.T) {
+	SetTxScopedOriginalStorageEnabled(false)
+	sdb := NewStateDB(db.NewMemDB())
+	addr := testAddr(0x92)
+	var key, valA, valB types.Hash
+	key[0] = 0x01
+	valA[0] = 0xaa
+	valB[0] = 0xbb
+	sdb.SetStorage(addr, key, valA)
+	if _, err := sdb.Commit(1); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	sdb.ClearTxState()
+	sdb.SetStorage(addr, key, valB)
+	// Legacy default: pre-block committed value, not the tx-start live value.
+	if got := sdb.GetCommittedState(addr, key); got != valA {
+		t.Fatalf("legacy original = %x, want %x", got, valA)
 	}
 }

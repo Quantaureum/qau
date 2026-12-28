@@ -66,11 +66,11 @@ func TestRun15Slashing_SessionKeyDoubleVoteEvidence(t *testing.T) {
 		Vote1:         attestationToVote(att1, targetAddr),
 		Vote2:         attestationToVote(att2, targetAddr),
 	}
-	if err := sm.VerifyDoubleVoteEvidence(evidence); err != nil {
-		t.Fatalf("VerifyDoubleVoteEvidence rejected session-key-signed evidence: %v", err)
+	if err := sm.VerifyDoubleVoteEvidence(evidence); err == nil {
+		t.Fatal("VerifyDoubleVoteEvidence accepted session-key-signed evidence without a coordinated activation gate")
 	}
-	if _, err := sm.SubmitEvidence(evidence, sm.systemCaller, time.Now().Unix()); err != nil {
-		t.Fatalf("SubmitEvidence rejected session-key-signed evidence: %v", err)
+	if _, err := sm.SubmitEvidence(evidence, sm.systemCaller, time.Now().Unix()); err == nil {
+		t.Fatal("SubmitEvidence accepted session-key-signed evidence without a coordinated activation gate")
 	}
 }
 
@@ -104,8 +104,8 @@ func TestRun15Slashing_SessionKeySurroundVoteEvidence(t *testing.T) {
 		Vote1:         attestationToVote(att1, targetAddr),
 		Vote2:         attestationToVote(att2, targetAddr),
 	}
-	if err := sm.VerifySurroundVoteEvidence(evidence); err != nil {
-		t.Fatalf("VerifySurroundVoteEvidence rejected session-key-signed evidence: %v", err)
+	if err := sm.VerifySurroundVoteEvidence(evidence); err == nil {
+		t.Fatal("VerifySurroundVoteEvidence accepted session-key-signed evidence without a coordinated activation gate")
 	}
 }
 
@@ -142,8 +142,8 @@ func TestRun15Slashing_SessionKeyDoubleSigningEvidence(t *testing.T) {
 		Vote1:         vote1,
 		Vote2:         vote2,
 	}
-	if err := sm.VerifyDoubleSigningEvidence(evidence); err != nil {
-		t.Fatalf("VerifyDoubleSigningEvidence rejected session-key-signed evidence: %v", err)
+	if err := sm.VerifyDoubleSigningEvidence(evidence); err == nil {
+		t.Fatal("VerifyDoubleSigningEvidence accepted session-key-signed evidence without a coordinated activation gate")
 	}
 }
 
@@ -169,7 +169,7 @@ func TestRun15Slashing_SessionKeyInvalidVRFEvidence(t *testing.T) {
 		Timestamp:     time.Now().Unix(),
 		Vote1:         vote,
 	}
-	if err := sm.VerifyInvalidVRFEvidence(evidence); err != nil {
-		t.Fatalf("VerifyInvalidVRFEvidence rejected session-key-signed evidence: %v", err)
+	if err := sm.VerifyInvalidVRFEvidence(evidence); err == nil {
+		t.Fatal("VerifyInvalidVRFEvidence accepted session-key-signed evidence without a coordinated activation gate")
 	}
 }

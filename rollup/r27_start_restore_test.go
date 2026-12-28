@@ -22,10 +22,12 @@ func (p *r27FailingPersistence) SaveStateHistory(map[types.Hash]map[types.Addres
 func (p *r27FailingPersistence) LoadStateHistory() (map[types.Hash]map[types.Address]*RollupAccount, []types.Hash, error) {
 	return nil, nil, nil
 }
-func (p *r27FailingPersistence) SaveBatch(*Batch) error                     { return nil }
-func (p *r27FailingPersistence) LoadAllBatches() ([]*Batch, error)          { return nil, nil }
-func (p *r27FailingPersistence) SaveBatchMeta(uint64, types.Hash) error     { return nil }
-func (p *r27FailingPersistence) LoadBatchMeta() (uint64, types.Hash, error) { return 0, types.Hash{}, nil }
+func (p *r27FailingPersistence) SaveBatch(*Batch) error                 { return nil }
+func (p *r27FailingPersistence) LoadAllBatches() ([]*Batch, error)      { return nil, nil }
+func (p *r27FailingPersistence) SaveBatchMeta(uint64, types.Hash) error { return nil }
+func (p *r27FailingPersistence) LoadBatchMeta() (uint64, types.Hash, error) {
+	return 0, types.Hash{}, nil
+}
 func (p *r27FailingPersistence) SaveFraudProof(*FraudProof) error           { return nil }
 func (p *r27FailingPersistence) LoadAllFraudProofs() ([]*FraudProof, error) { return nil, nil }
 func (p *r27FailingPersistence) SaveAnchors(map[types.Hash]*AnchorRecord) error {

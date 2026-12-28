@@ -117,6 +117,20 @@ func (c *MultisigV2Precompiled) RequiredGas(input []byte) uint64 {
 	if len(input) < 4 {
 		return MultisigV2GasQuery
 	}
+	if !MultisigV2GasPricingEnabled() {
+		switch input[0] {
+		case MultisigV2FuncRegisterWallet:
+			return MultisigV2GasRegister
+		case MultisigV2FuncCreateProposal:
+			return MultisigV2GasCreate
+		case MultisigV2FuncApproveProposal:
+			return MultisigV2GasApprove
+		case MultisigV2FuncExecuteProposal:
+			return MultisigV2GasExecute
+		default:
+			return MultisigV2GasQuery
+		}
+	}
 	switch input[0] {
 	case MultisigV2FuncRegisterWallet:
 		// Writes registration flag + threshold + count + one slot per signer.

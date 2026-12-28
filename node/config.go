@@ -82,11 +82,16 @@ type Config struct {
 	// off the proxy's own loopback address. Empty (default) trusts nothing.
 	// Overridable at runtime with QAU_RPC_TRUSTED_PROXIES.
 	RPCTrustedProxies []string `json:"rpcTrustedProxies"`
-	RPCAddr           string   `json:"rpcAddr"`
-	RPCTLSCertFile    string   `json:"rpcTLSCertFile"` // audit-fix R5-M1: TLS cert for RPC server
-	RPCTLSKeyFile     string   `json:"rpcTLSKeyFile"`  // audit-fix R5-M1: TLS key for RPC server
-	WSEnabled         bool     `json:"wsEnabled"`
-	WSAddr            string   `json:"wsAddr"`
+	// BridgeTrustedProxies lists reverse proxies (IP or CIDR) whose
+	// X-Forwarded-For header the BridgeAPI may trust. Empty (default) uses
+	// only the direct peer address. Overridable with
+	// QAU_BRIDGE_TRUSTED_PROXIES (comma-separated).
+	BridgeTrustedProxies []string `json:"bridgeTrustedProxies,omitempty"`
+	RPCAddr              string   `json:"rpcAddr"`
+	RPCTLSCertFile       string   `json:"rpcTLSCertFile"` // audit-fix R5-M1: TLS cert for RPC server
+	RPCTLSKeyFile        string   `json:"rpcTLSKeyFile"`  // audit-fix R5-M1: TLS key for RPC server
+	WSEnabled            bool     `json:"wsEnabled"`
+	WSAddr               string   `json:"wsAddr"`
 	// RPC-H2 FIX (2026-07-19): WebSocket TLS support. When both files are
 	// set, the WS listener becomes wss:// instead of plaintext ws://.
 	// If unset, the WS server stays plaintext — only safe behind a reverse
@@ -232,7 +237,7 @@ type Config struct {
 	// EpochRewardsCanonicalOrderActivationEpoch is the first epoch whose
 	// epoch-reward census indices are translated through the address-sorted
 	// validator set instead of the live insertion-order set (M4-F4). The
-	// default schedules a coordinated future network upgrade (27000); a
+	// default is the mainnet activation epoch already in force (24910); a
 	// config may set any epoch consistent across all nodes. 0 explicitly keeps
 	// the legacy live-order translation and is only valid for historical
 	// replay/emergency use; production mainnet deployments should leave the
@@ -240,6 +245,24 @@ type Config struct {
 	// translation decides which address receives rewards[idx], so a divergent
 	// value forks the chain at the activation epoch. See node/epoch_reward_order.go.
 	EpochRewardsCanonicalOrderActivationEpoch uint64 `json:"epochRewardsCanonicalOrderActivationEpoch,omitempty"`
+	// EpochRewardsCensusSigningIndexActivationEpoch is the first epoch whose
+	// epoch-boundary census uses the v2 wire format carrying the signing index.
+	// 0 (default) keeps the legacy v1 format for every epoch; arming it changes
+	// block bytes and must be coordinated across every node.
+	EpochRewardsCensusSigningIndexActivationEpoch uint64 `json:"epochRewardsCensusSigningIndexActivationEpoch,omitempty"`
+	// TxScopedOriginalStorageEnabled turns on the run-18 EIP-2200 fix where
+	// SSTORE's original value is the value at the start of the current
+	// transaction. Default false keeps the legacy pre-block value so mixed or
+	// replayed history stays identical until every node enables it together.
+	TxScopedOriginalStorageEnabled bool `json:"txScopedOriginalStorageEnabled,omitempty"`
+	// MultisigV2GasPricingEnabled enables the per-slot / Dilithium-priced
+	// multisig v2 precompile gas schedule. Default false keeps the legacy flat
+	// schedule for mixed-version compatibility and historical replay.
+	MultisigV2GasPricingEnabled bool `json:"multisigV2GasPricingEnabled,omitempty"`
+	// ProposerFallbackV2Enabled enables the hardened chamber proposer fallback
+	// (slashed/inactive/liveness filtering, no role-map mutation in queries).
+	// Default false keeps legacy proposer selection for compatibility.
+	ProposerFallbackV2Enabled bool `json:"proposerFallbackV2Enabled,omitempty"`
 	// AllowCanonicalOrderAfterCensusVerify permits migrating a network whose
 	// census-signature verification was armed earlier (for example mainnet at
 	// epoch 23802) to the canonical address-sorted order at a later coordinated
@@ -988,7 +1011,7 @@ const (
 // DefaultCanonicalOrderActivationEpoch schedules the M4-F4 canonical
 // address-sorted reward-order activation far enough ahead for a coordinated
 // fleet restart while preserving all historical epochs byte-for-byte.
-const DefaultCanonicalOrderActivationEpoch uint64 = 27000
+const DefaultCanonicalOrderActivationEpoch uint64 = 24910
 
 func DefaultConfig() *Config {
 	return &Config{
@@ -1318,8 +1341,8 @@ func (c *Config) Validate() error {
 	// audit-fix H-1: reject devMode on mainnet to prevent
 	// accidental deployment with development settings.
 	// Testnet allows devMode for local development/testing convenience.
-	if c.DevMode && c.NetworkID == MainnetNetworkID {
-		return fmt.Errorf("devMode must not be enabled on mainnet (networkId=%d)", c.NetworkID)
+	if c.DevMode && params.IsProduction(c.NetworkID) {
+		return fmt.Errorf("devMode must not be enabled on a production network (networkId=%d)", c.NetworkID)
 	}
 	// Audit run-2: the legacy bare-concatenation DeFi signature format is
 	// ambiguous (field-boundary collisions) and must never be enabled on a
@@ -1340,7 +1363,7 @@ func (c *Config) Validate() error {
 	// lattice-based) with correct opening proofs and batch verification is
 	// implemented, Danksharding/DA committee MUST NOT be enabled on mainnet.
 	// This is a code-level hard guard (fail-closed) — not just documentation.
-	if c.Danksharding.Enabled && c.NetworkID == MainnetNetworkID {
+	if c.Danksharding.Enabled && params.IsProduction(c.NetworkID) {
 		return fmt.Errorf("danksharding/DA committee must not be enabled on mainnet (networkId=%d): "+
 			"KZG commitments and opening proofs are hash placeholders, not real polynomial commitments "+
 			"(DA-). Disable danksharding.enabled in config or wait for post-quantum polynomial "+

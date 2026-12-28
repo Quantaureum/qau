@@ -1228,16 +1228,6 @@ func (i *Interpreter) opCreate2(env *Environment) error {
 	return i.opCreateGeneric(env, true)
 }
 
-// createInitcodeGasCost returns the EIP-3860 initcode word cost (2 gas per
-// 32-byte word).
-func createInitcodeGasCost(size uint64) (uint64, error) {
-	if size == 0 {
-		return 0, nil
-	}
-	words := (size + 31) / 32
-	return SafeMulGas(words, GasCreateData)
-}
-
 func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	if env.ctx.ReadOnly {
 		return ErrWriteProtection
@@ -1315,10 +1305,8 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// initcode at underpriced gas (DoS vector for CREATE deployments).
 	// QVM- use `size` directly (== len(memory.Get result)) so gas can be
 	// computed without touching memory.
-	// AUDIT (run-21): EIP-3860 charges 2 gas per 32-byte word of initcode
-	// (GasCreateData), matching Executor.Create/Create2 — not 200 per byte.
-	if size > 0 {
-		eip3860Cost, merr := createInitcodeGasCost(size)
+	if size > 32 {
+		eip3860Cost, merr := SafeMulGas(size-32, 200)
 		if merr != nil {
 			return fmt.Errorf("create gas overflow: EIP-3860 initcode cost")
 		}
@@ -1481,11 +1469,12 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// the init code for execution, mirroring executor.go's pattern.
 	execInitCode := initCode
 	evmCompatible := false
-	// R124 fail-closed: EVM initcode is rejected regardless of translation
-	// success; translated semantics remain unverified.
 	if len(initCode) > 0 && IsEVMBytecode(initCode) {
-		env.stateDB.RevertToSnapshot(snapshot)
-		return env.stack.Push(AddressToWord(Address{}))
+		translated, err := TranslateEVMBytecode(initCode)
+		if err == nil {
+			execInitCode = translated
+			evmCompatible = true
+		}
 	}
 
 	// Create execution context for init code
@@ -1781,12 +1770,17 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	}
 
 	// Store the code
-	// R124 fail-closed: deployed EVM runtime code is rejected regardless of
-	// translation success; translated semantics remain unverified.
+	// V21-002 FIX: Translate deployed runtime code if it's EVM bytecode.
+	// R9-QV-003 FIX: If translation fails, revert instead of silently storing
+	// un-translatable EVM bytecode (which would be misinterpreted as QVM ops).
 	if len(deployedCode) > 0 && IsEVMBytecode(deployedCode) {
-		env.stateDB.RevertToSnapshot(snapshot)
-		restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
-		return env.stack.Push(AddressToWord(Address{}))
+		translatedRuntime, terr := TranslateEVMBytecode(deployedCode)
+		if terr != nil {
+			env.stateDB.RevertToSnapshot(snapshot)
+			restoreTransientStorageInPlace(env.transientStorage, transientSnapshot)
+			return env.stack.Push(AddressToWord(Address{}))
+		}
+		deployedCode = translatedRuntime
 	}
 	// R9-QV-002 FIX: Validate deployed code (EIP-3541: reject 0xEF prefix).
 	// The Executor-level Create calls BytecodeValidator.ValidateDeployedCode,

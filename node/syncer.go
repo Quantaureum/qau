@@ -1796,7 +1796,7 @@ func (s *Syncer) ProcessBlock(blk *encoding.Block) error {
 	// matching call in node.blockInsertLoop (node.go) is retained and harmless
 	// (idempotent).
 	if s.qpos != nil && blk.Header.Height > 0 {
-		s.qpos.SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
+		s.qpos.SetEpochVRFAccumulator(blk.Header.Epoch, blk.Header.VRFAccumulator)
 	}
 
 	// R38-P1-08 Fix 4 (conservative): mark sync-persisted blocks as

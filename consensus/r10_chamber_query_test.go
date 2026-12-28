@@ -8,6 +8,8 @@ import "testing"
 // chamber role map, and that AssignProposing refuses to replace a later-epoch
 // Executive role with a past-epoch Proposing role.
 func TestRun10_PublicProposerQueryDoesNotOverwriteExecutiveRole(t *testing.T) {
+	SetProposerFallbackV2Enabled(true)
+	t.Cleanup(func() { SetProposerFallbackV2Enabled(false) })
 	declareDevnetForTest(t)
 	vs := createTestValidatorSet(t, 10)
 	qpos, err := NewQPOS(vs)

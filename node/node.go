@@ -47,6 +47,7 @@ import (
 	"github.com/quantaureum/qau/quantum"
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/qvm/parallel"
+	"github.com/quantaureum/qau/qvm/precompiled"
 	"github.com/quantaureum/qau/qvm/qvmasync"
 	"github.com/quantaureum/qau/rollup"
 	"github.com/quantaureum/qau/rpc"
@@ -180,7 +181,7 @@ type NewAttestationEvent struct {
 // but operators should be aware they are operating without PoW protection.
 func (n *Node) validateProductionConfig() error {
 	// DevMode bypasses PoW - this is only safe for isolated local development
-	if n.config.DevMode && n.config.NetworkID == MainnetNetworkID {
+	if n.config.DevMode && params.IsProduction(n.config.NetworkID) {
 		return fmt.Errorf("DevMode is enabled on mainnet (networkId=%d): "+
 			"DevMode bypasses PoW verification which is a critical Sybil resistance mechanism. "+
 			"This configuration is unsafe for production use. "+
@@ -771,6 +772,9 @@ func NewNode(cfg *Config) (*Node, error) {
 	// verifying path (syncer) must translate census indices identically. A
 	// value of 0 keeps the legacy live-order translation.
 	SetEpochRewardsCanonicalOrderActivation(cfg.EpochRewardsCanonicalOrderActivationEpoch)
+	state.SetTxScopedOriginalStorageEnabled(cfg.TxScopedOriginalStorageEnabled)
+	precompiled.SetMultisigV2GasPricingEnabled(cfg.MultisigV2GasPricingEnabled)
+	consensus.SetProposerFallbackV2Enabled(cfg.ProposerFallbackV2Enabled)
 
 	// M4-F4 fork guard: chain history produced before this epoch was settled
 	// under the legacy live-order index domain. Replaying it with the value
@@ -796,6 +800,11 @@ func NewNode(cfg *Config) (*Node, error) {
 	// semantics for every epoch, which is what from-zero replay of chain
 	// history requires until the network arms the strict semantics.
 	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
+
+	// CENSUS-SIGNING-INDEX: v2 census wire format (magic + per-attestation
+	// signing index) is gated behind a coordinated activation epoch. 0 keeps
+	// legacy v1 bytes so mixed old/new fleets do not fork at a boundary block.
+	consensus.SetEpochRewardsCensusSigningIndexActivation(cfg.EpochRewardsCensusSigningIndexActivationEpoch)
 
 	// R123-GHSA-x52v: bind the QTD sealer list into the signed seal message
 	// from the configured epoch onward. Process-wide so producing, validating
@@ -7883,6 +7892,18 @@ func (n *Node) startBridgeAPI() {
 
 	vn := qb.GetValidatorNetwork()
 	n.bridgeAPI = bridge.NewBridgeAPI(qb, n.bridgeRelayer, n.assetLockManager, vn, apiKey)
+	trustedProxies := append([]string(nil), n.config.BridgeTrustedProxies...)
+	if env := strings.TrimSpace(os.Getenv("QAU_BRIDGE_TRUSTED_PROXIES")); env != "" {
+		trustedProxies = trustedProxies[:0]
+		for _, entry := range strings.Split(env, ",") {
+			if entry = strings.TrimSpace(entry); entry != "" {
+				trustedProxies = append(trustedProxies, entry)
+			}
+		}
+	}
+	if len(trustedProxies) > 0 {
+		n.bridgeAPI.SetTrustedProxies(trustedProxies)
+	}
 	if err := n.bridgeAPI.Start(apiAddr); err != nil {
 		nodeLog.Warn("BridgeAPI start failed on %s: %v", apiAddr, err)
 		n.bridgeAPI = nil
@@ -8202,17 +8223,16 @@ func (n *Node) startServices() error {
 			// the live block-import path keeps the per-epoch debounced write.
 			var lastPersistEpoch uint64
 			var lastPersistAcc types.Hash
-			var lastPersistHeight uint64
 			var replayingVRF atomic.Bool
-			qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash, height uint64) {
+			qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash) {
 				if n.blockStore == nil || replayingVRF.Load() {
 					return
 				}
-				if epoch == lastPersistEpoch && acc == lastPersistAcc && height == lastPersistHeight {
+				if epoch == lastPersistEpoch && acc == lastPersistAcc {
 					return
 				}
-				lastPersistEpoch, lastPersistAcc, lastPersistHeight = epoch, acc, height
-				if err := n.blockStore.PutVRFAccumulatorAtHeight(epoch, acc, height); err != nil {
+				lastPersistEpoch, lastPersistAcc = epoch, acc
+				if err := n.blockStore.PutVRFAccumulator(epoch, acc); err != nil {
 					nodeLog.Error("R58-VRF-PERSIST: failed to persist epoch %d accumulator: %v", epoch, err)
 				}
 			})
@@ -8237,16 +8257,6 @@ func (n *Node) startServices() error {
 			//     persisted entry is DISCARDED (fail-closed: cold-start guard
 			// R45 is safer than un-verifiable fork-local entropy).
 			persistedAccs, persistedErr := n.blockStore.LoadVRFAccumulators()
-			// run-14 heal gate: the producing header height must be restored
-			// alongside each accumulator, otherwise a fastboot-restored epoch
-			// looks "recorded at height 0" (<= every parent height) and
-			// re-enables the heal gate for mid-epoch parents. Legacy
-			// checkpoints without heights stay unknown (0) and fail closed.
-			persistedHeights, persistedHeightsErr := n.blockStore.LoadVRFAccumulatorHeights()
-			if persistedHeightsErr != nil {
-				nodeLog.Warn("R58-VRF-PERSIST: failed to load persisted VRF accumulator heights: %v (heal gate stays closed)", persistedHeightsErr)
-				persistedHeights = nil
-			}
 			loadedFromPersisted := false // R111-VRF-FASTBOOT: set when the checkpoint is proven fresh
 			if persistedErr != nil {
 				nodeLog.Warn("R58-VRF-PERSIST: failed to load persisted VRF accumulators: %v (R52 replay will rebuild)", persistedErr)
@@ -8299,12 +8309,16 @@ func (n *Node) startServices() error {
 							// re-persisting them verbatim is pure waste; the
 							// in-memory assignment is all this path needs.
 							replayingVRF.Store(true)
-							restored := restoreFastbootVRFAccumulators(qpos, persistedAccs, persistedHeights, tipEpoch, continuousTip)
+							for e, acc := range persistedAccs {
+								if e <= tipEpoch {
+									qpos.SetEpochVRFAccumulator(e, acc)
+								}
+							}
 							replayingVRF.Store(false)
 							if cleared := qpos.ClearColdStartEpochs(); cleared > 0 {
 								nodeLog.Info("FIX: cleared %d stale QPOS cold-start epoch flags after R52 rebuild (chain tip=%d)", cleared, continuousTip)
 							}
-							nodeLog.Info("R111-VRF-FASTBOOT: restored %d epoch accumulator(s) from persisted checkpoint (tip=%d epoch=%d) — skipped %d-block replay", restored, continuousTip, tipEpoch, continuousTip)
+							nodeLog.Info("R111-VRF-FASTBOOT: restored %d epoch accumulator(s) from persisted checkpoint (tip=%d epoch=%d) — skipped %d-block replay", len(persistedAccs), continuousTip, tipEpoch, continuousTip)
 							loadedFromPersisted = true
 						}
 					}
@@ -8319,7 +8333,6 @@ func (n *Node) startServices() error {
 					// so the map ends up holding the last on-chain value per epoch —
 					// exactly what the per-block callback used to write.
 					replayAccs := make(map[uint64]types.Hash)
-					replayHeights := make(map[uint64]uint64)
 					replayingVRF.Store(true)
 					for h := uint64(1); h <= continuousTip; h++ {
 						blk, err := n.blockStore.GetBlockByHeight(h)
@@ -8330,9 +8343,8 @@ func (n *Node) startServices() error {
 						// R54-ACC (2026-08-07): Rebuild the per-epoch accumulator from
 						// the ON-CHAIN header value (deterministic across nodes), not
 						// by re-XOR-ing VRF outputs (path-asymmetric → fork).
-						qpos.SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
+						qpos.SetEpochVRFAccumulator(blk.Header.Epoch, blk.Header.VRFAccumulator)
 						replayAccs[blk.Header.Epoch] = blk.Header.VRFAccumulator
-						replayHeights[blk.Header.Epoch] = blk.Header.Height
 						if blk.Header.Epoch >= lastEpoch {
 							lastEpoch = blk.Header.Epoch
 							lastAcc = blk.Header.VRFAccumulator
@@ -8340,7 +8352,7 @@ func (n *Node) startServices() error {
 						count++
 					}
 					replayingVRF.Store(false)
-					if err := n.blockStore.PutVRFAccumulatorsBatchAtHeight(replayAccs, replayHeights); err != nil {
+					if err := n.blockStore.PutVRFAccumulatorsBatch(replayAccs); err != nil {
 						nodeLog.Error("R108-VRF-REPLAY-BATCH: failed to persist %d replayed epoch accumulator(s): %v", len(replayAccs), err)
 					}
 					nodeLog.Info("R52 FIX: Rebuilt VRF accumulator from %d canonical blocks (height 1..%d, lastOnChainEpoch=%d)", count, continuousTip, lastEpoch)
@@ -10271,7 +10283,7 @@ func (n *Node) blockInsertLoop() {
 						// asymmetry between those paths diverged the accumulator →
 						// different proposer → chain fork. The header value is
 						// identical on every node, so this converges deterministically.
-						n.blockProducer.QPOS().SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
+						n.blockProducer.QPOS().SetEpochVRFAccumulator(blk.Header.Epoch, blk.Header.VRFAccumulator)
 						if blk.Header.RANDAOReveal != (types.Hash{}) {
 							if blk.Header.Slot%consensus.SlotsPerEpoch == 0 {
 								n.blockProducer.QPOS().SetEpochBlockRoot(blk.Header.Epoch, blockHash)
@@ -10836,9 +10848,7 @@ func (n *Node) broadcastCheckpointSignature(height uint64, blockHash, stateRoot 
 		Height:    height,
 		BlockHash: blockHash,
 		StateRoot: stateRoot,
-		// Must match StartCheckpoint's deterministic int64(height) so the
-		// signed hash equals the hash AddCheckpointSignature verifies.
-		Timestamp: int64(height),
+		Timestamp: time.Now().Unix(),
 		Epoch:     height / n.checkpointManager.Config().CheckpointInterval,
 	}
 

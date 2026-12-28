@@ -13,6 +13,7 @@ import (
 	logging "github.com/quantaureum/qau/log"
 	"github.com/quantaureum/qau/types"
 	"golang.org/x/crypto/sha3"
+	"sync/atomic"
 )
 
 var shuffleIndexBufPool = sync.Pool{
@@ -518,7 +519,30 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 	proposer := validators.GetValidatorByIndex(proposerIdx)
 
 	if q.HasChambers() {
-		if !q.CanPropose(proposerIdx, slot) {
+		if !ProposerFallbackV2Enabled() {
+			// Legacy compatibility path (pre-audit semantics): keep the
+			// original chamber fallback and its AssignProposing side effect
+			// until a coordinated activation enables the hardened path.
+			if !q.CanPropose(proposerIdx, slot) {
+				for offset := 1; offset < len(shuffledCopy); offset++ {
+					altIdx := shuffledCopy[(int(slotInEpoch)+offset)%len(shuffledCopy)]
+					if altIdx >= n {
+						altIdx = altIdx % n
+					}
+					if q.CanPropose(altIdx, slot) {
+						proposer = validators.GetValidatorByIndex(altIdx)
+						proposerIdx = altIdx
+						break
+					}
+				}
+			}
+			coordinator := q.GetChambersCoordinator()
+			if coordinator != nil {
+				if err := coordinator.AssignProposing(proposerIdx, slot); err != nil {
+					tpfLog.Warnf("AssignProposing failed for proposer %d slot %d: %v", proposerIdx, slot, err)
+				}
+			}
+		} else if !q.CanPropose(proposerIdx, slot) {
 			// R28-LOW: chamber fallback must enforce the same slashed/inactive
 			// eligibility as the primary selection, and prefer non-excluded
 			// candidates while keeping the legacy fail-open fallback when every
@@ -536,9 +560,6 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 						continue
 					}
 					if q.CanPropose(altIdx, slot) {
-						// audit-fix MEDIUM-1: Use local `validators` snapshot captured
-						// under q.mu instead of q.validators, which may have been
-						// replaced by updateValidatorSet after the lock was released.
 						return validators.GetValidatorByIndex(altIdx)
 					}
 				}
@@ -555,11 +576,6 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 			}
 			proposer = alt
 		}
-		// Audit run-10: this lookup is a read-only query used by public RPC
-		// handlers, election verifiers and network auth checks. Mutating the
-		// chamber role map here let a caller-chosen slot overwrite a current
-		// Executive role. The Proposing role is assigned by
-		// ThreeChambersFlow.ProposeBlock when a block is actually proposed.
 	}
 
 	return proposer, nil
@@ -1113,7 +1129,6 @@ func (q *QPOS) pruneVRFAccumulatorLocked(currentEpoch uint64) {
 	for e := range q.epochVRFAccumulator {
 		if e < pruneCutoff {
 			delete(q.epochVRFAccumulator, e)
-			delete(q.epochVRFAccumulatorHeight, e)
 		}
 	}
 }
@@ -1127,3 +1142,15 @@ func (q *QPOS) HasAppliedBlockHeader(blockHash types.Hash) bool {
 	_, applied := q.appliedBlockRoots[blockHash]
 	return applied
 }
+
+// ProposerFallbackV2Enabled gates the run-28 chamber fallback hardening
+// (slashed/inactive/liveness filters and removal of the AssignProposing side
+// effect). Default false keeps the legacy proposer-choice behavior so mixed
+// fleets and historical replay agree until every node activates it together.
+var proposerFallbackV2Enabled atomic.Bool
+
+// SetProposerFallbackV2Enabled installs the process-wide activation switch.
+func SetProposerFallbackV2Enabled(enabled bool) { proposerFallbackV2Enabled.Store(enabled) }
+
+// ProposerFallbackV2Enabled reports whether the hardened fallback is active.
+func ProposerFallbackV2Enabled() bool { return proposerFallbackV2Enabled.Load() }

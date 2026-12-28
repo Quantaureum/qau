@@ -9,6 +9,8 @@ import "testing"
 // chambers CanPropose gate, proposer selection must fail closed instead of
 // returning the chamber-barred initial proposer.
 func TestRun28ChamberFallbackFailsClosedWhenNoEligibleAlternate(t *testing.T) {
+	SetProposerFallbackV2Enabled(true)
+	t.Cleanup(func() { SetProposerFallbackV2Enabled(false) })
 	declareDevnetForTest(t)
 	vs := createTestValidatorSet(t, 3)
 	qpos, err := NewQPOS(vs)
@@ -17,7 +19,7 @@ func TestRun28ChamberFallbackFailsClosedWhenNoEligibleAlternate(t *testing.T) {
 	}
 	qpos.InitChambers()
 	if !qpos.HasChambers() {
-		t.Fatal("chambers not initialised")
+		t.Fatal("chambers not initialized")
 	}
 
 	// Blacklist every validator so CanPropose is false for the initial pick

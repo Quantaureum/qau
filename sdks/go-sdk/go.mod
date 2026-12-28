@@ -2,8 +2,7 @@
 
 module github.com/quantaureum/qau/sdks/go-sdk
 
-go 1.26.4
-
+go 1.26.12
 require (
 	github.com/cloudflare/circl v1.6.3
 	github.com/tyler-smith/go-bip39 v1.1.0

@@ -102,10 +102,11 @@ func MarshalTransaction(tx *Transaction) ([]byte, error) {
 	// R55-SIG FIX: Use EncodeBytesFieldAlways so nil/empty public key is still encoded.
 	buf.EncodeBytesFieldAlways(fieldTxPublicKey, tx.PublicKey)
 
-	// Field 12 (fieldTxLegacyHash / EthHash) is intentionally NOT encoded.
-	// It is not covered by SigningHash, so serializing it would let a relay
-	// alter tx.Hash() identity for the same signed authorization (run-17).
-	// Decoders still consume the field for wire compatibility and discard it.
+	// Field 12: qau_hash (bytes) - LEGACY COMPATIBILITY for MetaMask
+	// Only encode if not zero (to save space for non-Ethereum transactions)
+	if tx.EthHash != (types.Hash{}) {
+		buf.EncodeBytesField(fieldTxLegacyHash, tx.EthHash[:])
+	}
 
 	// Field 13: chain_id (uint64) — cross-chain replay protection.
 	// R40-M5 FIX: Use EncodeUint64FieldAlways to ensure ChainID is always present
@@ -364,14 +365,16 @@ func UnmarshalTransaction(data []byte) (*Transaction, error) {
 			tx.PublicKey = data
 
 		case fieldTxLegacyHash:
-			// Unsigned legacy field: consume it for wire compatibility but do
-			// not copy it into the transaction. It must not influence tx.Hash()
-			// identity (run-17).
+			// LEGACY COMPATIBILITY: Ethereum-compatible tx hash for MetaMask
 			if wireType != WireBytes {
 				return nil, fmt.Errorf("%w: invalid wire type for qau_hash", ErrMalformedMessage)
 			}
-			if _, err := buf.DecodeBytes(); err != nil {
+			data, err := buf.DecodeBytes()
+			if err != nil {
 				return nil, fmt.Errorf("%w: %v", ErrMalformedMessage, err)
+			}
+			if len(data) == types.HashLength {
+				copy(tx.EthHash[:], data)
 			}
 
 		case fieldTxChainID:

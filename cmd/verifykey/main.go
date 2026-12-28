@@ -94,7 +94,11 @@ func main() {
 	fmt.Printf("Public key prefix: %x...\n", pubKeyBytes[:20])
 	fmt.Printf("Public key full: %x\n", pubKeyBytes)
 
-	addr := types.AddressFromPublicKey(pubKeyBytes)
+	addr, err := types.AddressFromPublicKeyE(pubKeyBytes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error deriving address: %v\n", err)
+		os.Exit(1)
+	}
 	fmt.Printf("Address (QAU format): %s\n", addr.String())
 
 	// Also compute raw hex address for comparison

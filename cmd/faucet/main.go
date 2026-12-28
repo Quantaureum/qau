@@ -129,6 +129,18 @@ func main() {
 		}
 	}
 
+	// Rate-limit persistence is required in production: an in-memory-only map
+	// resets the per-address window and the daily cap on every restart, which
+	// lets a restarted faucet dispense another full day's quota. Tests and
+	// local runs may explicitly opt into the volatile mode.
+	if getEnv("QUANTAUREUM_FAUCET_RATELIMIT_FILE") == "" &&
+		getEnv("QUANTAUREUM_FAUCET_ALLOW_INMEMORY_RATELIMIT") != "1" {
+		log.Fatalf("FATAL: QUANTAUREUM_FAUCET_RATELIMIT_FILE is not set; " +
+			"rate limits and the daily cap would reset on every restart. Set the " +
+			"file path or explicitly acknowledge the risk with " +
+			"QUANTAUREUM_FAUCET_ALLOW_INMEMORY_RATELIMIT=1 (dev/test only).")
+	}
+
 	// G114 fix (2026-08-20): ListenAndServe has no timeout support; a slow
 	// or malicious client could hold connections open indefinitely (slowloris).
 	// Use an explicit http.Server with read/write/idle timeouts.
@@ -362,7 +374,10 @@ func parseDilithium3Key(raw string) (*crypto.PrivateKey, []byte, types.Address, 
 		return nil, nil, types.Address{}, fmt.Errorf("invalid private key: %w", err)
 	}
 
-	addr := types.AddressFromPublicKey(pkBytes)
+	addr, err := types.AddressFromPublicKeyE(pkBytes)
+	if err != nil {
+		return nil, nil, types.Address{}, fmt.Errorf("invalid public key: %w", err)
+	}
 
 	return priv, pkBytes, addr, nil
 }

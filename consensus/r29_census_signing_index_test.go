@@ -7,6 +7,8 @@ import "testing"
 func TestR29_CanonicalizeCensusPreservesSigningIndex(t *testing.T) {
 	SetEpochRewardsCanonicalOrderActivation(1)
 	defer SetEpochRewardsCanonicalOrderActivation(0)
+	SetEpochRewardsCensusSigningIndexActivation(1)
+	defer SetEpochRewardsCensusSigningIndexActivation(0)
 
 	v1 := &Validator{Address: [20]byte{0x02}}
 	v2 := &Validator{Address: [20]byte{0x01}}
@@ -50,5 +52,24 @@ func TestR29_CanonicalizeCensusPreservesSigningIndex(t *testing.T) {
 	}
 	if len(legacyDecoded) != 1 || legacyDecoded[0].HasSigningIndex {
 		t.Fatalf("legacy census must not carry signing index: %+v", legacyDecoded)
+	}
+}
+
+// TestR29_CensusSigningIndexDisabledByDefault guards the compatibility gate:
+// enabling canonical reward order alone must NOT emit the v2 census magic.
+func TestR29_CensusSigningIndexDisabledByDefault(t *testing.T) {
+	SetEpochRewardsCanonicalOrderActivation(1)
+	defer SetEpochRewardsCanonicalOrderActivation(0)
+	SetEpochRewardsCensusSigningIndexActivation(0)
+	defer SetEpochRewardsCensusSigningIndexActivation(0)
+
+	live := []*Validator{{Address: [20]byte{0x02}}, {Address: [20]byte{0x01}}}
+	atts := []*Attestation{{ValidatorIndex: 0, Slot: 7}}
+	got, props := CanonicalizeCensusIndices(1, live, atts, map[uint64]int{7: 0})
+	if len(got) != 1 || got[0].HasSigningIndex {
+		t.Fatalf("v2 signing index leaked while activation is disabled: %+v", got)
+	}
+	if IsV2AttestationCensus(SerializeAttestationCensus(got, props)) {
+		t.Fatal("v2 census magic emitted while activation is disabled")
 	}
 }

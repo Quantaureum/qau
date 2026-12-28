@@ -53,15 +53,9 @@ type ReviewSlotResult struct {
 	// one-vote lock. Using CommitteeTotalStake forces the verdict to stay
 	// Pending until attestations covering 2/3 of the COMMITTEE's stake arrive.
 	CommitteeTotalStake *big.Int
-	// AUDIT run-09 (2026-12-24): Per-validator stake snapshot taken when the
-	// slot result is created, keyed by validator index. recountPendingResultLocked
-	// values each attestation against this snapshot instead of the live
-	// ValidatorSet, so a mid-epoch stake top-up cannot inflate a recorded vote
-	// relative to the frozen CommitteeTotalStake denominator.
-	CommitteeStakes map[int]*big.Int
-	Verdict         AttestationVerdict
-	VerdictTime     time.Time
-	Attestations    []*Attestation
+	Verdict             AttestationVerdict
+	VerdictTime         time.Time
+	Attestations        []*Attestation
 }
 
 type ReviewChamber struct {
@@ -230,27 +224,18 @@ func (mr *ReviewChamber) recountPendingResultLocked(result *ReviewSlotResult) {
 		if att == nil || att.ValidatorIndex < 0 || att.ValidatorIndex >= len(validators) {
 			continue
 		}
-		var stake *big.Int
-		if result.CommitteeStakes != nil {
-			// Value the vote at the stake snapshotted with the slot result.
-			stake = result.CommitteeStakes[att.ValidatorIndex]
-		} else {
-			// Legacy results without a snapshot fall back to live stake.
-			if v := validators[att.ValidatorIndex]; v != nil {
-				stake = v.Stake
-			}
-		}
-		if stake == nil {
+		v := validators[att.ValidatorIndex]
+		if v == nil || v.Stake == nil {
 			continue
 		}
 		if att.BeaconBlockRoot == expectedRoot {
 			result.ApproveCount++
-			result.ApproveStake.Add(result.ApproveStake, stake)
+			result.ApproveStake.Add(result.ApproveStake, v.Stake)
 		} else {
 			result.RejectCount++
-			result.RejectStake.Add(result.RejectStake, stake)
+			result.RejectStake.Add(result.RejectStake, v.Stake)
 		}
-		result.TotalStake.Add(result.TotalStake, stake)
+		result.TotalStake.Add(result.TotalStake, v.Stake)
 	}
 
 	mr.evaluateVerdictLocked(result)
@@ -304,7 +289,6 @@ func (mr *ReviewChamber) getOrCreateSlotResultLocked(slot uint64) *ReviewSlotRes
 	// against 2/3 of THIS value, so the verdict stays Pending until
 	// enough committee members have actually attested.
 	committeeTotalStake := big.NewInt(0)
-	var committeeStakes map[int]*big.Int
 	if mr.qpos != nil {
 		// LOCK ORDER: mr.mu → qpos.mu.
 		// The caller (ProcessReviewAttestation) holds mr.mu while
@@ -320,15 +304,9 @@ func (mr *ReviewChamber) getOrCreateSlotResultLocked(slot uint64) *ReviewSlotRes
 		// committee and pass it in).
 		committee, err := mr.qpos.GetCommitteeForSlot(slot)
 		if err == nil {
-			committeeStakes = make(map[int]*big.Int, len(committee))
 			for _, v := range committee {
 				if v != nil && v.Stake != nil {
 					committeeTotalStake.Add(committeeTotalStake, v.Stake)
-					if mr.qpos.validators != nil {
-						if idx := mr.qpos.validators.GetValidatorIndex(v.Address); idx >= 0 {
-							committeeStakes[idx] = new(big.Int).Set(v.Stake)
-						}
-					}
 				}
 			}
 			// Reflect the actual committee size (may differ from
@@ -347,7 +325,6 @@ func (mr *ReviewChamber) getOrCreateSlotResultLocked(slot uint64) *ReviewSlotRes
 		RejectStake:         big.NewInt(0),
 		TotalStake:          big.NewInt(0),
 		CommitteeTotalStake: committeeTotalStake,
-		CommitteeStakes:     committeeStakes,
 		Verdict:             VerdictPending,
 	}
 	mr.slotResults[slot] = result

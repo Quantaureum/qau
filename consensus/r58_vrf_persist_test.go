@@ -28,20 +28,19 @@ func TestR58_VRFPersist_CallbackFiresOnSet(t *testing.T) {
 
 	var gotEpoch uint64
 	var gotAcc types.Hash
-	var gotHeight uint64
 	calls := 0
-	qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash, height uint64) {
+	qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash) {
 		calls++
-		gotEpoch, gotAcc, gotHeight = epoch, acc, height
+		gotEpoch, gotAcc = epoch, acc
 	})
 
 	wantAcc := types.Hash{0x42}
-	qpos.SetEpochVRFAccumulatorAtHeight(777, wantAcc, 1234)
+	qpos.SetEpochVRFAccumulator(777, wantAcc)
 	if calls != 1 {
 		t.Fatalf("callback calls = %d; want 1", calls)
 	}
-	if gotEpoch != 777 || gotAcc != wantAcc || gotHeight != 1234 {
-		t.Fatalf("callback got epoch=%d acc=%v height=%d; want epoch=777 acc=%v height=1234", gotEpoch, gotAcc, gotHeight, wantAcc)
+	if gotEpoch != 777 || gotAcc != wantAcc {
+		t.Fatalf("callback got epoch=%d acc=%v; want epoch=777 acc=%v", gotEpoch, gotAcc, wantAcc)
 	}
 }
 
@@ -56,7 +55,7 @@ func TestR58_VRFPersist_BulkLoadSkipsCallback(t *testing.T) {
 	}
 
 	calls := 0
-	qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash, height uint64) { calls++ })
+	qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash) { calls++ })
 
 	// Bulk-load from "the store" — must NOT re-persist via callback.
 	qpos.SetAllEpochVRFAccumulators(map[uint64]types.Hash{

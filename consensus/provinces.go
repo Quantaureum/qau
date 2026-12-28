@@ -581,10 +581,12 @@ func (tpc *ThreeChambersCoordinator) AssignProposing(validatorIndex int, slot ui
 	// assignment for a past epoch must never replace an Executive role
 	// recorded for a later epoch — that would erase the epoch-scoped scope
 	// exclusion and let the member propose/attest.
-	if cur := tpc.assignment.roleSnapshot(validatorIndex); cur != nil &&
-		cur.Chamber == ChamberExecutive && cur.Epoch > epoch {
-		return fmt.Errorf("%w: validator %d holds Executive role for epoch %d; refusing Proposing assignment for epoch %d",
-			ErrProposerPowerExceeded, validatorIndex, cur.Epoch, epoch)
+	if ProposerFallbackV2Enabled() {
+		if cur := tpc.assignment.roleSnapshot(validatorIndex); cur != nil &&
+			cur.Chamber == ChamberExecutive && cur.Epoch > epoch {
+			return fmt.Errorf("%w: validator %d holds Executive role for epoch %d; refusing Proposing assignment for epoch %d",
+				ErrProposerPowerExceeded, validatorIndex, cur.Epoch, epoch)
+		}
 	}
 
 	tpc.assignment.Assign(validatorIndex, ChamberProposing, slot, epoch)

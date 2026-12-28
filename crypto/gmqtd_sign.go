@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sync/atomic"
-	"testing"
 
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
 	logging "github.com/quantaureum/qau/log"
@@ -107,27 +106,12 @@ func SetQTDSingleSigner(fn QTDSingleSignFunc) {
 		})
 }
 
-// UnsetQTDSingleSigner resets the GM-QTD single-signer registration state.
-//
-// CRYPTO-R9-L-REDO-01 (2026-07-19) FIX: Previously the one-shot CAS guard
-// (qtdSignerRegistered) made it impossible for tests to register a fresh
-// signer between subtests — the second SetQTDSingleSigner call in the same
-// process would be silently rejected, leaving stale signer state that
-// masked regressions. This function is strictly test-only: in production
-// the signer is registered exactly once at node startup and must never be
-// reset. The testing.Testing() guard hard-rejects any call from a
-// production binary so an attacker cannot exploit this entry point to
-// clear the registered signer and force every QTD signing to fail with
-// ErrQTDNotImplemented (a node-wide DoS).
-func UnsetQTDSingleSigner() {
-	if !testing.Testing() {
-		logging.Global().Error("UnsetQTDSingleSigner: rejected call from non-test binary (C-04 guard)",
-			map[string]any{
-				"category": "SECURITY",
-				"reason":   "runtime signer reset is only permitted inside Go test binaries",
-			})
-		return
-	}
+// unsetQTDSingleSigner resets the GM-QTD single-signer registration state for
+// in-package tests. It is intentionally unexported so production binaries have
+// no runtime reset entry point that could clear the registered signer and turn
+// every QTD signing call into a node-wide DoS. (Replaces the former exported
+// helper that imported the testing package into production crypto code.)
+func unsetQTDSingleSigner() {
 	qtdSingleSigner.Store(nil)
 	qtdSignerRegistered.Store(false)
 }

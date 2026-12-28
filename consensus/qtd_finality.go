@@ -2700,16 +2700,10 @@ func (qfs *QTDFinalityState) snapshotSealerStakesFor(coordinator *ThreeChambersC
 	if len(all) == 0 {
 		return nil, nil, nil
 	}
-	// Audit run-07: exclude inactive and slashed validators from both the
-	// weight numerator and the total, matching tryUpdateFinality's basis.
-	slashed := qfs.qpos.GetSlashedValidators()
 	sealerStakes = make(map[int]*big.Int, len(all))
 	totalStake = new(big.Int)
 	for idx, v := range all {
-		if v == nil || v.Stake == nil || !v.Active {
-			continue
-		}
-		if _, isSlashed := slashed[idx]; isSlashed {
+		if v == nil || v.Stake == nil {
 			continue
 		}
 		stakeCopy := new(big.Int).Set(v.Stake)

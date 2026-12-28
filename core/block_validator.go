@@ -1959,6 +1959,9 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 	boundaryProposerCount := 0
 	censusMagicLen := 0
 	if isEpochBoundary && consensus.IsV2AttestationCensus(block.Header.Attestations) {
+		if !consensus.EpochRewardsCensusSigningIndexActive(consensus.SlotToEpoch(block.Header.Slot)) {
+			return nil, nil, fmt.Errorf("invalid attestation census: v2 census format before its activation epoch")
+		}
 		censusMagicLen = 4
 	}
 	if isEpochBoundary && len(block.Header.Attestations) >= censusMagicLen+4 {
@@ -2817,12 +2820,6 @@ func (v *BlockValidator) ValidateProposerEligibility(header *encoding.BlockHeade
 	v.mu.RUnlock()
 	if ev == nil {
 		return nil
-	}
-	// Audit run-07: skeleton headers arrive before any anchor/timestamp
-	// validation, so this path must never mutate the persistent heal state
-	// (healedEpochs) that drives the producer stand-down.
-	if qv, ok := ev.(*QPOSElectionVerifier); ok {
-		return qv.VerifyProposerWithHeal(header.ProposerAddr, header.Slot, header.Epoch, false)
 	}
 	return ev.VerifyProposer(header.ProposerAddr, header.Slot, header.Epoch)
 }

@@ -2,18 +2,17 @@
 package encoding
 
 import (
-	"bytes"
 	"math/big"
 	"testing"
 
 	"github.com/quantaureum/qau/types"
 )
 
-// Regression test for qau/encoding/ethhash-unsigned-txhash-malleability
-// (fresh-2026-12-16 run-17): the unsigned legacy EthHash field must not
-// influence tx.Hash() identity or be emitted on the wire, so a relay cannot
-// mint a new transaction hash for the same signed authorization.
-func TestRun17_EthHashDoesNotChangeTxIdentity(t *testing.T) {
+// Legacy wire compatibility test (supersedes run-17's removal): historical
+// blocks may carry the unsigned legacy EthHash field and older nodes include
+// it in TxRoot. The field is preserved on marshal/unmarshal by default until a
+// coordinated protocol activation can drop it from the wire format.
+func TestRun17_EthHashLegacyRoundTrip(t *testing.T) {
 	to := types.Address{0x22}
 	tx := &Transaction{
 		Version:   1,
@@ -28,41 +27,28 @@ func TestRun17_EthHashDoesNotChangeTxIdentity(t *testing.T) {
 		ChainID:   1668,
 		Signature: []byte{0x01, 0x02},
 		PublicKey: []byte{0x03, 0x04},
+		EthHash:   types.Hash{0xAB, 0xCD},
 	}
-	baseHash := tx.Hash()
-
-	tx.EthHash = types.Hash{0xAB, 0xCD}
-	if got := tx.Hash(); got != baseHash {
-		t.Fatalf("tx.Hash() changed when unsigned EthHash changed: got %x want %x", got, baseHash)
+	signingHash, sErr := tx.SigningHash()
+	if sErr != nil {
+		t.Fatalf("SigningHash: %v", sErr)
 	}
-
 	raw, err := MarshalTransaction(tx)
 	if err != nil {
 		t.Fatalf("MarshalTransaction: %v", err)
 	}
-	zero := *tx
-	zero.EthHash = types.Hash{}
-	rawZero, err := MarshalTransaction(&zero)
+	decoded, err := UnmarshalTransaction(raw)
 	if err != nil {
-		t.Fatalf("MarshalTransaction(zero EthHash): %v", err)
+		t.Fatalf("UnmarshalTransaction: %v", err)
 	}
-	if !bytes.Equal(raw, rawZero) {
-		t.Fatal("MarshalTransaction emitted the unsigned legacy EthHash field")
+	if decoded.EthHash != tx.EthHash {
+		t.Fatalf("legacy EthHash lost on roundtrip: got %x want %x", decoded.EthHash, tx.EthHash)
 	}
-
-	// A relay-injected field 12 (tag 0x62, length 32) must decode without
-	// changing the transaction identity.
-	injected := append(append([]byte{}, rawZero...), 0x62, 0x20)
-	ethHash := types.Hash{0xEE}
-	injected = append(injected, ethHash[:]...)
-	decoded, err := UnmarshalTransaction(injected)
+	decodedHash, err := decoded.SigningHash()
 	if err != nil {
-		t.Fatalf("UnmarshalTransaction with legacy field: %v", err)
+		t.Fatalf("decoded SigningHash: %v", err)
 	}
-	if decoded.EthHash != (types.Hash{}) {
-		t.Fatal("decoder copied the unsigned legacy EthHash field into the transaction")
-	}
-	if decoded.Hash() != baseHash {
-		t.Fatalf("injected legacy field changed tx.Hash(): got %x want %x", decoded.Hash(), baseHash)
+	if decodedHash != signingHash {
+		t.Fatalf("EthHash must stay excluded from SigningHash")
 	}
 }

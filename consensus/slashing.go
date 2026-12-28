@@ -19,7 +19,6 @@ import (
 
 	logging "github.com/quantaureum/qau/log"
 
-	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/qaudb/db"
 	"github.com/quantaureum/qau/types"
 )
@@ -977,45 +976,6 @@ func (sm *SlashingManager) RecordVote(vote *Vote) (*SlashingEvidence, error) {
 	return nil, nil
 }
 
-// voteSigningEpoch derives the epoch at which a vote was signed. Attestation
-// votes carry their target epoch; block vote heights advance one per slot.
-func voteSigningEpoch(v *Vote) uint64 {
-	if v == nil {
-		return 0
-	}
-	if v.Type == VoteTypeAttestation && v.TargetEpoch > 0 {
-		return v.TargetEpoch
-	}
-	return SlotToEpoch(v.Height)
-}
-
-// resolveVotePublicKey returns the effective signing public key for a vote,
-// honoring on-chain session-key rotation and epoch-bounded revocation (R131)
-// the same way attestation and census verification do. Revoked identities
-// fail closed; pre-rotation epochs keep the base identity key.
-func (sm *SlashingManager) resolveVotePublicKey(v *Vote) (*crypto.PublicKey, error) {
-	if v == nil {
-		return nil, ErrSlashingEvidenceInvalid
-	}
-	epoch := voteSigningEpoch(v)
-	if sm.qpos != nil {
-		if sm.qpos.IsValidatorRevokedAtEpoch(v.ValidatorAddr, epoch) {
-			return nil, ErrSlashingEvidenceInvalid
-		}
-		if sessionPK, ok := sm.qpos.EffectiveSessionPubKey(v.ValidatorAddr, epoch); ok {
-			pk, err := crypto.PublicKeyFromBytes(sessionPK)
-			if err != nil {
-				return nil, ErrSlashingEvidenceInvalid
-			}
-			return pk, nil
-		}
-	}
-	if sm.validatorMgr == nil {
-		return nil, fmt.Errorf("validator manager not configured")
-	}
-	return sm.validatorMgr.GetPublicKey(v.ValidatorAddr)
-}
-
 // VerifyDoubleSigningEvidence verifies that double signing evidence is valid
 func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidence) error {
 	if evidence == nil || evidence.Reason != SlashingReasonDoubleSigning {
@@ -1087,19 +1047,14 @@ func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidenc
 	if sm.validatorMgr == nil {
 		return fmt.Errorf("validator manager not configured")
 	}
-	// Audit run-15: resolve the effective signing key per vote so evidence
-	// signed with a rotated session key verifies, mirroring attestation and
-	// census verification.
-	pubKey, err := sm.resolveVotePublicKey(vote1)
+	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
 	if err != nil {
 		return err
 	}
+
+	// Verify both signatures
 	if !vote1.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
-	}
-	pubKey, err = sm.resolveVotePublicKey(vote2)
-	if err != nil {
-		return err
 	}
 	if !vote2.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
@@ -2609,18 +2564,14 @@ func (sm *SlashingManager) VerifySurroundVoteEvidence(evidence *SlashingEvidence
 		return ErrSlashingEvidenceInvalid
 	}
 
-	// Get validator's effective signing key and verify signatures (audit
-	// run-15: session-key-aware, matching attestation verification).
-	pubKey, err := sm.resolveVotePublicKey(vote1)
+	// Get validator's public key and verify signatures
+	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
 	if err != nil {
 		return err
 	}
+
 	if !vote1.Verify(pubKey) {
 		return ErrInvalidVoteSignature
-	}
-	pubKey, err = sm.resolveVotePublicKey(vote2)
-	if err != nil {
-		return err
 	}
 	if !vote2.Verify(pubKey) {
 		return ErrInvalidVoteSignature
@@ -2708,6 +2659,10 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
+	if vote1.Height != vote2.Height {
+		return ErrSlashingEvidenceInvalid
+	}
+
 	// R41-L5SLASH-04 (2026-08-03) FIX: Verify both votes are at the same
 	// round and of the same Type. These two checks already exist in
 	// `VerifyDoubleSigningEvidence` (lines ~763, ~777, added by R35-P0-05
@@ -2742,40 +2697,16 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
-	// RUN-13: Attestation votes store the attestation slot in Height, so a
-	// same-epoch conflicting attestation pair (as detected by QPOS
-	// checkSurroundVote) may come from two different slots. For those votes
-	// accept any genuine checkpoint conflict instead of requiring equal
-	// heights; block votes keep the same-height requirement.
-	if vote1.Type == VoteTypeAttestation {
-		sameSlotConflict := vote1.Height == vote2.Height && vote1.BlockHash != vote2.BlockHash
-		sourceConflict := vote1.SourceEpoch == vote2.SourceEpoch && vote1.SourceRoot != vote2.SourceRoot
-		targetConflict := vote1.TargetEpoch == vote2.TargetEpoch && vote1.TargetRoot != vote2.TargetRoot
-		if !sameSlotConflict && !sourceConflict && !targetConflict {
-			return ErrSlashingEvidenceInvalid
-		}
-	} else {
-		if vote1.Height != vote2.Height {
-			return ErrSlashingEvidenceInvalid
-		}
-		if vote1.BlockHash == vote2.BlockHash {
-			return ErrSlashingEvidenceInvalid
-		}
+	if vote1.BlockHash == vote2.BlockHash {
+		return ErrSlashingEvidenceInvalid
 	}
 
-	// Audit run-15: session-key-aware signer key resolution.
-	pubKey, err := sm.resolveVotePublicKey(vote1)
+	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
-	if !vote1.Verify(pubKey) {
-		return ErrSlashingEvidenceInvalid
-	}
-	pubKey, err = sm.resolveVotePublicKey(vote2)
-	if err != nil {
-		return ErrSlashingEvidenceInvalid
-	}
-	if !vote2.Verify(pubKey) {
+
+	if !vote1.Verify(pubKey) || !vote2.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
 	}
 
@@ -2812,8 +2743,7 @@ func (sm *SlashingManager) VerifyInvalidVRFEvidence(evidence *SlashingEvidence) 
 	// Verify*Evidence functions. Without this, an attacker can forge
 	// SlashingReasonInvalidVRF evidence with a fabricated Vote1 signature
 	// to slash an innocent validator.
-	// Audit run-15: session-key-aware signer key resolution.
-	pubKey, err := sm.resolveVotePublicKey(vote)
+	pubKey, err := sm.validatorMgr.GetPublicKey(vote.ValidatorAddr)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}

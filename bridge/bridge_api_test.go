@@ -87,7 +87,7 @@ func TestBRDG_R7_04_ClientIP(t *testing.T) {
 		// TrustProxy == true: XFF honored (original test cases).
 		{"trust_direct", "", "203.0.113.5:5678", true, "203.0.113.5"},
 		{"trust_xff_single", "198.51.100.7", "10.0.0.1:99", true, "198.51.100.7"},
-		{"trust_xff_multi", "198.51.100.7, 10.0.0.1, 192.0.2.9", "10.0.0.1:99", true, "198.51.100.7"},
+		{"trust_xff_multi", "198.51.100.7, 10.0.0.1, 192.0.2.9", "10.0.0.1:99", true, "192.0.2.9"},
 		{"trust_no_port", "", "203.0.113.5", true, "203.0.113.5"},
 		// TrustProxy == false: XFF ignored, RemoteAddr peer returned.
 		// R43-BRIDGE-XFF-01: spoofable XFF must NOT bypass rate limit on
@@ -142,5 +142,35 @@ func TestBRDG_R7_04_SetTrustProxy(t *testing.T) {
 	api.mu.RUnlock()
 	if got {
 		t.Fatalf("after SetTrustProxy(false): got true, want false")
+	}
+}
+
+// TestBRDG_TrustedProxies_RightToLeft verifies the allowlist mode added for
+// the 2026-12-28 audit: XFF is only honored from a listed proxy and the
+// rightmost untrusted hop wins, so a client cannot prepend a spoofed IP.
+func TestBRDG_TrustedProxies_RightToLeft(t *testing.T) {
+	qb := NewQuantumBridge(DefaultBridgeConfig()).(*QuantumBridge)
+	api := NewBridgeAPI(qb, nil, nil, nil, "test-key")
+	api.SetTrustedProxies([]string{"10.0.0.0/8", "192.0.2.10"})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.7, 10.0.0.5, 192.0.2.10")
+	if got := api.clientIP(req); got != "198.51.100.7" {
+		t.Fatalf("trusted proxy chain = %q, want 198.51.100.7 (rightmost untrusted)", got)
+	}
+
+	// Direct peer outside the allowlist: XFF must be ignored.
+	req.RemoteAddr = "203.0.113.9:1234"
+	if got := api.clientIP(req); got != "203.0.113.9" {
+		t.Fatalf("untrusted peer = %q, want 203.0.113.9", got)
+	}
+
+	// Catch-all entries are fail-closed and never authorize XFF.
+	api2 := NewBridgeAPI(qb, nil, nil, nil, "test-key")
+	api2.SetTrustedProxies([]string{"0.0.0.0/0", "::/0"})
+	req.RemoteAddr = "203.0.113.9:1234"
+	if got := api2.clientIP(req); got != "203.0.113.9" {
+		t.Fatalf("catch-all trusted proxy must be ignored: got %q", got)
 	}
 }

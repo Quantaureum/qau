@@ -133,9 +133,17 @@ func main() {
 		fmt.Printf("  %-22s %s (%s QAU)\n", r["name"], r["contract_addr"], r["amount_qau"])
 	}
 	out, _ := json.MarshalIndent(results, "", "  ")
-	//nolint:gosec // G303: deployment results deliberately at fixed /tmp path for ops scripts (R40.G), 0600 owner-only.
-	os.WriteFile("/tmp/vest_deployment_results.json", out, 0600) // G306: deployment results, owner-only
-	fmt.Println("\nSaved to /tmp/vest_deployment_results.json")
+	f, err := os.CreateTemp(".", "vest_deployment_results-*.json")
+	if err != nil {
+		fmt.Println("WARN: could not save deployment results:", err)
+		return
+	}
+	name := f.Name()
+	if _, err := f.Write(out); err != nil {
+		fmt.Println("WARN: could not write deployment results:", err)
+	}
+	_ = f.Close()
+	fmt.Println("\nSaved to", name)
 }
 
 func deployOneVesting(c vestingContract, bytecodeData []byte, chainID uint64) string {

@@ -2,7 +2,7 @@
   "name": "qau-node",
   "dataDir": "./data",
   "network": "mainnet",
-  "epochRewardsCanonicalOrderActivationEpoch": 27000,
+  "epochRewardsCanonicalOrderActivationEpoch": 24910,
   "allowCanonicalOrderAfterCensusVerify": true,
   "listenAddr": ":9000",
   "bootstrapPeers": [],

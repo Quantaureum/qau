@@ -1,7 +1,6 @@
 module github.com/quantaureum/qau
 
-go 1.26.11
-
+go 1.26.12
 require (
 	github.com/awnumar/memguard v0.23.0
 	github.com/cloudflare/circl v1.6.3

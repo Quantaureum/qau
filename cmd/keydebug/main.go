@@ -40,7 +40,6 @@ func main() {
 	defer crypto.ZeroBytesSecure(pwdData)
 
 	password := strings.TrimSpace(string(pwdData))
-	fmt.Printf("Password len=%d\n", len(password))
 	fmt.Printf("Key file size: %d bytes\n", len(data))
 
 	var probe struct {

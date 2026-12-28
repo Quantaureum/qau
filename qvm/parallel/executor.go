@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/quantaureum/qau/encoding"
+	"github.com/quantaureum/qau/evmcompat"
 	"github.com/quantaureum/qau/privacy"
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
@@ -1032,13 +1033,25 @@ func (pe *ParallelExecutor) executeContractCreate(tx *encoding.Transaction, stat
 		availableGas = tx.GasLimit
 	}
 
-	// R124 fail-closed: EVM initcode is rejected regardless of translation
-	// success — translated semantics remain unverified (see
-	// docs/EVM-COMPATIBILITY.md).
+	// V21-016 FIX: Use proper IsEVMBytecode() detection instead of simplified
+	// first-byte range check. The old check (0x60-0x7F) could misclassify
+	// QVM bytecode that starts with SLOAD (0x60) as EVM bytecode.
 	initCode := tx.Data
 	if len(initCode) > 0 && qvm.IsEVMBytecode(initCode) {
-		return pe.intrinsicGas(tx),
-			fmt.Errorf("evm translation failed (deployment rejected, fail-closed): %w", qvm.ErrEVMTranslationUnverified)
+		compatLayer := evmcompat.NewEVMCompatLayer(evmcompat.DefaultEVMCompatConfig())
+		translated, _, err := compatLayer.TranslateBytecode(initCode)
+		if err != nil {
+			// R122-STEP6 fail-closed: EVM bytecode that cannot be translated
+			// is NOT executed natively — the QVM interpreter would
+			// misexecute it (arithmetic operand order differs between EVM
+			// and QVM, so any translated/natively-run EVM arithmetic is
+			// silently WRONG — fund-loss class). Reject the deployment
+			// with an explicit reason. See docs/EVM-COMPATIBILITY.md.
+			return pe.intrinsicGas(tx),
+				fmt.Errorf("evm translation failed (deployment rejected, fail-closed): %w", err)
+		}
+		log.Printf("Translated EVM bytecode (%d bytes) to QVM bytecode (%d bytes)", len(initCode), len(translated))
+		initCode = translated
 	}
 
 	// Execute contract creation using QVM

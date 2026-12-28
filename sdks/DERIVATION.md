@@ -34,14 +34,24 @@ Notes:
   `generateKeyPairFromMnemonicBytes`) do NOT trim: callers must pass the
   exact trimmed mnemonic bytes, or the derived key will differ from the
   string-level result.
-- Known cross-SDK parsing fork (deliberate, fail-closed): the TypeScript
-  coin-type gate accepts digits-only coin segments, so it rejects inputs
-  that Go's `fmt.Sscanf("%d")` happens to accept (trailing garbage such as
-  `1668abc`, or whitespace such as ` 1668`; signed inputs such as `+1668`
-  are rejected by both sides). Keys derived through the Go SDK on such
-  non-canonical garbage/whitespace paths are therefore not recoverable
-  through the TypeScript SDK. Canonical paths (plain digits, coin type
-  1668) behave identically on both sides.
+- Cross-SDK path parsing is strict and identical on both sides: coin-type
+  segments must be canonical unsigned decimal digits (`^[0-9]+$`). Inputs
+  such as `1668abc`, ` 1668`, `+1668` or `0x684` are rejected by both Go and
+  TypeScript rather than being silently accepted on one side.
+- Security ceiling: a 12-word BIP-39 mnemonic carries 128 bits of entropy,
+  so accounts derived from one are capped at roughly NIST Category 1
+  regardless of the Dilithium3 parameter set. Use 24-word mnemonics for
+  accounts holding meaningful value.
+- Passphrase limitation: this v1 derivation feeds the passphrase directly
+  into the HKDF salt with no password-stretching (no PBKDF2/Argon2id/scrypt
+  and no per-account salt). A weak passphrase must not be treated as a
+  substitute for mnemonic security. A stretched v2 derivation would be a
+  new versioned scheme with new test vectors and a migration path; v1 keys
+  remain valid and unchanged.
+- Address layer: the address is the last 20 bytes of SHA3-256 (160-bit
+  collision/preimage resistance), below the nominal 192-bit target of the
+  signature scheme. This is an accepted v1 design limit; changing it
+  requires a versioned address format.
 - The 4-byte length prefixes are little-endian and domain-separate the
   mnemonic from the path.
 - When a password is used with the password-variant constructor, the

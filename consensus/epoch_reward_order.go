@@ -214,7 +214,7 @@ func CanonicalizeCensusIndices(epoch uint64, live []*Validator, atts []*Attestat
 			continue
 		}
 		cp := *att
-		if !cp.HasSigningIndex {
+		if EpochRewardsCensusSigningIndexActive(epoch) && !cp.HasSigningIndex {
 			cp.SigningIndex = att.ValidatorIndex
 			cp.HasSigningIndex = true
 		}

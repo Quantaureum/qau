@@ -286,10 +286,17 @@ func main() {
 
 	// Save results
 	resultsJSON, _ := json.MarshalIndent(results, "", "  ")
-	//nolint:gosec // G303: deployment results deliberately written to a fixed
-	// /tmp path so ops scripts (R40.G) can find them; 0600 owner-only, not sensitive.
-	os.WriteFile("/tmp/vesting_deployment_results.json", resultsJSON, 0600) // G303/G306: results file, owner-only
-	fmt.Println("\nResults saved to /tmp/vesting_deployment_results.json")
+	f, err := os.CreateTemp(".", "vesting_deployment_results-*.json")
+	if err != nil {
+		fmt.Println("WARN: could not save deployment results:", err)
+		return
+	}
+	name := f.Name()
+	if _, err := f.Write(resultsJSON); err != nil {
+		fmt.Println("WARN: could not write deployment results:", err)
+	}
+	_ = f.Close()
+	fmt.Println("\nResults saved to", name)
 }
 
 // deployOneVesting deploys a single LinearVesting contract with commit-reveal.

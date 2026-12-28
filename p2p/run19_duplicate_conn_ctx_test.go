@@ -43,7 +43,7 @@ func TestRun19RejectDuplicatePeerCancelsChildContext(t *testing.T) {
 	select {
 	case <-child.Done():
 	default:
-		t.Fatal("rejected duplicate peer's child context was not cancelled")
+		t.Fatal("rejected duplicate peer's child context was not canceled")
 	}
 
 	// The connection must be closed.

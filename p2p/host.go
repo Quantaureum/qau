@@ -35,6 +35,7 @@ import (
 	"github.com/quantaureum/qau/p2p/discover"
 	"github.com/quantaureum/qau/p2p/enode"
 	"github.com/quantaureum/qau/p2p/gossipsub"
+	"github.com/quantaureum/qau/params"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -3042,7 +3043,7 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 }
 
 // rejectDuplicatePeer tears down a newly-created peer that lost duplicate
-// connection resolution. The peer's child context is cancelled (run-19: it was
+// connection resolution. The peer's child context is canceled (run-19: it was
 // previously left registered under h.ctx for the host's lifetime), the
 // connection is closed, and the sybil-resistance IP quota is released.
 func (h *Host) rejectDuplicatePeer(peer *Peer) error {
@@ -3332,7 +3333,7 @@ func (h *Host) verifyPeerProofOfWork(conn net.Conn, peerID PeerID) error {
 	// we add an explicit assertion here as a safety net. If DevMode+Mainnet somehow reaches
 	// this code, we MUST fail rather than silently bypass security.
 	if h.config.DevMode {
-		if h.config.NetworkID == 1668 { // MainnetNetworkID
+		if params.IsProduction(h.config.NetworkID) {
 			// SECURITY: This should NEVER happen due to node.go startup check, but if it does,
 			// we MUST fail hard rather than bypass PoW on mainnet.
 			logging.Error("SECURITY ASSERTION FAILED: DevMode is enabled on Mainnet! "+

@@ -110,7 +110,10 @@ func main() {
 		fmt.Printf("Derived public key from private key: %d bytes\n", len(pkBytes))
 	}
 
-	addr := types.AddressFromPublicKey(pkBytes)
+	addr, err := types.AddressFromPublicKeyE(pkBytes)
+	if err != nil {
+		log.Fatalf("Invalid public key: %v", err)
+	}
 	fmt.Printf("From: 0x%s\n", hex.EncodeToString(addr[:]))
 
 	// Get nonce

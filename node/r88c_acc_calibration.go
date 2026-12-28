@@ -52,7 +52,6 @@ func calibratePersistedVRFAccumulators(
 		// Look for the last surviving block of epoch e ABOVE the replayed
 		// tip (at or below it the replay already covered e).
 		var chainAcc types.Hash
-		var chainHeight uint64
 		found := false
 		for h := latestHeight; h > continuousTip; h-- {
 			blk, err := blockStore.GetBlockByHeight(h)
@@ -66,7 +65,6 @@ func calibratePersistedVRFAccumulators(
 			}
 			if blk.Header.Epoch == e {
 				chainAcc = blk.Header.VRFAccumulator
-				chainHeight = blk.Header.Height
 				found = true
 				break // first hit from the top = last block of the epoch
 			}
@@ -77,7 +75,7 @@ func calibratePersistedVRFAccumulators(
 			} else {
 				calibrated++
 			}
-			qpos.SetEpochVRFAccumulatorAtHeight(e, chainAcc, chainHeight)
+			qpos.SetEpochVRFAccumulator(e, chainAcc)
 		} else {
 			discarded++
 			nodeLog.Warn("R88-C: discarding persisted VRF accumulator for epoch %d — no surviving canonical block for that epoch (possible fork/R53 truncation); cold-start guard (R45) takes over",

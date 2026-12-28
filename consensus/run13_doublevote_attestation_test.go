@@ -8,11 +8,13 @@ import (
 	"github.com/quantaureum/qau/types"
 )
 
-// TestVerifyDoubleVoteEvidence_SameEpochDifferentSlots pins the RUN-13
-// invariant: two conflicting attestations that share a target epoch but
-// carry different target roots at different slots must verify as double-vote
-// evidence. attestationToVote stores the slot in Vote.Height, so evidence
-// built from cross-slot conflicts can never satisfy an equal-height check.
+// TestVerifyDoubleVoteEvidence_SameEpochDifferentSlots pins the LEGACY
+// compatibility invariant: cross-slot attestation conflicts are NOT accepted
+// by VerifyDoubleVoteEvidence because the canonical permanent-slash evidence
+// verifier requires equal heights. Accepting them only in this verifier made
+// new nodes slash locally on evidence that block validation rejects (the
+// 2026-12-28 production fork). This behavior must remain legacy until a
+// coordinated, activation-gated upgrade updates every verifier.
 func TestVerifyDoubleVoteEvidence_SameEpochDifferentSlots(t *testing.T) {
 	qpos, sm, _, _, privKey, _, targetAddr, _ := setupR4GOV02Test(t)
 
@@ -43,12 +45,12 @@ func TestVerifyDoubleVoteEvidence_SameEpochDifferentSlots(t *testing.T) {
 		Vote1:         attestationToVote(att1, targetAddr),
 		Vote2:         attestationToVote(att2, targetAddr),
 	}
-	if err := sm.VerifyDoubleVoteEvidence(evidence); err != nil {
-		t.Fatalf("VerifyDoubleVoteEvidence rejected same-epoch conflict across slots: %v", err)
+	if err := sm.VerifyDoubleVoteEvidence(evidence); err == nil {
+		t.Fatal("VerifyDoubleVoteEvidence accepted cross-slot evidence without a coordinated activation gate")
 	}
 
 	blockTime := time.Now().Unix()
-	if _, err := sm.SubmitEvidence(evidence, sm.systemCaller, blockTime); err != nil {
-		t.Fatalf("SubmitEvidence rejected same-epoch conflict across slots: %v", err)
+	if _, err := sm.SubmitEvidence(evidence, sm.systemCaller, blockTime); err == nil {
+		t.Fatal("SubmitEvidence accepted cross-slot evidence without a coordinated activation gate")
 	}
 }

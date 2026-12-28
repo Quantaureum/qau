@@ -79,6 +79,24 @@ function encodeUintFieldInto(buf: number[], fieldNum: number, v: number | bigint
   }
 }
 
+/**
+ * Runtime-normalize a non-negative integer quantity. TypeScript types are
+ * erased at runtime: plain-JS or `any` callers can pass decimal strings,
+ * numbers or bigints. String.prototype.toString(16) ignores the radix and
+ * silently reads decimal text as hex, so every quantity is validated here
+ * before encoding.
+ */
+export function normalizeQuantity(v: unknown, field: string): bigint {
+  if (typeof v === 'bigint' && v >= 0n) return v;
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
+  if (typeof v === 'string' && /^(0x[0-9a-fA-F]+|[0-9]+)$/.test(v)) return BigInt(v);
+  throw new Error(`Invalid "${field}" quantity: expected a non-negative integer`);
+}
+
+function quantityHex(v: unknown, field: string): string {
+  return '0x' + normalizeQuantity(v, field).toString(16);
+}
+
 function hexToBytes(hex: string): Uint8Array {
   let clean = hex.startsWith('0x') ? hex.slice(2) : hex;
   if (clean.length === 0) return new Uint8Array(0);
@@ -122,8 +140,8 @@ export function buildProtobufTransaction(
   const buf: number[] = [];
 
   encodeUintFieldInto(buf, 1, 1); // version
-  encodeUintFieldInto(buf, 2, txParams.txType);
-  encodeUintFieldInto(buf, 3, txParams.nonce);
+  encodeUintFieldInto(buf, 2, normalizeQuantity(txParams.txType, 'txType'));
+  encodeUintFieldInto(buf, 3, normalizeQuantity(txParams.nonce, 'nonce'));
 
   const fromBytes = hexToBytes(txParams.from);
   if (fromBytes.length !== 20) {
@@ -143,15 +161,14 @@ export function buildProtobufTransaction(
     encodeBytesFieldInto(buf, 5, toBytes);
   }
 
-  const valueBytes = hexToBytes(bigIntToHex(txParams.value));
+  const valueBytes = hexToBytes(quantityHex(txParams.value, 'value'));
   if (valueBytes.length > 0 && !isAllZero(valueBytes)) {
     encodeBytesFieldInto(buf, 6, valueBytes);
   }
 
-  const gasLimitVal = Number(bigIntToHex(txParams.gasLimit));
-  encodeUintFieldInto(buf, 7, gasLimitVal);
+  encodeUintFieldInto(buf, 7, normalizeQuantity(txParams.gasLimit, 'gasLimit'));
 
-  const gasPriceBytes = hexToBytes(bigIntToHex(txParams.gasPrice));
+  const gasPriceBytes = hexToBytes(quantityHex(txParams.gasPrice, 'gasPrice'));
   if (gasPriceBytes.length > 0 && !isAllZero(gasPriceBytes)) {
     encodeBytesFieldInto(buf, 8, gasPriceBytes);
   }
@@ -167,7 +184,7 @@ export function buildProtobufTransaction(
 
   // Field 13: chain_id — ALWAYS encoded (matches node's EncodeUint64FieldAlways).
   encodeTagInto(buf, 13, 0);
-  encodeVarintInto(buf, txParams.chainId);
+  encodeVarintInto(buf, normalizeQuantity(txParams.chainId, 'chainId'));
 
   return new Uint8Array(buf);
 }

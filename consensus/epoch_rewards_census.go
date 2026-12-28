@@ -832,6 +832,35 @@ func DeserializeAttestationCensus(data []byte) ([]*Attestation, map[uint64]int, 
 // activation boundary and forks the chain.
 var epochRewardsCensusVerifyActivation atomic.Uint64
 
+// ============================================================================
+// CENSUS-SIGNING-INDEX activation gate (census v2)
+// ============================================================================
+//
+// Commit 4f11aa9 made the epoch census carry the pre-canonical signing index
+// and introduced a v2 magic header. Emitting v2 without a coordinated upgrade
+// forked mainnet on 2026-12-28: old nodes parse the magic as an impossible
+// proposer count and reject the boundary block. v2 is therefore gated behind
+// a network-coordinated activation epoch; 0 (the default) keeps the legacy v1
+// wire format byte-for-byte identical for every epoch.
+var epochRewardsCensusSigningIndexActivation atomic.Uint64
+
+// SetEpochRewardsCensusSigningIndexActivation installs the first epoch whose
+// census uses v2 (SigningIndex + magic). 0 disables v2 for every epoch.
+func SetEpochRewardsCensusSigningIndexActivation(epoch uint64) {
+	epochRewardsCensusSigningIndexActivation.Store(epoch)
+}
+
+// EpochRewardsCensusSigningIndexActivation returns the configured epoch (0 = disabled).
+func EpochRewardsCensusSigningIndexActivation() uint64 {
+	return epochRewardsCensusSigningIndexActivation.Load()
+}
+
+// EpochRewardsCensusSigningIndexActive reports whether epoch may use v2 census.
+func EpochRewardsCensusSigningIndexActive(epoch uint64) bool {
+	a := epochRewardsCensusSigningIndexActivation.Load()
+	return a != 0 && epoch >= a
+}
+
 // SetEpochRewardsCensusVerifyActivation installs the activation epoch for
 // census signature verification. 0 keeps census settlement unverified (legacy
 // behavior). It must be set from node startup config before any block is
