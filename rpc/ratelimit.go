@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -277,6 +278,27 @@ func (rl *RateLimiter) Stop() {
 // for reading config (which rarely changes). The global lock is no longer needed
 // because shardIndex is computed from the fixed-size array and config fields are
 // read under RLock.
+// rateLimitIPKey maps an IPv6 client address to its /64 prefix so a client
+// rotating addresses inside its own subnet cannot obtain a fresh per-IP bucket
+// or evade an accumulated ban. IPv4 addresses are returned unchanged.
+func rateLimitIPKey(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ip
+	}
+	if addr.Is4In6() {
+		return addr.Unmap().String()
+	}
+	if !addr.Is6() {
+		return addr.String()
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return ip
+	}
+	return prefix.String()
+}
+
 func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 	// R40-M7 FIX: Read config under RLock (not exclusive Lock) to avoid blocking.
 	rl.mu.RLock()
@@ -290,7 +312,7 @@ func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 
 	// audit-fix INFO-2: use getClientIPWithTrust so that behind trusted
 	// proxies the real client IP is used for per-IP rate limiting.
-	clientIP := getClientIPWithTrust(r, trustedProxies)
+	clientIP := rateLimitIPKey(getClientIPWithTrust(r, trustedProxies))
 
 	// R107-LOCAL-FANOUT (2026-09-04): exempt callers skip the per-IP bucket and
 	// the ban check entirely. The global and per-method limits below still apply.
@@ -368,7 +390,7 @@ func (rl *RateLimiter) AllowMethod(r *http.Request, method string) error {
 		return nil
 	}
 
-	clientIP := getClientIPWithTrust(r, trustedProxies)
+	clientIP := rateLimitIPKey(getClientIPWithTrust(r, trustedProxies))
 	rl.mu.Lock()
 	methodOK := rl.checkMethodLimit(clientIP, method, limit)
 	rl.mu.Unlock()
@@ -612,6 +634,7 @@ type RateLimitStats struct {
 // UnbanIP removes a ban for an IP
 // R20-M8 FIX: Uses sharded locking
 func (rl *RateLimiter) UnbanIP(ip string) {
+	ip = rateLimitIPKey(ip)
 	shardIdx := rl.shardIndex(ip)
 	rl.ipShardsMu[shardIdx].Lock()
 	defer rl.ipShardsMu[shardIdx].Unlock()
@@ -628,6 +651,7 @@ func (rl *RateLimiter) UnbanIP(ip string) {
 // tests — previously the only way to observe it was to send a request and
 // interpret the error, which cannot distinguish a ban from a spent bucket.
 func (rl *RateLimiter) IsBanned(ip string) bool {
+	ip = rateLimitIPKey(ip)
 	shardIdx := rl.shardIndex(ip)
 	rl.ipShardsMu[shardIdx].Lock()
 	defer rl.ipShardsMu[shardIdx].Unlock()
@@ -642,6 +666,7 @@ func (rl *RateLimiter) IsBanned(ip string) bool {
 // BanIP manually bans an IP
 // R20-M8 FIX: Uses sharded locking
 func (rl *RateLimiter) BanIP(ip string, duration time.Duration) {
+	ip = rateLimitIPKey(ip)
 	shardIdx := rl.shardIndex(ip)
 	rl.ipShardsMu[shardIdx].Lock()
 	defer rl.ipShardsMu[shardIdx].Unlock()
