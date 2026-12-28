@@ -312,11 +312,12 @@ func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 
 	// audit-fix INFO-2: use getClientIPWithTrust so that behind trusted
 	// proxies the real client IP is used for per-IP rate limiting.
-	clientIP := rateLimitIPKey(getClientIPWithTrust(r, trustedProxies))
+	rawClientIP := getClientIPWithTrust(r, trustedProxies)
+	clientIP := rateLimitIPKey(rawClientIP)
 
 	// R107-LOCAL-FANOUT (2026-09-04): exempt callers skip the per-IP bucket and
 	// the ban check entirely. The global and per-method limits below still apply.
-	exempt := rl.isExemptIP(clientIP)
+	exempt := rl.isExemptIP(rawClientIP)
 
 	// R40-M7 FIX: Check if IP is banned using only the shard lock (no global lock).
 	if !exempt {
