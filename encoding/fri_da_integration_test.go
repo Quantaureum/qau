@@ -24,7 +24,7 @@ func newFRIDAValidSetup(t *testing.T, blobSize, cellIndex int) (*FRIDABlobData, 
 	cfg := FRIConfig{
 		DomainSize:     64,
 		CodeRate:       4,
-		NumQueries:     20,
+		NumQueries:     40,
 		FinalLayerSize: 4,
 	}
 	blob := newFRIDATestBlob(blobSize)
@@ -60,7 +60,7 @@ func TestFRIDA_CommitAndVerify_MultipleIndices(t *testing.T) {
 	cfg := FRIConfig{
 		DomainSize:     64,
 		CodeRate:       4,
-		NumQueries:     20,
+		NumQueries:     40,
 		FinalLayerSize: 4,
 	}
 	blob := newFRIDATestBlob(48)
@@ -204,7 +204,7 @@ func TestFRIDA_NilInputs(t *testing.T) {
 }
 
 func TestFRIDACommitBlob_EmptyBlob(t *testing.T) {
-	cfg := FRIConfig{DomainSize: 64, CodeRate: 4, NumQueries: 10, FinalLayerSize: 4}
+	cfg := FRIConfig{DomainSize: 64, CodeRate: 4, NumQueries: 40, FinalLayerSize: 4}
 	if _, err := FRIDACommitBlob(nil, cfg); err == nil {
 		t.Error("FRIDACommitBlob must reject nil blob")
 	}
@@ -215,11 +215,11 @@ func TestFRIDACommitBlob_EmptyBlob(t *testing.T) {
 
 func TestFRIDACommitBlob_InvalidConfig(t *testing.T) {
 	blob := newFRIDATestBlob(32)
-	bad := FRIConfig{DomainSize: 0, CodeRate: 4, NumQueries: 10, FinalLayerSize: 4}
+	bad := FRIConfig{DomainSize: 0, CodeRate: 4, NumQueries: 40, FinalLayerSize: 4}
 	if _, err := FRIDACommitBlob(blob, bad); err == nil {
 		t.Error("FRIDACommitBlob must reject DomainSize=0")
 	}
-	bad = FRIConfig{DomainSize: 64, CodeRate: 0, NumQueries: 10, FinalLayerSize: 4}
+	bad = FRIConfig{DomainSize: 64, CodeRate: 0, NumQueries: 40, FinalLayerSize: 4}
 	if _, err := FRIDACommitBlob(blob, bad); err == nil {
 		t.Error("FRIDACommitBlob must reject CodeRate=0")
 	}
@@ -274,7 +274,7 @@ func TestFRIDA_VerifyBatch(t *testing.T) {
 	cfg := FRIConfig{
 		DomainSize:     64,
 		CodeRate:       4,
-		NumQueries:     20,
+		NumQueries:     40,
 		FinalLayerSize: 4,
 	}
 	blob := newFRIDATestBlob(48)
@@ -326,7 +326,7 @@ func TestFRIDA_VerifyBatch_TamperedCell(t *testing.T) {
 	cfg := FRIConfig{
 		DomainSize:     64,
 		CodeRate:       4,
-		NumQueries:     20,
+		NumQueries:     40,
 		FinalLayerSize: 4,
 	}
 	blob := newFRIDATestBlob(48)
@@ -484,7 +484,7 @@ func TestFRIDA_GenerateAllCellProofs(t *testing.T) {
 	cfg := FRIConfig{
 		DomainSize:     16,
 		CodeRate:       4,
-		NumQueries:     8,
+		NumQueries:     40,
 		FinalLayerSize: 4,
 	}
 	blob := newFRIDATestBlob(8)
@@ -530,7 +530,7 @@ func TestFRIDA_CellFromDifferentBlobFails(t *testing.T) {
 	cfg := FRIConfig{
 		DomainSize:     64,
 		CodeRate:       4,
-		NumQueries:     20,
+		NumQueries:     40,
 		FinalLayerSize: 4,
 	}
 	blobData2, err := FRIDACommitBlob(blob2, cfg)
