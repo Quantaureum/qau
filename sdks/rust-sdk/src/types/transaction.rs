@@ -186,7 +186,7 @@ impl SignedTransaction {
                 .map_err(|e| Error::Signing(format!("recovery failed: {}", e)))?;
 
         // Derive address from verifying key
-        let public_key = verifying_key.to_encoded_point(false);
+        let public_key = verifying_key.to_sec1_point(false);
         let public_key_bytes = public_key.as_bytes();
         let hash = keccak256(&public_key_bytes[1..]);
 

@@ -56,10 +56,9 @@ pub fn generate_mnemonic(word_count: usize) -> Result<String> {
         _ => unreachable!(), // Already validated above
     };
 
-    // Generate random entropy
-    use k256::elliptic_curve::rand_core::{OsRng, RngCore};
+    // Generate random entropy from the OS CSPRNG.
     let mut entropy = vec![0u8; entropy_bytes];
-    OsRng.fill_bytes(&mut entropy);
+    getrandom::fill(&mut entropy).map_err(|e| Error::Signing(format!("entropy: {e}")))?;
 
     let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy)
         .map_err(|e| Error::InvalidMnemonic(e.to_string()))?;

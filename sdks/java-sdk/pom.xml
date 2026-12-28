@@ -25,7 +25,7 @@
         <bouncycastle.version>1.85</bouncycastle.version>
         <bip39.version>2019.01.27</bip39.version>
         <junit.version>5.10.1</junit.version>
-        <assertj.version>3.24.2</assertj.version>
+        <assertj.version>3.27.7</assertj.version>
         <jqwik.version>1.8.2</jqwik.version>
     </properties>
 
