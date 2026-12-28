@@ -171,6 +171,61 @@ jobs:
           go test -fuzz=FuzzBytecodeExecution -fuzztime=30s ./qvm/
           go test -fuzz=FuzzArithmeticOperations -fuzztime=30s ./qvm/
 
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build container image
+        run: docker build -t quantaureum/qau-node:ci .
+      - name: Smoke-test image entrypoint
+        run: docker run --rm quantaureum/qau-node:ci --version
+      - name: Validate Compose configurations
+        env:
+          QUANTAUREUM_FAUCET_API_KEY: ci-placeholder-key
+          GF_SECURITY_ADMIN_PASSWORD: ci-placeholder-password
+        run: |
+          docker compose config -q
+          docker compose --profile testnet config -q
+          docker compose --profile validator config -q
+          docker compose --profile monitoring config -q
+
+  dependency-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Prepare Python lockfile for OSV-Scanner
+        # OSV-Scanner recognizes requirements.txt, not requirements.lock.
+        run: cp sdks/python-sdk/requirements.lock requirements.txt
+      - name: Scan Go modules and SDK lockfiles (OSV)
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428
+        with:
+          scan-args: |-
+            --lockfile=go.mod
+            --lockfile=crypto/go.mod
+            --lockfile=encoding/go.mod
+            --lockfile=types/go.mod
+            --lockfile=tools/tests/integration/testutil/go.mod
+            --lockfile=sdks/go-sdk/go.mod
+            --lockfile=sdks/java-sdk/pom.xml
+            --lockfile=sdks/rust-sdk/Cargo.lock
+            --lockfile=requirements.txt
+            --no-call-analysis=go
+            --no-resolve
+
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+          artifact-name: sbom-source.cdx.json
+          upload-release-assets: false
+          dependency-snapshot: false
+
   # Rolling out a new binary is a manual, explicitly confirmed action. The
   # workflow requires all deployment secrets and deploys sequentially with a
   # health gate so it cannot silently perform a partial rollout.

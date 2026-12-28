@@ -88,11 +88,17 @@ func TestClientIPWithTrust_LeftmostXFFSpoofIgnored(t *testing.T) {
 	}
 }
 
-// Trusted proxy hops inside the XFF chain are skipped while walking left.
+// R30: broad trusted CIDRs are no longer skipped while walking the XFF chain
+// (only explicit proxy hosts or /32-/128 entries count), so the walk stops at
+// the rightmost untrusted hop.
 func TestClientIPWithTrust_SkipsTrustedXFFHops(t *testing.T) {
 	req := newForwardedRequest("127.0.0.1:4444", "", "198.51.100.8, 10.0.0.2")
-	if got := clientIPWithTrust(req, []string{"127.0.0.1", "10.0.0.0/8"}); got != "198.51.100.8" {
-		t.Fatalf("got %q, want 198.51.100.8 (trusted hop 10.0.0.2 skipped)", got)
+	if got := clientIPWithTrust(req, []string{"127.0.0.1", "10.0.0.0/8"}); got != "10.0.0.2" {
+		t.Fatalf("got %q, want 10.0.0.2 (broad CIDR hop must not be skipped)", got)
+	}
+	req = newForwardedRequest("127.0.0.1:4444", "", "198.51.100.8, 10.0.0.2")
+	if got := clientIPWithTrust(req, []string{"127.0.0.1", "10.0.0.2/32"}); got != "198.51.100.8" {
+		t.Fatalf("got %q, want 198.51.100.8 (single-host proxy hop skipped)", got)
 	}
 }
 
@@ -110,7 +116,13 @@ func TestClientIPWithTrust_RejectsMalformedHeaders(t *testing.T) {
 
 func TestClientIPWithTrust_CIDRMatch(t *testing.T) {
 	req := newForwardedRequest("10.1.2.3:4444", "198.51.100.9", "")
-	if got := clientIPWithTrust(req, []string{"10.0.0.0/8"}); got != "198.51.100.9" {
+	// R30: a broad /8 is not trusted as a proxy (matches the hardened RPC
+	// resolver), so the direct peer remains the identity.
+	if got := clientIPWithTrust(req, []string{"10.0.0.0/8"}); got != "10.1.2.3" {
+		t.Fatalf("got %q, want direct peer 10.1.2.3 (broad CIDR not trusted)", got)
+	}
+	req = newForwardedRequest("10.1.2.3:4444", "198.51.100.9", "")
+	if got := clientIPWithTrust(req, []string{"10.1.2.3/32"}); got != "198.51.100.9" {
 		t.Fatalf("got %q, want forwarded 198.51.100.9", got)
 	}
 	if got := clientIPWithTrust(req, []string{"192.168.0.0/16"}); got != "10.1.2.3" {

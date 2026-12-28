@@ -567,6 +567,15 @@ func (p *TxPool) AddVerified(tx *encoding.Transaction) error {
 		}
 	}
 
+	// Eviction may have removed this sender's last transaction and deleted
+	// p.pending[tx.From]; re-fetch so the new tx is never inserted into a
+	// detached list.
+	list = p.pending[tx.From]
+	if list == nil {
+		list = newTxList()
+		p.pending[tx.From] = list
+	}
+
 	// Account slot check (evaluated AFTER RBF so a successful replacement
 	// frees the slot it just occupied).
 	if list.Len() >= p.maxAccountTxs {
@@ -754,7 +763,7 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 				// their Data for calldata and are exempt (documented behavior change
 				// in docs/commit-reveal-v2-design.md).
 				if p.commitReveal != nil &&
-					tx.Type == encoding.TxTypeTransfer &&
+					isTransferLikeTx(tx, state) &&
 					p.commitReveal.RequiresCommitment(tx.Value) {
 					// Admission checks existence only (no consume, no delay
 					// check) — a too-early reveal is admitted and deferred by
@@ -883,7 +892,10 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 			}
 		}
 
-		// Create the sender's list now if this is their first transaction.
+		// Re-fetch the sender's list after eviction: evictLowest may have
+		// removed the sender's last transaction and deleted p.pending[tx.From],
+		// detaching the pointer captured before the capacity check.
+		list = p.pending[tx.From]
 		if list == nil {
 			list = newTxList()
 			p.pending[tx.From] = list
@@ -934,18 +946,16 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 			var ch types.Hash
 			copy(ch[:], tx.Data)
 			if regErr := p.commitReveal.RegisterCommitment(ch, tx.From); regErr != nil {
-				// Roll back the pool insertion so a failed commitment
-				// registration cannot leave an unselectable tx behind.
+				// R12-low: roll the rejected commit out of every pool index;
+				// it must not stay queued, occupy a slot, or be selectable.
 				delete(p.all, hash)
 				delete(p.txTimestamps, hash)
+				list.Remove(tx.Nonce)
+				if list.Len() == 0 {
+					delete(p.pending, tx.From)
+				}
 				p.priced.Remove(hash)
 				p.evictionHeap.Remove(hash)
-				if pendingList, ok := p.pending[tx.From]; ok {
-					pendingList.Remove(tx.Nonce)
-					if pendingList.Len() == 0 {
-						delete(p.pending, tx.From)
-					}
-				}
 				errs[i] = regErr
 				continue
 			}
@@ -1221,6 +1231,32 @@ func (p *TxPool) GetPendingNonce(addr types.Address) uint64 {
 // SelectTransactions selects transactions for block inclusion.
 // Implements Requirements 2.2: select by Gas price (descending) and nonce (ascending per account).
 // audit-fix HIGH-1: front-running protection via commit-reveal.
+// isTransferLikeTx reports whether tx moves value through the transfer path.
+// Contract and DynamicFee envelopes to an account with no code execute as
+// plain transfers, so they must be subject to the same commit-reveal gate as
+// TxTypeTransfer. Creation transactions and calls to deployed contracts are
+// not gated.
+func isTransferLikeTx(tx *encoding.Transaction, state StateReader) bool {
+	if tx.To == nil {
+		return false
+	}
+	switch tx.Type {
+	case encoding.TxTypeTransfer:
+		return true
+	case encoding.TxTypeContract, encoding.TxTypeDynamicFee:
+		if state == nil {
+			return true
+		}
+		if reader, ok := state.(interface {
+			GetCode(types.Address) []byte
+		}); ok {
+			return len(reader.GetCode(*tx.To)) == 0
+		}
+		return true
+	}
+	return false
+}
+
 func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 	if p.IsStopped() {
 		return nil
@@ -1259,12 +1295,15 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 
 	h := &txSelectionMaxHeap{}
 	heap.Init(h)
+	// R30: seed only each sender's lowest-nonce tx. Pushing every group entry
+	// here (and re-pushing group[groupIndex+1] after each selection) duplicated
+	// entries and degenerated selection to quadratic heap work on a full pool.
 	for sender, group := range bySender {
-		for j := 0; j < len(group); j++ {
+		if len(group) > 0 {
 			heap.Push(h, txSelection{
 				sender:     sender,
-				tx:         group[j],
-				groupIndex: j,
+				tx:         group[0],
+				groupIndex: 0,
 			})
 		}
 	}
@@ -1309,7 +1348,7 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 			// ConsumeReveal once MinRevealBlocks has elapsed; until then they
 			// are deferred (waiting for reveal delay).
 			if p.commitReveal != nil && p.commitReveal.RequiresCommitment(sel.tx.Value) &&
-				sel.tx.Type == encoding.TxTypeTransfer {
+				isTransferLikeTx(sel.tx, p.state) {
 				if !p.commitReveal.IsTxRevealed(sel.tx.Hash()) {
 					// Consume the commitment once the reveal delay has been
 					// satisfied; defer until then.
@@ -1349,10 +1388,7 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 		}
 
 		if gasUsed+chosen.tx.GasLimit > gasLimit {
-			// GHSA-xwvp-f45j-9xvq (C-02): do not halt selection on one
-			// oversized/high-priority transaction; try lower-ranked txs
-			// that still fit the remaining block gas budget.
-			continue
+			break
 		}
 
 		selected = append(selected, chosen.tx)

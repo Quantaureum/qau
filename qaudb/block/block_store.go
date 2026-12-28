@@ -1762,6 +1762,19 @@ func (bs *BlockStore) DeleteBlocksFromHeight(fromHeight uint64) (int, error) {
 				log.Printf("DeleteBlocksFromHeight: failed to stage latestBlockKey delete: %v", err)
 			}
 		}
+	} else if genesisHash, gerr := bs.db.Get(append(numberPrefix, make([]byte, 8)...)); gerr == nil {
+		// Only genesis (height 0) remains: findContinuousTipLocked scans from
+		// height 1 and reports 0, but genesis is still a valid chain tip. Keep
+		// latestBlockKey pointing at it instead of clearing the head (run-21).
+		if err := batch.Put(latestBlockKey, genesisHash); err != nil {
+			log.Printf("DeleteBlocksFromHeight: failed to stage genesis latestBlockKey update: %v", err)
+		}
+		copy(newLatestHash[:], genesisHash)
+		if blkData, err := bs.db.Get(append(blockPrefix, newLatestHash[:]...)); err == nil {
+			if blk, err := encoding.UnmarshalBlock(blkData); err == nil {
+				newLatestBlock = blk
+			}
+		}
 	} else {
 		// No continuous chain remains — clear latestBlockKey so the node
 		// resyncs from genesis rather than pointing to a dangling block.

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha3"
 	"encoding/binary"
+	"errors"
 	"log"
 	"math/big"
 	"sync"
@@ -433,6 +434,18 @@ func (fp *FraudProver) verifyStateTransitionFraud(proof *FraudProof) error {
 	_ = batchTx // membership already proven by content hash above
 	expectedRoot, _, err := fp.stateManager.SimulateBatch(proof.PreStateRoot, batch.Transactions)
 	if err != nil {
+		// Audit run-15: the proof roots and anchor are already bound to the
+		// batch above, so an ErrInvalidStateTransition from executing the
+		// batch's OWN transactions against its committed pre-state is
+		// evidence that the batch is invalid, not that the challenge is.
+		// Accept the proof as fraud confirmed in that case. An unavailable
+		// pre-state snapshot is still "cannot verify here" and stays
+		// rejected (fail-closed).
+		if errors.Is(err, ErrInvalidStateTransition) && fp.stateManager.simulationStateAvailable(proof.PreStateRoot) {
+			log.Printf("[rollup] SECURITY run-15: fraud proof on batch %d — batch transactions fail re-execution against committed pre-state; fraud confirmed",
+				proof.BatchIndex)
+			return nil // fraud confirmed
+		}
 		return ErrFraudProofInvalid
 	}
 
@@ -506,6 +519,18 @@ func (fp *FraudProver) verifyInvalidBatchFraud(proof *FraudProof) error {
 
 	expectedRoot, _, err := fp.stateManager.SimulateBatch(proof.PreStateRoot, batch.Transactions)
 	if err != nil {
+		// Audit run-15: the proof roots and anchor are already bound to the
+		// batch above, so an ErrInvalidStateTransition from executing the
+		// batch's OWN transactions against its committed pre-state is
+		// evidence that the batch is invalid, not that the challenge is.
+		// Accept the proof as fraud confirmed in that case. An unavailable
+		// pre-state snapshot is still "cannot verify here" and stays
+		// rejected (fail-closed).
+		if errors.Is(err, ErrInvalidStateTransition) && fp.stateManager.simulationStateAvailable(proof.PreStateRoot) {
+			log.Printf("[rollup] SECURITY run-15: fraud proof on batch %d — batch transactions fail re-execution against committed pre-state; fraud confirmed",
+				proof.BatchIndex)
+			return nil // fraud confirmed
+		}
 		return ErrFraudProofInvalid
 	}
 

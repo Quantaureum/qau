@@ -639,13 +639,16 @@ func decodeAccount(data []byte, acc *Account) error {
 // reverted section would persist into the receipt. Both cause consensus
 // divergence between proposer and verifiers.
 type stateSnapshot struct {
-	dirtyAccounts    map[types.Address]*Account
-	dirtyStorage     map[types.Address]map[types.Hash]types.Hash
-	storageCache     map[storageCacheKey]types.Hash
-	accessList       *accessList
-	logs             []*Log
-	selfDestructs    map[types.Address]struct{}
-	transientStorage *transientStorage
+	dirtyAccounts map[types.Address]*Account
+	dirtyStorage  map[types.Address]map[types.Hash]types.Hash
+	storageCache  map[storageCacheKey]types.Hash
+	// AUDIT (run-18): value of each slot at the start of the CURRENT
+	// transaction (before its first write), for EIP-2200 original-value gas.
+	txOriginalStorage map[storageCacheKey]types.Hash
+	accessList        *accessList
+	logs              []*Log
+	selfDestructs     map[types.Address]struct{}
+	transientStorage  *transientStorage
 	// STATE- (2026-07-21): capture the beneficiary map so a
 	// sub-call revert restores the correct beneficiary for every
 	// selfdestruct that survived the revert. Previously the snapshot
@@ -777,6 +780,10 @@ type StateDB struct {
 	// Cleared on Commit (dirty values become committed) and RollbackToHeight.
 	storageCache map[storageCacheKey]types.Hash
 
+	// Transaction-start value of each slot written by the current transaction,
+	// used to answer EIP-2200 original-value reads (audit run-18).
+	txOriginalStorage map[storageCacheKey]types.Hash
+
 	// Verkle tree for state root computation
 	// audit-fix: integrated Verkle tree for proper state root calculation
 	stateTrie *trie.VerkleTree
@@ -805,11 +812,13 @@ type StateDB struct {
 	// R58-SNAP-FALLBACK (2026-08-18): ledger of raw database keys written by
 	// the snap-sync import path (ImportAccount / ImportStorage / ImportCode)
 	// since the last BeginSnapImport. On a post-import state-root mismatch the
-	// syncer calls ClearSnapImport to delete EXACTLY these keys, restoring the
+	// syncer calls ClearSnapImport to undo EXACTLY these keys, restoring the
 	// pre-snap database so a full-sync fallback re-executes cleanly without
-	// reading pivot-era accounts. Surgical by design: pre-existing good state
-	// (from a prior rebuildState) is never touched. Guarded by s.mu.
-	snapImportedKeys [][]byte
+	// reading pivot-era accounts. The value is the pre-session raw value for a
+	// key that already existed (restored on rollback) or nil for a key the
+	// session created (deleted on rollback), so pre-existing good state (from
+	// a prior rebuildState) survives an overwrite. Guarded by s.mu.
+	snapImportedKeys map[string][]byte
 
 	// Modification tracking for state pruning
 	// audit-fix STATE-M1: tracks which addresses were modified at which block heights
@@ -956,6 +965,7 @@ func allocStateDB(database ...db.Database) *StateDB {
 		selfDestructs:             make(map[types.Address]struct{}),
 		selfDestructBeneficiaries: make(map[types.Address]types.Address),
 		transientStorage:          newTransientStorage(),
+		txOriginalStorage:         make(map[storageCacheKey]types.Hash),
 	}
 }
 
@@ -1260,6 +1270,19 @@ var rebuildTrieFlushInterval = 50_000
 // Caller must hold s.mu (RecoverConsistency and the public
 // RebuildTrieFromAccounts wrapper are the only intended callers).
 func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
+	count, newTrie, root, err := s.buildTrieFromAccountsLocked()
+	if err != nil {
+		return count, types.Hash{}, err
+	}
+	// Replace the stale Verkle tree with the rebuilt one.
+	s.stateTrie = newTrie
+	return count, root, nil
+}
+
+// buildTrieFromAccountsLocked builds a fresh Verkle tree from the durable
+// account keys without installing it, returning the account count, the tree
+// and its root. Caller must hold s.mu.
+func (s *StateDB) buildTrieFromAccountsLocked() (int, *trie.VerkleTree, types.Hash, error) {
 	// Create a fresh Verkle tree with the same persistent DB. The tree will
 	// load its own nodes from BoltDB via loadFromDB(), but we overwrite them
 	// by re-inserting all accounts from the authoritative BoltDB state.
@@ -1285,12 +1308,12 @@ func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
 		// fail-closed error into a startup crash. Recovery must never
 		// panic on corrupt data; reject the malformed key explicitly.
 		if len(addr) != types.AddressLength {
-			return count, types.Hash{}, fmt.Errorf("malformed account key (address length %d, want %d) — BoltDB data may be corrupted ()", len(addr), types.AddressLength)
+			return count, newTrie, types.Hash{}, fmt.Errorf("malformed account key (address length %d, want %d) — BoltDB data may be corrupted ()", len(addr), types.AddressLength)
 		}
 
 		value := iter.Value()
 		if err := newTrie.Put(addr, value); err != nil {
-			return count, types.Hash{}, fmt.Errorf("failed to rebuild Verkle tree for account %x: %w", addr[:8], err)
+			return count, newTrie, types.Hash{}, fmt.Errorf("failed to rebuild Verkle tree for account %x: %w", addr[:8], err)
 		}
 		count++
 		if count%rebuildTrieFlushInterval == 0 {
@@ -1299,26 +1322,24 @@ func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
 			// current root, which is only safe once nothing staged is
 			// cache-only (TrimNodeCache contract).
 			if err := newTrie.Flush(); err != nil {
-				return count, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree at account %d: %w", count, err)
+				return count, newTrie, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree at account %d: %w", count, err)
 			}
 			newTrie.TrimNodeCache()
 		}
 	}
 	if err := iter.Error(); err != nil {
-		return count, types.Hash{}, fmt.Errorf("iterator error: %w", err)
+		return count, newTrie, types.Hash{}, fmt.Errorf("iterator error: %w", err)
 	}
 
 	// Final flush makes the tail of the rebuild durable; the final trim
 	// drops the staged tail versions so the boot memory peak stays bounded
 	// regardless of where the interval boundary fell.
 	if err := newTrie.Flush(); err != nil {
-		return count, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree (final): %w", err)
+		return count, newTrie, types.Hash{}, fmt.Errorf("failed to flush rebuilt Verkle tree (final): %w", err)
 	}
 	newTrie.TrimNodeCache()
 
-	// Replace the stale Verkle tree with the rebuilt one.
-	s.stateTrie = newTrie
-	return count, s.rootLocked(), nil
+	return count, newTrie, newTrie.Root(), nil
 }
 
 // RebuildTrieFromAccounts rebuilds the in-memory Verkle tree from the durable
@@ -1332,8 +1353,8 @@ func (s *StateDB) rebuildTrieFromAccountsLocked() (int, types.Hash, error) {
 // root — the snap pivot marker's state root — before resuming from it.
 //
 // Unlike RecoverConsistency this is not gated on the commit-pending marker and
-// performs no verification of its own: it never mutates durable keys, it only
-// rebuilds the in-memory tree from what is already on disk.
+// performs no verification of its own: it only rebuilds the in-memory tree
+// from what is already on disk.
 func (s *StateDB) RebuildTrieFromAccounts() (types.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1347,6 +1368,35 @@ func (s *StateDB) RebuildTrieFromAccounts() (types.Hash, error) {
 		return types.Hash{}, nil
 	}
 	_, root, err := s.rebuildTrieFromAccountsLocked()
+	return root, err
+}
+
+// RebuildTrieFromAccountsVerified rebuilds the in-memory Verkle tree from the
+// durable account keys and installs it as the live tree ONLY when its root
+// equals expectedRoot. A rebuilt tree that does not reproduce expectedRoot is
+// evidence the durable account set is not the expected state: the previous
+// live tree stays installed and the vnode versions the rejected rebuild
+// flushed into the persistent DB are pruned, so a failed verification cannot
+// leave a trie built from rejected accounts (e.g. peer-supplied snap records)
+// running as the node's state.
+func (s *StateDB) RebuildTrieFromAccountsVerified(expectedRoot types.Hash) (types.Hash, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.lockDurableGate()()
+
+	if s.db == nil {
+		return types.Hash{}, nil
+	}
+	_, newTrie, root, err := s.buildTrieFromAccountsLocked()
+	if err == nil && root == expectedRoot {
+		s.stateTrie = newTrie
+		return root, nil
+	}
+	// Rejected rebuild: keep the previous live tree and drop every vnode the
+	// rebuild flushed that is unreachable from it.
+	if s.stateTrie != nil {
+		s.stateTrie.PruneOrphans()
+	}
 	return root, err
 }
 
@@ -1944,6 +1994,15 @@ func (s *StateDB) SetStorage(addr types.Address, key, value types.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if TxScopedOriginalStorageEnabled() {
+		cacheKey := storageCacheKey{addr: addr, key: key}
+		if _, seen := s.txOriginalStorage[cacheKey]; !seen {
+			if s.txOriginalStorage == nil {
+				s.txOriginalStorage = make(map[storageCacheKey]types.Hash)
+			}
+			s.txOriginalStorage[cacheKey] = s.getStorageLocked(addr, key)
+		}
+	}
 	if s.dirtyStorage[addr] == nil {
 		s.dirtyStorage[addr] = make(map[types.Hash]types.Hash)
 	}
@@ -1959,7 +2018,19 @@ func (s *StateDB) SetStorage(addr types.Address, key, value types.Hash) {
 func (s *StateDB) GetCommittedState(addr types.Address, key types.Hash) types.Hash {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.getCommittedStorageLocked(addr, key)
+	if !TxScopedOriginalStorageEnabled() {
+		// Legacy consensus behavior: original value is the pre-block committed
+		// value. Kept until the coordinated activation switch is armed on every
+		// node (run-18 fix otherwise changes SSTORE gas/refunds and state roots).
+		return s.getCommittedStorageLocked(addr, key)
+	}
+	cacheKey := storageCacheKey{addr: addr, key: key}
+	if val, ok := s.txOriginalStorage[cacheKey]; ok {
+		return val
+	}
+	// Not yet written in this transaction: the transaction-start value is the
+	// current live value (which includes earlier transactions of this block).
+	return s.getStorageLocked(addr, key)
 }
 
 // getCommittedStorageLocked returns the committed storage value, bypassing
@@ -2400,8 +2471,9 @@ func (s *StateDB) Commit(blockHeight ...uint64) (types.Hash, error) {
 			return types.Hash{}, fmt.Errorf("failed to write contract code hash=%x to batch: %w", codeHash[:8], err)
 		}
 	}
-	// Clear pending code writes — they're now in the batch.
-	s.pendingCodeWrites = make(map[types.Hash][]byte)
+	// R25: pendingCodeWrites is cleared only after batch.Write() succeeds
+	// (in the post-commit cleanup below). Clearing it here meant a failed
+	// write dropped the code blobs while keeping dirty accounts for retry.
 
 	// Commit storage
 	// SECURITY FIX: Added 0xFF separator to match GetStorage for consistent key format
@@ -2858,6 +2930,7 @@ func (s *StateDB) Copy() *StateDB {
 		cacheAccessTime:        make(map[types.Address]int64),
 		cacheMaxSize:           s.cacheMaxSize,
 		storageCache:           make(map[storageCacheKey]types.Hash),
+		txOriginalStorage:      make(map[storageCacheKey]types.Hash),
 		historyRetentionBlocks: s.historyRetentionBlocks,
 		beforeImages:           make(map[uint64]map[types.Address]*accountBeforeImage),
 		// STATE- (2026-07-20): Deep-copy per-tx EIP state so the
@@ -3201,7 +3274,8 @@ func (s *StateDB) Snapshot() int {
 		// reverted section would persist after revert, potentially causing
 		// consensus divergence if a future code path writes dirty values to
 		// the cache (defense-in-depth).
-		storageCache: s.deepCopyStorageCacheLocked(),
+		storageCache:      s.deepCopyStorageCacheLocked(),
+		txOriginalStorage: make(map[storageCacheKey]types.Hash),
 		// STATE- (2026-07-20): Capture per-tx EIP-2929 access list,
 		// logs, selfdestructs, and EIP-1153 transient storage so a sub-call
 		// revert rolls them back too. Without this, an attacker could
@@ -4376,6 +4450,19 @@ func (s *StateDB) pruneStateData(pruneBeforeBlock uint64) error {
 					continue
 				}
 
+				// R27 (2026-12-27): never delete an account row from BoltDB
+				// while a Verkle tree holds its leaf. Pruning has no trie
+				// Delete path, so removing the durable account leaves the
+				// tree root diverged from the durable account set; a crash
+				// marker rebuild (or snap import) would then re-derive a
+				// different root and fail closed. Keeping effectively-empty
+				// accounts costs only a little storage and preserves the
+				// account/trie invariant.
+				if s.stateTrie != nil {
+					s.addressRefs[addr] = 1
+					continue
+				}
+
 				// No more references, safe to delete
 				delete(s.addressRefs, addr)
 
@@ -5014,8 +5101,8 @@ func (s *StateDB) ImportAccount(addr types.Address, data []byte) error {
 
 	accountKey := append(accountPrefix, addr[:]...)
 	// R58-SNAP-FALLBACK: record the key so a failed snap sync can surgically
-	// delete exactly what this session imported.
-	s.snapImportedKeys = append(s.snapImportedKeys, accountKey)
+	// undo exactly what this session imported.
+	s.trackSnapImportKeyLocked(accountKey)
 	return s.db.Put(accountKey, data)
 }
 
@@ -5030,8 +5117,8 @@ func (s *StateDB) ImportStorage(addr types.Address, key, value types.Hash) error
 	storageKey = append(storageKey, 0xFF)
 	storageKey = append(storageKey, key[:]...)
 	// R58-SNAP-FALLBACK: record the key so a failed snap sync can surgically
-	// delete exactly what this session imported.
-	s.snapImportedKeys = append(s.snapImportedKeys, storageKey)
+	// undo exactly what this session imported.
+	s.trackSnapImportKeyLocked(storageKey)
 	return s.db.Put(storageKey, value[:])
 }
 
@@ -5072,9 +5159,9 @@ func (s *StateDB) ImportCode(codeHash types.Hash, code []byte) error {
 	defer s.lockDurableGate()()
 
 	// R58-SNAP-FALLBACK: record the key so a failed snap sync can surgically
-	// delete exactly what this session imported.
+	// undo exactly what this session imported.
 	codeKey := append(codePrefix, codeHash[:]...)
-	s.snapImportedKeys = append(s.snapImportedKeys, codeKey)
+	s.trackSnapImportKeyLocked(codeKey)
 	return s.db.Put(codeKey, code)
 }
 
@@ -5112,13 +5199,33 @@ func (s *StateDB) PromoteSnapImport() {
 	s.snapImportedKeys = nil
 }
 
-// ClearSnapImport deletes every raw database key written by the current snap
-// sync session (since BeginSnapImport) and clears the ledger. It is the
-// state-side half of the R58-SNAP-FALLBACK (geth-style) recovery: on a
-// post-import state-root mismatch the syncer discards ALL downloaded snap
-// state, mirroring eth/downloader/sync.go where an aborted state sync is
-// thrown away before the downloader switches to full sync. Chunked so the
-// delete batch never exceeds the database's MaxBatchOps limit.
+// trackSnapImportKeyLocked records that the snap import path is about to
+// write key, capturing the value it held before this session first touched it.
+// A key already in the ledger keeps its original pre-image. Caller must hold
+// s.mu.
+func (s *StateDB) trackSnapImportKeyLocked(key []byte) {
+	if s.snapImportedKeys == nil {
+		s.snapImportedKeys = make(map[string][]byte)
+	}
+	if _, tracked := s.snapImportedKeys[string(key)]; tracked {
+		return
+	}
+	var preImage []byte
+	if prev, err := s.db.Get(key); err == nil {
+		preImage = make([]byte, len(prev))
+		copy(preImage, prev)
+	}
+	s.snapImportedKeys[string(key)] = preImage
+}
+
+// ClearSnapImport undoes every raw database key written by the current snap
+// sync session (since BeginSnapImport) and clears the ledger: keys the session
+// created are deleted, keys it overwrote are restored to their pre-session
+// value. It is the state-side half of the R58-SNAP-FALLBACK (geth-style)
+// recovery: on a post-import state-root mismatch the syncer discards ALL
+// downloaded snap state, mirroring eth/downloader/sync.go where an aborted
+// state sync is thrown away before the downloader switches to full sync.
+// Chunked so the delete batch never exceeds the database's MaxBatchOps limit.
 func (s *StateDB) ClearSnapImport() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -5142,8 +5249,12 @@ func (s *StateDB) ClearSnapImport() error {
 	}
 	batch := s.db.NewBatch()
 	written := 0
-	for _, k := range s.snapImportedKeys {
-		if err := batch.Delete(k); err != nil {
+	for k, preImage := range s.snapImportedKeys {
+		if preImage != nil {
+			if err := batch.Put([]byte(k), preImage); err != nil {
+				return err
+			}
+		} else if err := batch.Delete([]byte(k)); err != nil {
 			return err
 		}
 		written++
@@ -5680,6 +5791,7 @@ func (s *StateDB) clearTxStateLocked() {
 	s.selfDestructs = make(map[types.Address]struct{})
 	s.selfDestructBeneficiaries = make(map[types.Address]types.Address)
 	s.transientStorage = newTransientStorage()
+	s.txOriginalStorage = make(map[storageCacheKey]types.Hash)
 }
 
 // SnapAccountExport represents an exported account.

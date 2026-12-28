@@ -602,6 +602,7 @@ func (q *QPOS) SlashValidator(validatorIndex int, reason string, caller types.Ad
 	}
 
 	q.validators.DeactivateValidator(validatorIndex)
+	q.invalidateWeightedProposerTableLocked()
 
 	currentEpoch := q.GetCurrentEpoch()
 	// CONS- (2026-07-20): Record whether this is a permanent ban
@@ -809,6 +810,7 @@ func (q *QPOS) MarkValidatorSlashedByAddress(addr types.Address, permanent bool,
 
 	// Deactivate the validator in the validator set
 	q.validators.DeactivateValidator(index)
+	q.invalidateWeightedProposerTableLocked()
 
 	// CONS-FIX: clear the pending deactivation marker now that the
 	// validator is properly in slashedValidators.
@@ -876,6 +878,7 @@ func (q *QPOS) UnmarkValidatorSlashed(addr types.Address) error {
 	// Clear the entry. The validator is now allowed to propose/attest/seal
 	// (subject to the other checks in CanPropose/CanAttest/CanSeal).
 	delete(q.slashedValidators, index)
+	q.invalidateWeightedProposerTableLocked()
 
 	// CONS- (2026-07-21) FIX: Clear pendingDeactivationAddrs on
 	// successful unmark. Previously this path did NOT clear the pending
@@ -1008,6 +1011,14 @@ func (q *QPOS) IsSlashed(validatorIndex int) bool {
 	return slashed
 }
 
+// invalidateWeightedProposerTableLocked clears the cached per-epoch weighted
+// proposer tables after an in-place validator mutation (slash, deactivation,
+// or stake change) alters the inputs the tables were built from. Caller must
+// hold q.mu.
+func (q *QPOS) invalidateWeightedProposerTableLocked() {
+	q.weightedCumCache = make(map[uint64]*weightedEpochTable)
+}
+
 // DebitValidatorStakeForPenalty reduces a validator's consensus stake by up to
 // amount and returns the amount actually collected (R8-GHSA-mf75-3m76-43c8).
 // Legacy immediate epoch-penalty path (pre EPOCH-PENALTY-ATOMICITY activation).
@@ -1035,6 +1046,7 @@ func (q *QPOS) DebitValidatorStakeForPenalty(addr types.Address, amount *big.Int
 	if !q.validators.ReduceStake(idx, take) {
 		return big.NewInt(0)
 	}
+	q.invalidateWeightedProposerTableLocked()
 	return take
 }
 
@@ -1084,6 +1096,7 @@ func (q *QPOS) ApplyEpochStakePenalty(addr types.Address, amount *big.Int) *big.
 	if !q.validators.AdjustStake(idx, new(big.Int).Neg(take)) {
 		return big.NewInt(0)
 	}
+	q.invalidateWeightedProposerTableLocked()
 	if q.epochStakePenalties == nil {
 		q.epochStakePenalties = make(map[types.Address]*big.Int)
 	}
@@ -1129,6 +1142,7 @@ func (q *QPOS) ReconcileEpochStakePenalties(ledger map[types.Address]*big.Int) {
 		delta := new(big.Int).Sub(newP, oldP)
 		if delta.Sign() != 0 && q.validators != nil {
 			if idx := q.validators.GetValidatorIndex(addr); idx >= 0 {
+				q.invalidateWeightedProposerTableLocked()
 				if delta.Sign() > 0 {
 					v := q.validators.GetValidator(addr)
 					if v != nil && v.Stake != nil && v.Stake.Sign() > 0 {
@@ -1278,6 +1292,7 @@ func (q *QPOS) markValidatorForInvestigation(validatorAddr types.Address, reason
 			// Without this, a slash-by-investigation only marks the map but the
 			// validator remains Active, allowing it to keep proposing/attesting.
 			q.validators.DeactivateValidator(i)
+			q.invalidateWeightedProposerTableLocked()
 			break
 		}
 	}

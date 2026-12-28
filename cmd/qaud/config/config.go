@@ -40,27 +40,37 @@ func applyFlagOverrides(cfg *node.Config, cli *CLI) {
 		cfg.MaxPeers = *cli.MaxPeers
 	}
 
-	cfg.RPCEnabled = *cli.RPCEnabled
+	if cli.FlagSet("rpc") {
+		cfg.RPCEnabled = *cli.RPCEnabled
+	}
 	if *cli.RPCAddr != "" && *cli.RPCAddr != ":8545" {
 		cfg.RPCAddr = *cli.RPCAddr
 	}
 
-	cfg.WSEnabled = *cli.WSEnabled
+	if cli.FlagSet("ws") {
+		cfg.WSEnabled = *cli.WSEnabled
+	}
 	if *cli.WSAddr != "" && *cli.WSAddr != ":8546" {
 		cfg.WSAddr = *cli.WSAddr
 	}
 
-	cfg.FrontendEnabled = *cli.FrontendEnabled
+	if cli.FlagSet("frontend") {
+		cfg.FrontendEnabled = *cli.FrontendEnabled
+	}
 	if *cli.FrontendAddr != "" && *cli.FrontendAddr != ":8088" {
 		cfg.FrontendAddr = *cli.FrontendAddr
 	}
 
-	cfg.HealthEnabled = *cli.HealthEnabled
+	if cli.FlagSet("health") {
+		cfg.HealthEnabled = *cli.HealthEnabled
+	}
 	if *cli.HealthAddr != "" && *cli.HealthAddr != ":8080" {
 		cfg.HealthAddr = *cli.HealthAddr
 	}
 
-	cfg.MetricsEnabled = *cli.MetricsEnabled
+	if cli.FlagSet("metrics") {
+		cfg.MetricsEnabled = *cli.MetricsEnabled
+	}
 	if *cli.MetricsAddr != "" && *cli.MetricsAddr != ":9090" {
 		cfg.MetricsAddr = *cli.MetricsAddr
 	}
@@ -79,7 +89,9 @@ func applyFlagOverrides(cfg *node.Config, cli *CLI) {
 	}
 
 	// P2P Discovery overrides
-	cfg.EnableDHT = *cli.Discovery
+	if cli.FlagSet("discovery") {
+		cfg.EnableDHT = *cli.Discovery
+	}
 	if *cli.NodeDB != "" {
 		cfg.NodeDBPath = *cli.NodeDB
 	}
@@ -145,12 +157,16 @@ func applyFlagOverrides(cfg *node.Config, cli *CLI) {
 		cfg.CacheSize = *cli.CacheSize
 	}
 
-	cfg.ParallelExecution.Enabled = *cli.ParallelEnabled
+	if cli.FlagSet("parallel") {
+		cfg.ParallelExecution.Enabled = *cli.ParallelEnabled
+	}
 	if *cli.ParallelWorkers != 0 {
 		cfg.ParallelExecution.NumWorkers = *cli.ParallelWorkers
 	}
 
-	cfg.PruningConfig.Enabled = *cli.PruneEnabled
+	if cli.FlagSet("prune") {
+		cfg.PruningConfig.Enabled = *cli.PruneEnabled
+	}
 	if *cli.PruneBlocks != 1000 {
 		cfg.PruningConfig.RetentionBlocks = *cli.PruneBlocks
 	}
@@ -173,7 +189,9 @@ func applyFlagOverrides(cfg *node.Config, cli *CLI) {
 		cfg.LogFormat = *cli.LogFormat
 	}
 
-	cfg.KeyRotation.Enabled = *cli.KeyRotation
+	if cli.FlagSet("keyrotation") {
+		cfg.KeyRotation.Enabled = *cli.KeyRotation
+	}
 
 	// R7-M2 FIX: rpccorsdomain was parsed but never wired into AllowedOrigins,
 	// giving operators a false sense that --rpccorsdomain restricts CORS. Wire

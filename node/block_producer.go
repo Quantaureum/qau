@@ -4772,6 +4772,13 @@ type stateDBAdapter struct {
 	stateDB *state.StateDB
 }
 
+// ClearTxState forwards the per-transaction reset so txpool.Executor clears
+// tx-start storage snapshots (and the EIP-2929/1153 tx state) between
+// transactions executed on the shared block-building StateDB (audit run-18).
+func (a *stateDBAdapter) ClearTxState() {
+	a.stateDB.ClearTxState()
+}
+
 func (a *stateDBAdapter) GetBalance(addr types.Address) *big.Int {
 	return a.stateDB.GetBalance(addr)
 }

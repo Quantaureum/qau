@@ -581,13 +581,18 @@ func (e *RollupEngine) shouldBuildBatch() bool {
 		// so the observation gate is never more permissive than the old
 		// tick-only logic.
 		//
-		// When lastObserved is zero (never observed / startup), the gate
-		// is bypassed so the engine can bootstrap failover on initial sync.
-		if !lastObserved.IsZero() && blockTime > 0 {
-			requiredSilence := time.Duration(timeout) * blockTime
-			if time.Since(lastObserved) < requiredSilence {
-				return false
-			}
+		// SECURITY FIX (run-05): require positive silence evidence. A zero
+		// clock means this node has never observed a batch from the
+		// current sequencer, so it cannot distinguish a dead sequencer
+		// from a healthy one. Fail closed instead of bypassing the gate;
+		// otherwise the next-sequencer node takes over while the current
+		// sequencer is live and both produce conflicting batches.
+		if lastObserved.IsZero() || blockTime <= 0 {
+			return false
+		}
+		requiredSilence := time.Duration(timeout) * blockTime
+		if time.Since(lastObserved) < requiredSilence {
+			return false
 		}
 		// Failover: local node takes over as the next sequencer.
 		if next == local {

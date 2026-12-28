@@ -250,10 +250,10 @@ func TestHandleDASProtocol_SizeValidation(t *testing.T) {
 
 	// P1-12: For a correct-size response to be delivered, a pending channel
 	// must first be registered for the RequestID encoded in bytes [0:8].
-	correctResp := &Message{Type: MsgTypeDASSampleResp, Payload: make([]byte, 108)}
+	correctResp := &Message{Type: MsgTypeDASSampleResp, From: PeerID("peer-expected"), Payload: make([]byte, 108)}
 	// Set RequestID = 42 in the response so we can register for it.
 	binary.BigEndian.PutUint64(correctResp.Payload[0:8], 42)
-	pendingCh := host.RegisterDASResponseChannel(42)
+	pendingCh := host.RegisterDASResponseChannel(42, PeerID("peer-expected"))
 	defer host.UnregisterDASResponseChannel(42)
 
 	host.handleDASProtocol(correctResp)

@@ -688,7 +688,7 @@ func (s *NetworkScanner) checkValidatorSelection(file *ast.File, fset *token.Fil
 
 		// Check for weak random (math/rand)
 		if call, ok := n.(*ast.CallExpr); ok {
-			if s.isWeakRandomCall(call) {
+			if s.isWeakRandomCall(file, call) {
 				hasWeakRandom = true
 			}
 		}
@@ -794,19 +794,45 @@ func (s *NetworkScanner) isStakeVerificationCall(call *ast.CallExpr) bool {
 	return false
 }
 
-// isWeakRandomCall checks if a call uses weak randomness (math/rand)
-func (s *NetworkScanner) isWeakRandomCall(call *ast.CallExpr) bool {
+// mathRandAliases returns the local identifiers bound to the "math/rand"
+// import in file. A selector named rand.Intn only indicates weak randomness
+// when it actually resolves to math/rand, not to crypto/rand or a helper
+// variable.
+func mathRandAliases(file *ast.File) map[string]bool {
+	out := make(map[string]bool)
+	if file == nil {
+		return out
+	}
+	for _, imp := range file.Imports {
+		if imp.Path == nil || strings.Trim(imp.Path.Value, `"`) != "math/rand" {
+			continue
+		}
+		if imp.Name == nil {
+			out["rand"] = true
+			continue
+		}
+		if imp.Name.Name != "_" && imp.Name.Name != "." {
+			out[imp.Name.Name] = true
+		}
+	}
+	return out
+}
+
+// isWeakRandomCall checks if a call uses weak randomness (math/rand).
+func (s *NetworkScanner) isWeakRandomCall(file *ast.File, call *ast.CallExpr) bool {
+	aliases := mathRandAliases(file)
+	if len(aliases) == 0 {
+		return false
+	}
 	switch fun := call.Fun.(type) {
 	case *ast.SelectorExpr:
-		if ident, ok := fun.X.(*ast.Ident); ok {
-			// Check for math/rand patterns
-			if ident.Name == "rand" {
-				name := fun.Sel.Name
-				// These are math/rand functions
-				if name == "Int" || name == "Intn" || name == "Int63" ||
-					name == "Float64" || name == "Perm" || name == "Shuffle" {
-					return true
-				}
+		if ident, ok := fun.X.(*ast.Ident); ok && aliases[ident.Name] {
+			name := fun.Sel.Name
+			if name == "Int" || name == "Intn" || name == "Int63" ||
+				name == "Int31" || name == "Int31n" || name == "Int63n" ||
+				name == "Uint32" || name == "Uint64" || name == "Float32" ||
+				name == "Float64" || name == "Perm" || name == "Shuffle" || name == "Read" {
+				return true
 			}
 		}
 	}

@@ -81,13 +81,13 @@ services:
       # Operator-managed faucet key file (gitignored, never committed).
       - ./deploy/keys/faucet.key:/app/keys/faucet.key:ro
       - faucet-ratelimit:/app/data/faucet
-    command: ["qau-faucet"]
+    entrypoint: ["qau-faucet"]
     environment:
       QUANTAUREUM_FAUCET_LISTEN: 0.0.0.0:18088
       QUANTAUREUM_FAUCET_KEY_FILE: /app/keys/faucet.key
       QUANTAUREUM_FAUCET_RATELIMIT_FILE: /app/data/faucet/ratelimits.json
-      # Optional API key for the fund endpoint (recommended):
-      QUANTAUREUM_FAUCET_API_KEY: ${QUANTAUREUM_FAUCET_API_KEY:-}
+      # Required by the faucet (fail closed; set in .env or shell):
+      QUANTAUREUM_FAUCET_API_KEY: ${QUANTAUREUM_FAUCET_API_KEY:?Set QUANTAUREUM_FAUCET_API_KEY}
 
   # Validator profile: keys are NEVER baked into the image. Mount the keystore
   # read-only from an operator-managed directory and pass the password via env

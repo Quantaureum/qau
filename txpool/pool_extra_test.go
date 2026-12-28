@@ -356,3 +356,28 @@ func TestNewTxPoolDefaults(t *testing.T) {
 		t.Errorf("new pool should have 0 transactions, got %d", len(txs))
 	}
 }
+
+// R30: selection must pull each sender's txs exactly once in nonce order
+// (the heap used to be seeded with every ready tx per sender).
+func TestR30_SelectTransactions_SingleSenderNonceOrderOnce(t *testing.T) {
+	resetKeypairCache()
+	state := newMockState()
+	validator := testValidator(1)
+	pool := NewTxPool(validator, state)
+	addr := getCachedSender(t, 1)
+	state.SetBalance(addr, parseBig("1000000000000000000000000"))
+	state.SetNonce(addr, 0)
+
+	for i := uint64(0); i < 5; i++ {
+		pool.Add(createTestTransaction(t, 1, i, int64(100+i), 21000, 100))
+	}
+	selected := pool.SelectTransactions(1000000)
+	if len(selected) != 5 {
+		t.Fatalf("expected 5 selected, got %d", len(selected))
+	}
+	for i, tx := range selected {
+		if tx.Nonce != uint64(i) {
+			t.Fatalf("tx %d nonce = %d, want %d", i, tx.Nonce, i)
+		}
+	}
+}

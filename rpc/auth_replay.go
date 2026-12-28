@@ -4,6 +4,8 @@ package rpc
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -369,6 +371,20 @@ func (s *AuthReplayStore) pruneBatch(nowUnix int64, limit int) (int, error) {
 
 func replayKey(namespace string, addr types.Address, nonce string) string {
 	return namespace + "|" + addr.ToHexAddress() + "|" + nonce
+}
+
+// apiKeyReplayAddress derives a stable replay-store principal from the
+// hashed API key used by the HMAC request path. The hash is hex-encoded
+// SHA-256, so its first 20 decoded bytes fill the Address key.
+func apiKeyReplayAddress(apiKeyHash string) types.Address {
+	var addr types.Address
+	if raw, err := hex.DecodeString(apiKeyHash); err == nil && len(raw) > 0 {
+		copy(addr[:], raw)
+		return addr
+	}
+	sum := sha256.Sum256([]byte(apiKeyHash))
+	copy(addr[:], sum[:])
+	return addr
 }
 
 // validateReplayNonce bounds the client-controlled part of a replay record.

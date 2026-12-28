@@ -451,6 +451,9 @@ func TestR30_DebugRollbackMovesHeadAndCleansRoots(t *testing.T) {
 // the rule, or a corrupted store): the seed must adopt nothing rather than the
 // claim, leaving the floor where the last valid block put it.
 func TestR30_UnbackedHeaderCannotPoisonTheFloor(t *testing.T) {
+	oldActivation := consensus.FinalityHeaderEvidenceActivation()
+	consensus.SetFinalityHeaderEvidenceActivation(100)
+	t.Cleanup(func() { consensus.SetFinalityHeaderEvidenceActivation(oldActivation) })
 	n, _ := newReplayTestNode(t, 5, 1)
 
 	newQPOS := func() *consensus.QPOS {

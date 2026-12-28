@@ -156,18 +156,29 @@ func (api *DebugAPI) traceTransaction(tx *encoding.Transaction, opts *TraceOpts)
 	return api.traceMessage(msg, opts)
 }
 
-func (api *DebugAPI) traceMessage(msg *ContractCallRequest, opts *TraceOpts) (any, error) {
+// newTraceConfig builds the tracer configuration shared by all debug_trace*
+// entry points. Limit is always bounded to maxTraceDepth (run-11): a nil opts
+// or a zero/unbounded opts.Limit must never leave StructLogger unlimited.
+func newTraceConfig(opts *TraceOpts) tracer.TraceConfig {
 	cfg := tracer.TraceConfig{
 		EnableMemory:  true,
 		EnableStack:   true,
 		EnableStorage: true,
+		Limit:         maxTraceDepth,
 	}
 	if opts != nil {
 		cfg.EnableMemory = opts.EnableMemory
 		cfg.EnableStack = opts.EnableStack
 		cfg.EnableStorage = !opts.DisableStorage
-		cfg.Limit = opts.Limit
+		if opts.Limit > 0 && opts.Limit <= maxTraceDepth {
+			cfg.Limit = opts.Limit
+		}
 	}
+	return cfg
+}
+
+func (api *DebugAPI) traceMessage(msg *ContractCallRequest, opts *TraceOpts) (any, error) {
+	cfg := newTraceConfig(opts)
 
 	var tr qvm.Tracer
 	tracerType := "struct_logger"

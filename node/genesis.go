@@ -626,7 +626,10 @@ func (g *Genesis) Validate() error {
 		// derived from the declared public key. Without this check, a genesis
 		// file can have mismatched address/publicKey pairs that pass validation
 		// but cause silent consensus failures (signatures won't verify).
-		derivedAddr := types.AddressFromPublicKey(pkBytes)
+		derivedAddr, err := types.AddressFromPublicKeyE(pkBytes)
+		if err != nil {
+			return fmt.Errorf("validator %d: invalid publicKey: %w", i, err)
+		}
 		declaredAddr, err := parseAddressString(v.Address)
 		if err != nil {
 			return fmt.Errorf("validator %d: invalid address %q: %w", i, v.Address, err)

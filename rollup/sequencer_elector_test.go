@@ -4,6 +4,7 @@ package rollup
 import (
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/quantaureum/qau/types"
 )
@@ -283,9 +284,11 @@ func TestRollupEngine_SequencerElector_FailoverTakeover(t *testing.T) {
 	engine.SetLocalAddress(addrs[nextIdx])
 
 	// Simulate missed batch cycles by incrementing missedBatchCount.
-	// Before timeout: should not build.
+	// The failover gate requires positive silence evidence, so seed a
+	// stale observation clock.
 	engine.mu.Lock()
 	engine.missedBatchCount = 0
+	engine.lastObservedBatchTime = time.Now().Add(-time.Hour)
 	engine.mu.Unlock()
 	if engine.shouldBuildBatch() {
 		t.Error("expected shouldBuildBatch=false before SequencerTimeout")
@@ -534,6 +537,7 @@ func TestRollupEngine_SequencerElector_FullBatchProduction(t *testing.T) {
 	}
 	engine2.mu.Lock()
 	engine2.missedBatchCount = 2 // >= SequencerTimeout (2)
+	engine2.lastObservedBatchTime = time.Now().Add(-time.Hour)
 	engine2.mu.Unlock()
 	engine2.tryBuildAndSubmitBatch()
 

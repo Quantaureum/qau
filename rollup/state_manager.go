@@ -183,7 +183,12 @@ func (sm *StateManager) PersistSnapshot() error {
 	if sm.persistence == nil {
 		return nil
 	}
-	return sm.persistence.SaveStateSnapshot(sm.accountStates, sm.stateRoots)
+	if err := sm.persistence.SaveStateSnapshot(sm.accountStates, sm.stateRoots); err != nil {
+		return err
+	}
+	// run-12 FIX: persist the historical snapshots used by fraud-proof
+	// verification so a restart does not discard the challenge window.
+	return sm.persistence.SaveStateHistory(sm.stateHistory, sm.stateHistoryOrder)
 }
 
 // RestoreFromSnapshot loads account states + stateRoots from persistence
@@ -204,6 +209,19 @@ func (sm *StateManager) RestoreFromSnapshot(states map[types.Address]*RollupAcco
 	// Rebuild the SMT so GetCurrentRoot()/Prove() reflect the restored state.
 	// computeStateRoot() requires the caller to hold sm.mu, which we do.
 	sm.computeStateRoot()
+}
+
+// RestoreHistory restores the persisted per-state-root account snapshots used
+// by SimulateBatch for fraud-proof verification. Called on engine startup
+// after RestoreFromSnapshot.
+func (sm *StateManager) RestoreHistory(history map[types.Hash]map[types.Address]*RollupAccount, order []types.Hash) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if history == nil {
+		history = make(map[types.Hash]map[types.Address]*RollupAccount)
+	}
+	sm.stateHistory = history
+	sm.stateHistoryOrder = order
 }
 
 type RollupAccount struct {
@@ -605,6 +623,23 @@ func (sm *StateManager) executeContractCall(tx *RollupTransaction, txValue *big.
 	}
 
 	return gasUsed
+}
+
+// simulationStateAvailable reports whether SimulateBatch can resolve a state
+// base for prevStateRoot: an archived historical snapshot, the live state
+// root, or an empty/genesis state. Fraud-proof verification uses this to
+// distinguish "cannot verify here" (proof rejected, fail-closed) from "the
+// batch's own transactions fail to execute" (fraud confirmed).
+func (sm *StateManager) simulationStateAvailable(prevStateRoot types.Hash) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if _, ok := sm.stateHistory[prevStateRoot]; ok {
+		return true
+	}
+	if len(sm.accountStates) == 0 {
+		return true
+	}
+	return sm.computeStateRoot() == prevStateRoot
 }
 
 // SimulateBatch executes a batch against a historical state snapshot (indexed

@@ -96,6 +96,14 @@ func (w *isolatedStateWrapper) recordRead(addr types.Address, key stateResourceK
 	if w.readSet[addr] == nil {
 		w.readSet[addr] = make(map[stateResourceKey]Version)
 	}
+	// Keep the first cross-transaction read of a key: it records the
+	// dependency this tx's result was computed from. A later self-read or a
+	// later read of an in-flight lower tx's updated value must not replace
+	// it, or validation would only check the surviving (final) value and
+	// commit state that serial execution never produces.
+	if existing, ok := w.readSet[addr][key]; ok && existing.TxIndex != w.txIndex {
+		return
+	}
 	version.Value = value // CRIT-2 FIX: Store value for conflict detection
 	w.readSet[addr][key] = version
 }
@@ -257,6 +265,36 @@ func copyWriteSet(src map[types.Address]map[stateResourceKey]any) map[types.Addr
 	return dst
 }
 
+// restoreReadSetInPlace replaces the contents of dst with a deep copy of src
+// while preserving dst's map identity.
+func restoreReadSetInPlace(dst, src map[types.Address]map[stateResourceKey]Version) {
+	for addr := range dst {
+		delete(dst, addr)
+	}
+	for addr, slots := range src {
+		slotsCopy := make(map[stateResourceKey]Version, len(slots))
+		for k, v := range slots {
+			slotsCopy[k] = v
+		}
+		dst[addr] = slotsCopy
+	}
+}
+
+// restoreWriteSetInPlace replaces the contents of dst with a deep copy of src
+// while preserving dst's map identity.
+func restoreWriteSetInPlace(dst, src map[types.Address]map[stateResourceKey]any) {
+	for addr := range dst {
+		delete(dst, addr)
+	}
+	for addr, slots := range src {
+		slotsCopy := make(map[stateResourceKey]any, len(slots))
+		for k, v := range slots {
+			slotsCopy[k] = v
+		}
+		dst[addr] = slotsCopy
+	}
+}
+
 // Snapshot creates a snapshot of the current state for nested call reversion.
 // Returns a unique snapshot ID that should be passed to RevertToSnapshot.
 // SECURITY FIX: Use atomic operations for snapshotID to prevent race conditions
@@ -326,8 +364,12 @@ func (w *isolatedStateWrapper) RevertToSnapshot(id int) {
 	// V21-015 FIX: Restore readSet and writeSet to snapshot state.
 	// This removes stale read/write entries from reverted nested calls,
 	// preventing false MVCC conflicts and incorrect write tracking.
-	w.readSet = snapshot.readSet
-	w.writeSet = snapshot.writeSet
+	// SECURITY FIX (run-05): restore the maps in place instead of
+	// reassigning w.readSet/w.writeSet. Those maps are shared with
+	// ContractExecutionResult.ReadSet/WriteSet; reassigning detached them,
+	// so every post-revert read/write escaped validateResults.
+	restoreReadSetInPlace(w.readSet, snapshot.readSet)
+	restoreWriteSetInPlace(w.writeSet, snapshot.writeSet)
 	restoredWriteSet := snapshot.writeSet
 	delete(w.snapshots, int32(id)) // #nosec G115 -- safe conversion: value range verified or bit-shift extraction
 

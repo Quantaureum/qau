@@ -289,6 +289,9 @@ func (pq *ParallelQVM) recordMetrics(batchSize, conflicts, retries int, sequenti
 
 // executeSequentially executes calls sequentially as a fallback.
 func (pq *ParallelQVM) executeSequentially(calls []*ContractCall, state StateDB) []*ContractExecutionResult {
+	// Drop all writes from the failed optimistic attempts so sequential
+	// execution cannot read them as prior versions.
+	pq.mvMemory.Clear()
 	results := make([]*ContractExecutionResult, len(calls))
 	// Apply each call's changes immediately to maintain state
 	for i, call := range calls {
@@ -375,6 +378,29 @@ func (pq *ParallelQVM) validateResults() bool {
 
 		for addr, reads := range result.ReadSet {
 			for key, readVersion := range reads {
+				// FIX(run-02): A read satisfied by the transaction's own
+				// write (isolatedStateWrapper records it with
+				// Version.TxIndex == reader) is a self-read and validates
+				// trivially: the tx's own final write is deterministic
+				// within the incarnation, and stale-incarnation results
+				// were already rejected above. getFinalWriteVersion scans
+				// only writers i < txIdx, so without this case every
+				// write-then-read pattern (SSTORE-then-SLOAD,
+				// mint-then-balance-check) was misclassified as a
+				// cross-tx conflict, failing validation MaxRetries times
+				// and forcing the sequential fallback every batch.
+				if readVersion.TxIndex == txIdx {
+					selfWrite, wrote := finalWrites[addr][key]
+					if !wrote || selfWrite.TxIndex != txIdx {
+						// Recorded as a self-read but the transaction does
+						// not finally own the key: malformed/stale read
+						// set — fail closed.
+						pq.markForRetry(txIdx)
+						return false
+					}
+					continue
+				}
+
 				// Find the final write version for this key
 				finalWriteTx := pq.getFinalWriteVersion(addr, key, txIdx, finalWrites)
 
@@ -661,9 +687,15 @@ func (pq *ParallelQVM) executeCall(index int, call *ContractCall, state StateDB)
 	// — leading to consensus divergence with the sequential executor and
 	// potential inflation. The sequential executor (executor.go:515-527) does
 	// this transfer; the parallel path must match.
+	// Take the rollback snapshot before the value transfer so a reverted call
+	// also rolls back the caller/contract balance changes. Otherwise the
+	// snapshot would already contain the transfer and RevertToSnapshot would
+	// replay it back into MVMemory.
+	snapshotID := wrapper.Snapshot()
 	if call.Value > 0 {
 		transferGas, err := pq.executeTransfer(call, wrapper)
 		if err != nil {
+			wrapper.RevertToSnapshot(snapshotID)
 			result.Error = err
 			result.Success = false
 			result.GasUsed = transferGas
@@ -713,7 +745,6 @@ func (pq *ParallelQVM) executeCall(index int, call *ContractCall, state StateDB)
 	// CRIT-3 FIX: Add panic recovery for proper Block-STM snapshot isolation
 	// If QVM execution panics after WriteSet is applied to shared mvMemory,
 	// the state would be corrupted. We need to rollback on panic.
-	snapshotID := wrapper.Snapshot()
 	var execResult *qvm.ExecutionResult
 
 	func() {
@@ -768,6 +799,9 @@ func (pq *ParallelQVM) executeCall(index int, call *ContractCall, state StateDB)
 		result.Success = true
 	} else {
 		result.Success = false
+		// Discard the failed call's writes so they cannot be observed by a
+		// higher-index transaction or leak into the sequential fallback.
+		wrapper.RevertToSnapshot(snapshotID)
 	}
 
 	return result
@@ -899,6 +933,20 @@ func (pq *ParallelQVM) applyStateChanges(changes *StateChanges) {
 
 	changes.mu.RLock()
 	defer changes.mu.RUnlock()
+
+	// FIX(run-02): consume SELFDESTRUCT flags. The parallel execution
+	// adapter (qvmStateAdapter.SelfDestruct) only records the flag, so
+	// destruction must be materialized here — mirroring the sequential
+	// qvmStateDBAdapter.SelfDestruct, which zeroes balance, nonce and code
+	// (the interpreter already transferred the remaining balance to the
+	// beneficiary via SetBalance before marking the flag). Applied BEFORE
+	// the merged writes below so a later transaction re-crediting the
+	// address in the same batch wins, matching serial order.
+	for addr := range changes.SelfDestructed {
+		pq.baseState.SetBalance(addr, big.NewInt(0))
+		pq.baseState.SetNonce(addr, 0)
+		pq.baseState.SetCode(addr, nil)
+	}
 
 	for addr, balance := range changes.Balances {
 		pq.baseState.SetBalance(addr, balance)

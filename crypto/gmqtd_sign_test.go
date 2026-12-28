@@ -17,8 +17,8 @@ import (
 // CAS guard were all untested at the crypto-package level.
 func TestSetQTDSingleSigner_Registration(t *testing.T) {
 	// Reset any signer state from earlier tests / init.
-	UnsetQTDSingleSigner()
-	t.Cleanup(UnsetQTDSingleSigner)
+	unsetQTDSingleSigner()
+	t.Cleanup(unsetQTDSingleSigner)
 
 	calls := 0
 	mockSigner := func(priv *mode3.PrivateKey, pub *mode3.PublicKey, msg []byte) ([]byte, error) {
@@ -54,8 +54,8 @@ func TestSetQTDSingleSigner_Registration(t *testing.T) {
 // TestGMQTD_Sign_NotRegistered verifies that GMQTD_Sign returns
 // ErrQTDNotImplemented when no signer has been registered.
 func TestGMQTD_Sign_NotRegistered(t *testing.T) {
-	UnsetQTDSingleSigner()
-	t.Cleanup(UnsetQTDSingleSigner)
+	unsetQTDSingleSigner()
+	t.Cleanup(unsetQTDSingleSigner)
 
 	_, pk := generateTestKeyPair(t)
 	priv := &PrivateKey{key: newPrivateKeyMode3(t)}
@@ -72,8 +72,8 @@ func TestGMQTD_Sign_NotRegistered(t *testing.T) {
 
 // TestSetQTDSingleSigner_NilRejected verifies that nil signer is rejected.
 func TestSetQTDSingleSigner_NilRejected(t *testing.T) {
-	UnsetQTDSingleSigner()
-	t.Cleanup(UnsetQTDSingleSigner)
+	unsetQTDSingleSigner()
+	t.Cleanup(unsetQTDSingleSigner)
 
 	SetQTDSingleSigner(nil)
 
@@ -91,8 +91,8 @@ func TestSetQTDSingleSigner_NilRejected(t *testing.T) {
 // TestSetQTDSingleSigner_NilInputs verifies that GMQTD_Sign rejects nil
 // private/public keys before consulting the registered signer.
 func TestGMQTD_Sign_NilInputs(t *testing.T) {
-	UnsetQTDSingleSigner()
-	t.Cleanup(UnsetQTDSingleSigner)
+	unsetQTDSingleSigner()
+	t.Cleanup(unsetQTDSingleSigner)
 
 	mockSigner := func(priv *mode3.PrivateKey, pub *mode3.PublicKey, msg []byte) ([]byte, error) {
 		t.Error("signer must not be called when inputs are nil")
@@ -117,8 +117,8 @@ func TestGMQTD_Sign_NilInputs(t *testing.T) {
 // TestGMQTD_Sign_SignerPanic verifies that a panicking signer is recovered
 // and converted to an error (C-02 guard).
 func TestGMQTD_Sign_SignerPanic(t *testing.T) {
-	UnsetQTDSingleSigner()
-	t.Cleanup(UnsetQTDSingleSigner)
+	unsetQTDSingleSigner()
+	t.Cleanup(unsetQTDSingleSigner)
 
 	panickingSigner := func(priv *mode3.PrivateKey, pub *mode3.PublicKey, msg []byte) ([]byte, error) {
 		panic("intentional signer panic")
@@ -144,8 +144,8 @@ func TestGMQTD_Sign_SignerPanic(t *testing.T) {
 // TestSetQTDSingleSigner_Concurrent verifies that concurrent SetQTDSingleSigner
 // calls result in exactly one successful registration (CAS guard).
 func TestSetQTDSingleSigner_Concurrent(t *testing.T) {
-	UnsetQTDSingleSigner()
-	t.Cleanup(UnsetQTDSingleSigner)
+	unsetQTDSingleSigner()
+	t.Cleanup(unsetQTDSingleSigner)
 
 	const goroutines = 32
 	var wg sync.WaitGroup

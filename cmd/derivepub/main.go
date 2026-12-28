@@ -8,14 +8,32 @@ import (
 	"os"
 	"strings"
 
+	"github.com/quantaureum/qau/cmd/internal/keyexportgate"
 	"github.com/quantaureum/qau/crypto"
 )
+
+const plaintextExportOptInEnv = "QAU_ALLOW_PLAINTEXT_KEY_EXPORT"
+
+func requirePlaintextExportOptIn() error {
+	if os.Getenv(plaintextExportOptInEnv) != "1" {
+		return fmt.Errorf("refusing to print a plaintext private key to stdout: set %s=1 if this is intentional", plaintextExportOptInEnv)
+	}
+	if keyexportgate.Mainnet() {
+		return fmt.Errorf("refusing to print a plaintext private key on mainnet (an undeclared network defaults to chain 1668): declare a non-mainnet network for local use")
+	}
+	return nil
+}
 
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: derivepub <privkey_hex_file>")
 		os.Exit(1)
 	}
+	if err := requirePlaintextExportOptIn(); err != nil {
+		fmt.Fprintf(os.Stderr, "SECURITY: %v\n", err)
+		os.Exit(2)
+	}
+
 	data, err := os.ReadFile(os.Args[1])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "read:", err)

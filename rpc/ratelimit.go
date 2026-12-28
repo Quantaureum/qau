@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -167,7 +168,14 @@ type RateLimiter struct {
 	globalTokens     float64
 	globalLastUpdate time.Time
 
-	// Per-method rate limiting
+	// Per-method rate limiting.
+	// audit run-02 (shared-method-bucket-cross-client-denial) FIX: buckets are
+	// keyed by "clientIP\x00method" so every client gets its own budget per
+	// method. The previous single node-wide bucket keyed by method name alone
+	// let one unauthenticated client drain e.g. the eth_call budget and deny
+	// that method to every other client. The node-wide GlobalRateLimit
+	// (checked earlier in Allow) remains the backstop against aggregate
+	// flooding.
 	methodLimits map[string]*rateLimitEntry
 
 	// Running state
@@ -270,6 +278,27 @@ func (rl *RateLimiter) Stop() {
 // for reading config (which rarely changes). The global lock is no longer needed
 // because shardIndex is computed from the fixed-size array and config fields are
 // read under RLock.
+// rateLimitIPKey maps an IPv6 client address to its /64 prefix so a client
+// rotating addresses inside its own subnet cannot obtain a fresh per-IP bucket
+// or evade an accumulated ban. IPv4 addresses are returned unchanged.
+func rateLimitIPKey(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ip
+	}
+	if addr.Is4In6() {
+		return addr.Unmap().String()
+	}
+	if !addr.Is6() {
+		return addr.String()
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return ip
+	}
+	return prefix.String()
+}
+
 func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 	// R40-M7 FIX: Read config under RLock (not exclusive Lock) to avoid blocking.
 	rl.mu.RLock()
@@ -283,11 +312,12 @@ func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 
 	// audit-fix INFO-2: use getClientIPWithTrust so that behind trusted
 	// proxies the real client IP is used for per-IP rate limiting.
-	clientIP := getClientIPWithTrust(r, trustedProxies)
+	rawClientIP := getClientIPWithTrust(r, trustedProxies)
+	clientIP := rateLimitIPKey(rawClientIP)
 
 	// R107-LOCAL-FANOUT (2026-09-04): exempt callers skip the per-IP bucket and
 	// the ban check entirely. The global and per-method limits below still apply.
-	exempt := rl.isExemptIP(clientIP)
+	exempt := rl.isExemptIP(rawClientIP)
 
 	// R40-M7 FIX: Check if IP is banned using only the shard lock (no global lock).
 	if !exempt {
@@ -325,19 +355,49 @@ func (rl *RateLimiter) Allow(r *http.Request, method string) error {
 		return ErrRateLimitExceeded
 	}
 
-	// Check per-method rate limit
+	// Check per-method rate limit (per client: see checkMethodLimit)
 	rl.mu.RLock()
 	limit, hasMethodLimit := rl.config.PerMethodRateLimit[method]
 	rl.mu.RUnlock()
 	if hasMethodLimit {
 		rl.mu.Lock()
-		methodOK := rl.checkMethodLimit(method, limit)
+		methodOK := rl.checkMethodLimit(clientIP, method, limit)
 		rl.mu.Unlock()
 		if !methodOK {
 			return ErrRateLimitExceeded
 		}
 	}
 
+	return nil
+}
+
+// AllowMethod charges only the per-method token bucket for the request's
+// client IP. Callers invoke it after a request-level Allow(r, "") charged the
+// global/per-IP buckets and enforced the ban check, so the declared method can
+// be parsed after the request has already been rate-accounted (run-19).
+func (rl *RateLimiter) AllowMethod(r *http.Request, method string) error {
+	rl.mu.RLock()
+	enabled := rl.config.Enabled
+	trustedProxies := rl.config.TrustedProxies
+	rl.mu.RUnlock()
+	if !enabled || method == "" {
+		return nil
+	}
+
+	rl.mu.RLock()
+	limit, hasMethodLimit := rl.config.PerMethodRateLimit[method]
+	rl.mu.RUnlock()
+	if !hasMethodLimit {
+		return nil
+	}
+
+	clientIP := rateLimitIPKey(getClientIPWithTrust(r, trustedProxies))
+	rl.mu.Lock()
+	methodOK := rl.checkMethodLimit(clientIP, method, limit)
+	rl.mu.Unlock()
+	if !methodOK {
+		return ErrRateLimitExceeded
+	}
 	return nil
 }
 
@@ -459,17 +519,39 @@ func (rl *RateLimiter) cleanupStaleIPEntriesInShardLocked(shardIdx uint8, now ti
 	rl.ipShards[shardIdx] = cleaned
 }
 
-// checkMethodLimit checks and updates per-method rate limit
-func (rl *RateLimiter) checkMethodLimit(method string, limit int) bool {
+// checkMethodLimit checks and updates the per-client per-method rate limit.
+// audit run-02 (shared-method-bucket-cross-client-denial) FIX: the bucket is
+// keyed by (clientIP, method) instead of the method name alone, so a client
+// can only exhaust its OWN share of a method's budget — one client draining
+// its bucket no longer denies the method to every other client. The
+// node-wide GlobalRateLimit (checked earlier in Allow) stays as the backstop
+// against aggregate flooding.
+//
+// Memory is bounded like the per-IP map: at most MaxTrackedIPs buckets are
+// tracked. When the map is full, entries idle for more than a minute are
+// dropped first (their tokens would have fully replenished anyway, so
+// dropping them cannot grant any client extra throughput); if the map is
+// still full of fresh buckets the request is rejected fail-closed rather
+// than growing the map without bound (L9-017 parity with the per-IP map).
+//
+// Caller must hold rl.mu.
+func (rl *RateLimiter) checkMethodLimit(clientIP, method string, limit int) bool {
 	now := time.Now()
 
-	entry, exists := rl.methodLimits[method]
+	key := clientIP + "\x00" + method
+	entry, exists := rl.methodLimits[key]
 	if !exists {
+		if maxBuckets := rl.config.MaxTrackedIPs; maxBuckets > 0 && len(rl.methodLimits) >= maxBuckets {
+			rl.cleanupStaleMethodEntriesLocked(now)
+			if len(rl.methodLimits) >= maxBuckets {
+				return false
+			}
+		}
 		entry = &rateLimitEntry{
 			tokens:     float64(rl.config.BurstSize),
 			lastUpdate: now,
 		}
-		rl.methodLimits[method] = entry
+		rl.methodLimits[key] = entry
 	}
 
 	// Add tokens based on elapsed time
@@ -490,6 +572,20 @@ func (rl *RateLimiter) checkMethodLimit(method string, limit int) bool {
 	return true
 }
 
+// cleanupStaleMethodEntriesLocked drops per-client per-method buckets idle
+// for more than a minute. Caller must hold rl.mu. Mirrors
+// cleanupStaleIPEntriesInShardLocked's 1-minute staleness window; the
+// background cleanup() uses the longer DefaultCleanupCutoffAge for the
+// steady state.
+func (rl *RateLimiter) cleanupStaleMethodEntriesLocked(now time.Time) {
+	cutoff := now.Add(-time.Minute)
+	for key, entry := range rl.methodLimits {
+		if entry.lastUpdate.Before(cutoff) {
+			delete(rl.methodLimits, key)
+		}
+	}
+}
+
 // GetStats returns rate limiter statistics.
 // L10-017 FIX: Returns a value copy (not a pointer) to prevent callers from
 // aliasing internal state and to avoid potential race conditions.
@@ -500,6 +596,8 @@ func (rl *RateLimiter) GetStats() RateLimitStats {
 	// which needs rl.mu.Lock() (write lock).
 	rl.mu.RLock()
 	globalTokens := rl.globalTokens
+	// audit run-02: counts per-client per-method buckets, not distinct
+	// method names (buckets are keyed by "clientIP\x00method").
 	trackedMethods := len(rl.methodLimits)
 	rl.mu.RUnlock()
 
@@ -537,6 +635,7 @@ type RateLimitStats struct {
 // UnbanIP removes a ban for an IP
 // R20-M8 FIX: Uses sharded locking
 func (rl *RateLimiter) UnbanIP(ip string) {
+	ip = rateLimitIPKey(ip)
 	shardIdx := rl.shardIndex(ip)
 	rl.ipShardsMu[shardIdx].Lock()
 	defer rl.ipShardsMu[shardIdx].Unlock()
@@ -553,6 +652,7 @@ func (rl *RateLimiter) UnbanIP(ip string) {
 // tests — previously the only way to observe it was to send a request and
 // interpret the error, which cannot distinguish a ban from a spent bucket.
 func (rl *RateLimiter) IsBanned(ip string) bool {
+	ip = rateLimitIPKey(ip)
 	shardIdx := rl.shardIndex(ip)
 	rl.ipShardsMu[shardIdx].Lock()
 	defer rl.ipShardsMu[shardIdx].Unlock()
@@ -567,6 +667,7 @@ func (rl *RateLimiter) IsBanned(ip string) bool {
 // BanIP manually bans an IP
 // R20-M8 FIX: Uses sharded locking
 func (rl *RateLimiter) BanIP(ip string, duration time.Duration) {
+	ip = rateLimitIPKey(ip)
 	shardIdx := rl.shardIndex(ip)
 	rl.ipShardsMu[shardIdx].Lock()
 	defer rl.ipShardsMu[shardIdx].Unlock()
@@ -772,10 +873,10 @@ func (rl *RateLimiter) cleanup() {
 		rl.ipShardsMu[i].Unlock()
 	}
 
-	// Clean up method entries
-	for method, entry := range rl.methodLimits {
+	// Clean up per-client per-method bucket entries
+	for key, entry := range rl.methodLimits {
 		if entry.lastUpdate.Before(cutoff) {
-			delete(rl.methodLimits, method)
+			delete(rl.methodLimits, key)
 		}
 	}
 }

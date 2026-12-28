@@ -12,6 +12,8 @@ import (
 const (
 	maxPendingCompactBlocks = 1000            // cap on pending entries
 	compactBlockTTL         = 5 * time.Minute // entries older than this are evicted
+	// run-11 FIX: total retained-bytes budget for pending compact blocks.
+	maxPendingCompactBlockBytes = 64 << 20
 )
 
 // CompactBlock implements compact block propagation (inspired by Ethereum's
@@ -134,6 +136,9 @@ type CompactBlockManager struct {
 	pending map[string]*CompactBlockMsg
 	// AUDIT (2026) HIGH-16: track insertion time for TTL eviction.
 	pendingTimes map[string]time.Time
+	// run-11 FIX: retained-bytes accounting per entry and in total.
+	pendingBytes     map[string]int
+	pendingByteTotal int
 
 	// txLookup is a reference to CompactTxManager's lookup (shared)
 	compactTx *CompactTxManager
@@ -145,6 +150,7 @@ func NewCompactBlockManager(host *Host, ctx *CompactTxManager) *CompactBlockMana
 		host:         host,
 		pending:      make(map[string]*CompactBlockMsg),
 		pendingTimes: make(map[string]time.Time),
+		pendingBytes: make(map[string]int),
 		compactTx:    ctx,
 	}
 }
@@ -216,20 +222,39 @@ func (m *CompactBlockManager) HandleCompactBlock(cb *CompactBlockMsg) (missingHa
 	// block hashes with missing tx hashes.
 	if len(missing) > 0 {
 		key := string(cb.BlockHash)
+		entryBytes := compactBlockRetainedBytes(cb)
+		if entryBytes > maxPendingCompactBlockBytes {
+			return missing, cb.BlockHash
+		}
 		m.mu.Lock()
 		m.evictExpiredLocked()
+		if old, exists := m.pendingBytes[key]; exists {
+			delete(m.pending, key)
+			delete(m.pendingTimes, key)
+			delete(m.pendingBytes, key)
+			m.pendingByteTotal -= old
+		}
 		// If at capacity, drop the oldest entry to make room.
 		if len(m.pending) >= maxPendingCompactBlocks {
-			if _, exists := m.pending[key]; !exists {
-				m.evictOldestLocked()
-			}
+			m.evictOldestLocked()
+		}
+		for m.pendingByteTotal+entryBytes > maxPendingCompactBlockBytes && len(m.pending) > 0 {
+			m.evictOldestLocked()
 		}
 		m.pending[key] = cb
 		m.pendingTimes[key] = time.Now()
+		m.pendingBytes[key] = entryBytes
+		m.pendingByteTotal += entryBytes
 		m.mu.Unlock()
 	}
 
 	return missing, cb.BlockHash
+}
+
+// compactBlockRetainedBytes returns the heap bytes retained for a cached
+// compact block message.
+func compactBlockRetainedBytes(cb *CompactBlockMsg) int {
+	return len(cb.Header) + len(cb.TxHashes)*32 + len(cb.BlockHash)
 }
 
 // bytesEqual is a constant-time byte slice comparison.
@@ -254,6 +279,8 @@ func (m *CompactBlockManager) evictExpiredLocked() {
 		if now.Sub(t) > compactBlockTTL {
 			delete(m.pending, k)
 			delete(m.pendingTimes, k)
+			m.pendingByteTotal -= m.pendingBytes[k]
+			delete(m.pendingBytes, k)
 		}
 	}
 }
@@ -273,6 +300,8 @@ func (m *CompactBlockManager) evictOldestLocked() {
 	if oldestKey != "" {
 		delete(m.pending, oldestKey)
 		delete(m.pendingTimes, oldestKey)
+		m.pendingByteTotal -= m.pendingBytes[oldestKey]
+		delete(m.pendingBytes, oldestKey)
 	}
 }
 
@@ -297,6 +326,8 @@ func (m *CompactBlockManager) RemovePendingBlock(blockHash []byte) {
 	m.mu.Lock()
 	delete(m.pending, key)
 	delete(m.pendingTimes, key)
+	m.pendingByteTotal -= m.pendingBytes[key]
+	delete(m.pendingBytes, key)
 	m.mu.Unlock()
 }
 

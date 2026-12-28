@@ -1717,6 +1717,7 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 	// re-execute it (double-spend). Now EXECUTED is included in the restore set
 	// and markFinalized is called for it (alongside Failed/Expired).
 	if q.store != nil {
+		claimChecker, _ := q.store.(interface{ IsExecutionClaimed(string) bool })
 		nonTerminalStatuses := []BridgeMessageStatus{
 			MessageStatusPending,
 			MessageStatusVerified,
@@ -1770,6 +1771,24 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 				// error), the retry path's VERIFIED→EXECUTING CAS will keep
 				// failing against the stale EXECUTING record and the message
 				// will NOT execute (fail-closed, diagnosable via the log below).
+				// R27: a durable execution claim without a durable terminal
+				// status means the executer was dispatched but the outcome
+				// was never recorded (crash or failed EXECUTED persist).
+				// Re-executing it could double-mint/double-unlock, so fail
+				// closed: mark FAILED for operator review instead of
+				// restoring it to the retry pipeline.
+				claimedSkip := claimChecker != nil && claimChecker.IsExecutionClaimed(msg.ID)
+				if claimedSkip && (status == MessageStatusVerified || status == MessageStatusExecuting) {
+					q.markFinalized(msg.ID)
+					if err := q.store.UpdateMessageStatus(ctx, msg.ID, status, MessageStatusFailed); err != nil {
+						q.logger.Warn("bridge: cannot move claimed message to FAILED on restore; leaving it un-retried (fail-closed)",
+							map[string]any{"message_id": msg.ID, "error": err.Error()})
+					} else {
+						msg.Status = MessageStatusFailed
+						status = MessageStatusFailed
+					}
+				}
+
 				restoreStatus := status
 				if status == MessageStatusExecuting {
 					msg.Status = MessageStatusVerified
@@ -1788,7 +1807,13 @@ func (q *QuantumBridge) Initialize(ctx context.Context) error {
 				// Terminal statuses (EXECUTED, EXPIRED) are NOT restored — they
 				// require no further processing. EXECUTING is restored as
 				// VERIFIED via the revert above (GHSA-w3wp-c3p7-qvpj).
+				// R28: a durably claimed message must never re-enter the retry
+				// pipeline on restore, and FAILED is retried — so skip it here
+				// entirely (the durable FAILED status stays for operator review).
 				if restoreStatus == MessageStatusPending || restoreStatus == MessageStatusVerified || restoreStatus == MessageStatusFailed {
+					if claimedSkip {
+						continue
+					}
 					q.messages[msg.ID] = msg
 					q.ensureStatusMap(restoreStatus)[msg.ID] = true
 					// R10-BR-002 FIX: Lazy-init inner per-chain maps, matching
@@ -2441,9 +2466,10 @@ func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMe
 		msg.Expiration = msg.Timestamp + q.config.MessageExpiration
 	}
 
-	if msg.Status == "" {
-		msg.Status = MessageStatusPending
-	}
+	// R24: external submissions always enter as PENDING. A caller-supplied
+	// VERIFIED/EXECUTING status would otherwise bypass confirmation and
+	// validator gates and be picked up by the VERIFIED retry loop.
+	msg.Status = MessageStatusPending
 
 	// Store message in memory
 	q.messages[msg.ID] = msg
@@ -2882,6 +2908,16 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 		}
 	}
 
+	// R27: record the execution claim durably BEFORE dispatching the target
+	// chain call, so a crash or failed EXECUTED persist can never make a
+	// restart re-execute a message that may already have been delivered.
+	if q.store != nil {
+		if claimer, ok := q.store.(interface{ MarkExecutionClaimed(string) error }); ok {
+			if err := claimer.MarkExecutionClaimed(msg.ID); err != nil {
+				return fmt.Errorf("failed to persist execution claim for %s: %w", msg.ID, err)
+			}
+		}
+	}
 	success, err := adapter.ExecuteMessage(ctx, msg)
 	if err != nil {
 		return err
@@ -2957,19 +2993,21 @@ func (q *QuantumBridge) ProcessMessage(ctx context.Context, msg *BridgeMessage) 
 	// Moving both after persist ensures the message can be retried on failure.
 	q.mu.Unlock()
 
-	// Persist final status; roll back in-memory on failure
+	// Persist final status. ExecuteMessage has already succeeded on the target
+	// chain, so the in-memory status MUST stay EXECUTED even if persistence
+	// fails: rolling it back to VERIFIED would let the VERIFIED retry loop
+	// re-execute a bridge message that was already minted/unlocked.
 	if q.store != nil {
 		if err := q.store.UpdateMessageStatus(ctx, msg.ID, oldStatus, newStatus); err != nil {
 			q.mu.Lock()
-			msg.Status = oldStatus
-			// audit-fix NEW-15: rollback internal message status on persist failure.
-			if internalMsg, ok := q.messages[msg.ID]; ok {
-				internalMsg.Status = oldStatus
-			}
-			delete(q.messagesByStatus[newStatus], msg.ID)
-			q.ensureStatusMap(oldStatus)[msg.ID] = true
+			q.markFinalized(msg.ID)
 			q.mu.Unlock()
-			return fmt.Errorf("failed to persist final status %s: %w", newStatus, err)
+			q.logger.Error("message executed but final status persist failed; keeping EXECUTED in memory to prevent re-execution", map[string]any{
+				"messageID": msg.ID,
+				"status":    string(newStatus),
+				"error":     err.Error(),
+			})
+			return fmt.Errorf("message executed but failed to persist final status %s: %w", newStatus, err)
 		}
 	}
 
@@ -3731,11 +3769,11 @@ func (q *QuantumBridge) verifyQuantumSignature(msg *BridgeMessage) error {
 		return fmt.Errorf("quantum signature is invalid")
 	}
 
-	derivedAddr := pubKey.Address()
-	if derivedAddr.ToHexAddress() != msg.SourceAddress {
-		return fmt.Errorf("quantum public key does not match source address")
-	}
-
+	// Run-14 audit fix: the signer is authorized by the trusted key match
+	// above, not by SourceAddress. External-chain events carry the source-chain
+	// user in SourceAddress while the adapter's relayer/validator key signs the
+	// message, so requiring the signer's derived address to equal SourceAddress
+	// rejected every legitimate user event.
 	return nil
 }
 
@@ -3789,12 +3827,26 @@ func (q *QuantumBridge) handleBridgeEvent(msg *BridgeMessage) error {
 		if !exists {
 			return fmt.Errorf("no adapter found for source chain: %s", msg.SourceChain)
 		}
-		if _, err := adapter.SubmitMessage(q.ctx, msg); err != nil {
+		// AUDIT (run-21): sign the event locally instead of calling
+		// adapter.SubmitMessage, which both signs AND reserves the message
+		// with the adapter; q.SubmitMessage then calls adapter.SubmitMessage
+		// again and the duplicate reservation/nonce rejection made every
+		// event fail and permanently stopped the watcher.
+		signer, ok := adapter.(interface {
+			SignMessage(context.Context, *BridgeMessage) ([]byte, error)
+			PublicKeyBytes() []byte
+		})
+		if !ok {
+			return fmt.Errorf("adapter for source chain %s does not support event signing", msg.SourceChain)
+		}
+		if len(msg.QuantumPublicKey) == 0 {
+			msg.QuantumPublicKey = signer.PublicKeyBytes()
+		}
+		signature, err := signer.SignMessage(q.ctx, msg)
+		if err != nil {
 			return fmt.Errorf("failed to sign bridge event message: %w", err)
 		}
-		// Mark as already submitted so submitMessageWithLane does not invoke
-		// adapter.SubmitMessage a second time for the same event.
-		msg.adapterSubmitted = true
+		msg.QuantumSignature = signature
 	}
 	return q.SubmitMessage(q.ctx, msg)
 }
@@ -4230,6 +4282,32 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 						"error":      err.Error(),
 					})
 					continue
+				}
+				// R29: the retry dispatch path must record the durable
+				// execution claim too, so a crash after the target-chain call
+				// cannot make a restart re-execute a delivered message.
+				if claimer, ok := q.store.(interface{ MarkExecutionClaimed(string) error }); ok {
+					if err := claimer.MarkExecutionClaimed(msg.ID); err != nil {
+						q.mu.Lock()
+						if internalMsg, ok := q.messages[msg.ID]; ok && internalMsg.Status == MessageStatusExecuting {
+							internalMsg.Status = MessageStatusVerified
+							delete(q.messagesByStatus[MessageStatusExecuting], msg.ID)
+							q.ensureStatusMap(MessageStatusVerified)[msg.ID] = true
+						}
+						msg.Status = MessageStatusVerified
+						q.mu.Unlock()
+						if rbErr := q.store.UpdateMessageStatus(q.ctx, msg.ID, MessageStatusExecuting, MessageStatusVerified); rbErr != nil {
+							q.logger.Warn("failed to revert EXECUTING after claim persist failure", map[string]any{
+								"message_id": msg.ID, "error": rbErr.Error(),
+							})
+						}
+						msgMu.Unlock()
+						<-sem
+						q.logger.Error("VERIFIED message retry skipped: failed to persist execution claim (fail-closed)", map[string]any{
+							"message_id": msg.ID, "error": err.Error(),
+						})
+						continue
+					}
 				}
 			}
 

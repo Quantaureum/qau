@@ -202,3 +202,25 @@ func TestMnemonicRejectsForeignCoinType(t *testing.T) {
 		}
 	}
 }
+
+// TestMnemonicRejectsNonCanonicalCoinType guards Go/TS path parity: trailing
+// garbage, whitespace and signs must be rejected just like the TS SDK's
+// digits-only parser (audit finding: Go accepted "1668abc" / " 1668").
+func TestMnemonicRejectsNonCanonicalCoinType(t *testing.T) {
+	for _, path := range []string{
+		"m/44'/1668abc'/0'/0/0",
+		"m/44'/ 1668'/0'/0/0",
+		"m/44'/1668 '/0'/0/0",
+		"m/44'/+1668'/0'/0/0",
+		"m/44'/0x684'/0'/0/0",
+	} {
+		if _, err := NewAccountFromMnemonicWithPath(testMnemonic, path); err == nil {
+			t.Fatalf("expected rejection for non-canonical path %q", path)
+		}
+	}
+	for _, s := range []string{"", "1668abc", " 1668", "1668 ", "+1", "-1", "0x1"} {
+		if _, err := parseUint32(s); err == nil {
+			t.Fatalf("parseUint32(%q) should fail", s)
+		}
+	}
+}

@@ -289,6 +289,17 @@ type Syncer struct {
 	// Audit 2026-12-15: cumulative byte budget for storage/bytecode responses
 	// in one snap session (entry-count caps alone are not enough).
 	snapDataBytes uint64
+	// Audit run-10: the pivot (height + state root) whose account set passed
+	// the state-root check. State trust (stateVerifiedHeight, the durable
+	// pivot marker and the import-ledger promotion) is granted only after the
+	// post-account bytecode/storage data phase has verified every wanted item.
+	snapPendingPivotHeight uint64
+	snapPendingPivotRoot   types.Hash
+	// Audit run-11: watchdog for the post-account bytecode/storage data phase.
+	// Re-armed on every accepted progress chunk; aborts the snap session when
+	// the pinned server stalls. Guarded by s.mu.
+	snapDataWatchdogGen uint64
+	snapDataWatchdog    *time.Timer
 
 	// ETHEREUM-PARITY SYNC (2026-08-13): extended sync protocol client state.
 	forkID             [32]byte                           // cached fork id broadcast in status (genesis+networkID derived)
@@ -902,7 +913,7 @@ func (s *Syncer) reconcileSnapPivotMarkerLocked() {
 	if s.stateDB != nil {
 		if s.stateDB.LastCommittedHeight() >= markerH {
 			covered = true
-		} else if root, err := s.stateDB.RebuildTrieFromAccounts(); err == nil && root == markerRoot {
+		} else if root, err := s.stateDB.RebuildTrieFromAccountsVerified(markerRoot); err == nil && root == markerRoot {
 			covered = true
 		}
 	}
@@ -4905,8 +4916,11 @@ func (s *Syncer) startSnapSyncLocked(targetBlock uint64) {
 	s.snapStorageWanted = make(map[types.Address]bool)
 	s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	s.snapCodeWanted = make(map[types.Hash]bool)
+	s.stopSnapDataWatchdogLocked()
 	s.snapDataPhase = false
 	s.snapDataBytes = 0
+	s.snapPendingPivotHeight = 0
+	s.snapPendingPivotRoot = types.Hash{}
 	s.snapStorageReqStart = make(map[types.Address]types.Hash)
 	s.snapStoragePages = make(map[types.Address]uint32)
 	// R58-SNAP-FALLBACK (2026-08-18): reset the stateDB key ledger so a later
@@ -5254,14 +5268,14 @@ func (s *Syncer) completeSnapSync() {
 		// keys and never updates the in-memory trie, so the old comparison
 		// was vacuously true for any header whose StateRoot equalled the
 		// stale pre-snap root.
+		expectedRoot := s.snapTargetHeader.StateRoot
 		computedRoot := types.Hash{}
 		var rebuildErr error
 		if s.stateDB != nil {
-			computedRoot, rebuildErr = s.stateDB.RebuildTrieFromAccounts()
+			computedRoot, rebuildErr = s.stateDB.RebuildTrieFromAccountsVerified(expectedRoot)
 		} else {
 			rebuildErr = fmt.Errorf("stateDB is nil")
 		}
-		expectedRoot := s.snapTargetHeader.StateRoot
 		if rebuildErr != nil || computedRoot != expectedRoot {
 			syncLog.Error("Snap sync: STATE ROOT MISMATCH after import! computed=%x expected=%x err=%v — snap sync data may be from a malicious or corrupted peer",
 				computedRoot[:8], expectedRoot[:8], rebuildErr)
@@ -5297,8 +5311,13 @@ func (s *Syncer) completeSnapSync() {
 	// Also set stateVerifiedHeight to the snap target so rebuildState skips
 	// the range up to the pivot (the imported state is already correct).
 	s.snapSyncCompleted = true
-	if s.snapTargetBlock > s.stateVerifiedHeight {
-		s.stateVerifiedHeight = s.snapTargetBlock
+	// Audit run-10: do not lift stateVerifiedHeight yet. The account set has
+	// only passed the account-phase root check; bytecode and storage rows for
+	// it have not been fetched yet. State trust is promoted by
+	// promoteSnapVerifiedStateLocked once the data phase completes.
+	if s.snapTargetHeader != nil && s.snapTargetBlock > 0 {
+		s.snapPendingPivotHeight = s.snapTargetBlock
+		s.snapPendingPivotRoot = s.snapTargetHeader.StateRoot
 	}
 	// R62-SNAP-ADVANCE (2026-08-18): geth's snap sync leaves the pivot HEADER
 	// as the chain tip and continues from pivot+1. Without this advance the
@@ -5373,6 +5392,8 @@ func (s *Syncer) completeSnapSync() {
 				s.snapStoragePages = nil
 				s.snapServerChosen = false
 				s.snapServerPeer = ""
+				s.snapPendingPivotHeight = 0
+				s.snapPendingPivotRoot = types.Hash{}
 				if s.stateDB != nil {
 					if err := s.stateDB.ClearSnapImport(); err != nil {
 						syncLog.Error("Snap sync: failed to clear imported state after failed pivot install: %v", err)
@@ -5391,34 +5412,10 @@ func (s *Syncer) completeSnapSync() {
 		syncLog.Info("R62-SNAP-ADVANCE: entry conditions NOT met (snapTargetHeader nil? %v, currentH=%d, snapTarget=%d)",
 			s.snapTargetHeader == nil, s.currentHeight, s.snapTargetBlock)
 	}
-	// R62×R38-SNAP-PIVOT-MARKER: persist the verified pivot so the
-	// state-covers-head floor survives a restart. This records STATE
-	// coverage (the import above was root-verified this session), not head
-	// position, so it is written on every verified completion — including
-	// the case where the head was already at/above the pivot. A write
-	// failure is non-fatal for this process (the in-memory
-	// stateVerifiedHeight floor still applies) but leaves the restart path
-	// on the store-tip fallback.
-	if s.snapTargetHeader != nil && s.snapTargetBlock > 0 && s.blockStore != nil {
-		if err := s.blockStore.PutSnapPivotMarker(s.snapTargetBlock, s.snapTargetHeader.StateRoot); err != nil {
-			syncLog.Error("R62-SNAP-ADVANCE: failed to persist snap pivot marker at %d: %v (in-process floor still applies; a restart falls back to the store tip)",
-				s.snapTargetBlock, err)
-		} else {
-			syncLog.Info("R62-SNAP-ADVANCE: persisted snap pivot marker (height=%d root=%x)",
-				s.snapTargetBlock, s.snapTargetHeader.StateRoot[:8])
-			// SNAP-ORPHAN-FIX (F2): with the marker on disk the imported
-			// account state is durably provenanced — the surgical-delete
-			// ledger has served its purpose. Forget it WITHOUT deleting the
-			// keys (they are canonical state now), so a later session's
-			// ClearSnapImport can never remove verified state; the
-			// storage/bytecode phase that follows starts a fresh ledger.
-			// On a marker write failure the ledger is kept: the state stays
-			// discardable until it is provenanced.
-			if s.stateDB != nil {
-				s.stateDB.PromoteSnapImport()
-			}
-		}
-	}
+	// R62×R38-SNAP-PIVOT-MARKER: the durable pivot marker and the
+	// stateVerifiedHeight floor are written by promoteSnapVerifiedStateLocked
+	// after the post-account bytecode/storage data phase completes (audit
+	// run-10). Recording them here trusted account-only state.
 	// R35 P3 FIX (2026-07-29): Capture snapTargetBlock under the lock before
 	// unlocking. Reading it after Unlock races with concurrent startSnapSync
 	// which overwrites s.snapTargetBlock.
@@ -5481,9 +5478,16 @@ func (s *Syncer) startSnapCodeAndStorage(accounts map[types.Address][]byte) {
 	s.snapDataBytes = 0
 	s.snapStorageReqStart = make(map[types.Address]types.Hash)
 	s.snapStoragePages = make(map[types.Address]uint32)
-	if !s.snapDataPhase {
+	if s.snapDataPhase {
+		// Audit run-11: start the stall watchdog for the pinned data phase.
+		s.armSnapDataWatchdogLocked()
+	} else {
+		s.stopSnapDataWatchdogLocked()
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
+		// Nothing to fetch after the account phase: the verified account set
+		// is already the complete state, so promote state trust now.
+		s.promoteSnapVerifiedStateLocked()
 	}
 	s.mu.Unlock()
 
@@ -5513,20 +5517,109 @@ func (s *Syncer) maybeFinishSnapDataPhaseLocked() {
 	}
 	if len(s.snapCodeWanted) == 0 && len(s.snapStorageWanted) == 0 {
 		s.snapDataPhase = false
+		s.stopSnapDataWatchdogLocked()
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
+		// AUDIT run-10: every wanted code hash and storage account has now
+		// been verified (code hash on import, storage root per account), so
+		// the pivot state is complete. Promote the verified floor, durable
+		// pivot marker, and import ledger together.
+		s.promoteSnapVerifiedStateLocked()
 	}
+}
+
+// promoteSnapVerifiedStateLocked grants state trust for the snap pivot once
+// the post-account bytecode/storage phase has completed: lifts the verified
+// floor, persists the durable pivot marker, and forgets the import ledger
+// only after the marker is on disk. Caller must hold s.mu.
+func (s *Syncer) promoteSnapVerifiedStateLocked() {
+	pivotHeight := s.snapPendingPivotHeight
+	pivotRoot := s.snapPendingPivotRoot
+	if pivotHeight == 0 {
+		// Unit-level data-phase session without a staged pivot: the completed
+		// data phase is itself the promotion point for the import ledger.
+		if s.stateDB != nil {
+			s.stateDB.PromoteSnapImport()
+		}
+		return
+	}
+	if pivotHeight > s.stateVerifiedHeight {
+		s.stateVerifiedHeight = pivotHeight
+	}
+	if s.blockStore != nil {
+		if err := s.blockStore.PutSnapPivotMarker(pivotHeight, pivotRoot); err != nil {
+			syncLog.Error("R62-SNAP-ADVANCE: failed to persist snap pivot marker at %d: %v (in-process floor still applies; a restart falls back to the store tip)",
+				pivotHeight, err)
+			// Keep the ledger and stay discardable until the state is provenanced.
+			s.snapPendingPivotHeight = 0
+			s.snapPendingPivotRoot = types.Hash{}
+			return
+		}
+		syncLog.Info("R62-SNAP-ADVANCE: persisted snap pivot marker (height=%d root=%x)",
+			pivotHeight, pivotRoot[:8])
+		// SNAP-ORPHAN-FIX (F2): with the marker on disk the imported state is
+		// durably provenanced — forget the surgical-delete ledger WITHOUT
+		// deleting any key, so a later ClearSnapImport cannot remove it. The
+		// data phase that just completed starts a fresh ledger.
+		if s.stateDB != nil {
+			s.stateDB.PromoteSnapImport()
+		}
+	}
+	s.snapPendingPivotHeight = 0
+	s.snapPendingPivotRoot = types.Hash{}
 }
 
 // maxSnapDataBytes bounds the total storage/bytecode payload imported in one
 // snap session (audit 2026-12-15).
 const maxSnapDataBytes uint64 = 2 << 30
 
+// snapDataStallTimeout bounds how long the pinned snap server may go without
+// delivering accepted bytecode/storage progress before the data phase is
+// aborted (fail-closed to full sync). Variable so tests can override it.
+var snapDataStallTimeout = 60 * time.Second
+
+// armSnapDataWatchdogLocked (re)arms the bytecode/storage data-phase stall
+// watchdog. Caller must hold s.mu.
+func (s *Syncer) armSnapDataWatchdogLocked() {
+	if !s.snapDataPhase {
+		return
+	}
+	s.snapDataWatchdogGen++
+	gen := s.snapDataWatchdogGen
+	if s.snapDataWatchdog != nil {
+		s.snapDataWatchdog.Stop()
+	}
+	s.snapDataWatchdog = time.AfterFunc(snapDataStallTimeout, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.snapDataPhase && s.snapDataWatchdogGen == gen {
+			syncLog.Error("Snap sync: ABORTING — pinned server stalled the bytecode/storage data phase for %s", snapDataStallTimeout)
+			s.abortSnapSessionLocked("snap data phase stalled")
+		}
+	})
+}
+
+// stopSnapDataWatchdogLocked disarms the data-phase stall watchdog. Caller
+// must hold s.mu.
+func (s *Syncer) stopSnapDataWatchdogLocked() {
+	s.snapDataWatchdogGen++
+	if s.snapDataWatchdog != nil {
+		s.snapDataWatchdog.Stop()
+		s.snapDataWatchdog = nil
+	}
+}
+
 // abortSnapSession fails closed: discards imported snap data, closes the
 // session, and switches to full sync.
 func (s *Syncer) abortSnapSession(reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.abortSnapSessionLocked(reason)
+}
+
+// abortSnapSessionLocked is abortSnapSession with s.mu already held.
+func (s *Syncer) abortSnapSessionLocked(reason string) {
+	s.stopSnapDataWatchdogLocked()
 	if s.stateDB != nil {
 		if err := s.stateDB.ClearSnapImport(); err != nil {
 			syncLog.Error("Snap sync: failed to clear imported state: %v", err)
@@ -5546,6 +5639,8 @@ func (s *Syncer) abortSnapSession(reason string) {
 	s.snapStoragePages = nil
 	s.snapServerChosen = false
 	s.snapServerPeer = ""
+	s.snapPendingPivotHeight = 0
+	s.snapPendingPivotRoot = types.Hash{}
 	s.SetFullSyncMode(true)
 }
 
@@ -5599,6 +5694,9 @@ func (s *Syncer) HandleSnapBytecodeResponse(from p2p.PeerID, resp *p2p.SnapBytec
 		s.mu.Lock()
 		delete(s.snapCodeWanted, entry.Hash)
 		s.maybeFinishSnapDataPhaseLocked()
+		if s.snapDataPhase {
+			s.armSnapDataWatchdogLocked()
+		}
 		s.mu.Unlock()
 	}
 }
@@ -5704,6 +5802,9 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.snapStoragePending = make(map[types.Address][]p2p.SnapStorageEntry)
 	}
 	s.snapStoragePending[addr] = append(s.snapStoragePending[addr], resp.Entries...)
+	if len(resp.Entries) > 0 {
+		s.armSnapDataWatchdogLocked()
+	}
 	s.mu.Unlock()
 
 	// FIX (2026-08-15): a Truncated storage response
@@ -5728,6 +5829,8 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 		s.snapDataPhase = false
 		s.snapServerChosen = false
 		s.snapServerPeer = ""
+		s.snapPendingPivotHeight = 0
+		s.snapPendingPivotRoot = types.Hash{}
 		s.SetFullSyncMode(true)
 		s.mu.Unlock()
 		return
@@ -5780,6 +5883,8 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 			s.snapDataPhase = false
 			s.snapServerChosen = false
 			s.snapServerPeer = ""
+			s.snapPendingPivotHeight = 0
+			s.snapPendingPivotRoot = types.Hash{}
 			s.SetFullSyncMode(true)
 			s.mu.Unlock()
 			return
@@ -5790,6 +5895,9 @@ func (s *Syncer) HandleSnapStorageResponse(from p2p.PeerID, resp *p2p.SnapStorag
 	s.mu.Lock()
 	delete(s.snapStorageWanted, addr)
 	s.maybeFinishSnapDataPhaseLocked()
+	if s.snapDataPhase {
+		s.armSnapDataWatchdogLocked()
+	}
 	s.mu.Unlock()
 }
 

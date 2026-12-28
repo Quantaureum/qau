@@ -37,13 +37,13 @@ func TestR9_HeaderFinalityAdoptionDisabledWhenActive(t *testing.T) {
 		t.Fatalf("QPOS finality mutated by header claim: just=%d fin=%d", q.GetJustifiedEpoch(), q.GetFinalizedEpoch())
 	}
 
-	// Below activation, legacy adoption still works.
+	// Unset activation (0) is fail-closed: header finality is still never adopted.
 	SetFinalityHeaderEvidenceActivation(0)
 	q2, _ := consensus.NewQPOS(vs)
-	if !n.adoptHeaderFinality(q2, h, types.Hash{0x01}) {
-		t.Fatal("pre-activation legacy adoption should succeed")
+	if n.adoptHeaderFinality(q2, h, types.Hash{0x01}) {
+		t.Fatal("unset activation must not adopt unverified header finality")
 	}
-	if q2.GetJustifiedEpoch() != 9 || q2.GetFinalizedEpoch() != 8 {
-		t.Fatalf("legacy adoption mismatch: just=%d fin=%d", q2.GetJustifiedEpoch(), q2.GetFinalizedEpoch())
+	if q2.GetJustifiedEpoch() != 0 || q2.GetFinalizedEpoch() != 0 {
+		t.Fatalf("QPOS finality mutated by header claim: just=%d fin=%d", q2.GetJustifiedEpoch(), q2.GetFinalizedEpoch())
 	}
 }

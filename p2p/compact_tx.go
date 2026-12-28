@@ -28,6 +28,18 @@ import (
 // 3. Node A responds with full tx data
 // 4. Node B adds to txpool and re-broadcasts hash to its peers
 
+// run-11 FIX: hard cap on the encoded TxHashResponse built for a single
+// request, independent of the 1000-hash decode limit.
+const maxTxHashResponseBytes = 1 << 20
+
+// run-12 FIX: bound the total bytes retained in txLookup and the size of a
+// single retained entry. Without a byte budget an attacker could fill the
+// entry-count cap with 1MB unvalidated responses (~50GB resident).
+const (
+	maxTxLookupBytes      = 64 << 20
+	maxTxLookupEntryBytes = 1 << 20
+)
+
 // TxHashAnnounce is a batch of transaction hashes announced to peers.
 type TxHashAnnounce struct {
 	Hashes [][]byte // 32-byte hashes
@@ -186,9 +198,10 @@ type CompactTxManager struct {
 
 	// txLookup maps tx hash → tx data, for responding to hash requests.
 	// Populated when a tx is added to the local txpool.
-	mu        sync.RWMutex
-	txLookup  map[string][]byte // hash hex → tx data
-	maxLookup int
+	mu            sync.RWMutex
+	txLookup      map[string][]byte // hash hex → tx data
+	txLookupBytes int
+	maxLookup     int
 
 	// pendingHashes tracks hashes we've announced but haven't yet received
 	// full tx data for. Used to detect which hashes need to be requested.
@@ -224,12 +237,28 @@ func (m *CompactTxManager) StoreTx(txHash []byte, txData []byte) {
 	if m == nil {
 		return
 	}
+	// run-12 FIX: reject entries larger than the maximum legitimate tx size.
+	if len(txData) > maxTxLookupEntryBytes {
+		return
+	}
 	key := string(txHash)
 	m.mu.Lock()
-	// Evict oldest entries if at capacity (simple LRU-ish: just delete random)
-	if len(m.txLookup) >= m.maxLookup {
-		for k := range m.txLookup {
+	if old, exists := m.txLookup[key]; exists {
+		m.txLookupBytes -= len(old)
+		delete(m.txLookup, key)
+	}
+	// run-12 FIX: evict entries until both the entry-count cap and the
+	// retained-byte budget can accommodate the new entry.
+	for (m.maxLookup > 0 && len(m.txLookup) >= m.maxLookup) ||
+		m.txLookupBytes+len(txData) > maxTxLookupBytes {
+		evicted := false
+		for k, v := range m.txLookup {
 			delete(m.txLookup, k)
+			m.txLookupBytes -= len(v)
+			evicted = true
+			break
+		}
+		if !evicted {
 			break
 		}
 	}
@@ -237,6 +266,7 @@ func (m *CompactTxManager) StoreTx(txHash []byte, txData []byte) {
 	dataCopy := make([]byte, len(txData))
 	copy(dataCopy, txData)
 	m.txLookup[key] = dataCopy
+	m.txLookupBytes += len(dataCopy)
 	m.mu.Unlock()
 }
 
@@ -359,11 +389,17 @@ func (m *CompactTxManager) HandleTxHashRequest(req *TxHashRequest) *TxHashRespon
 	}
 
 	var txs [][]byte
+	totalBytes := 4
 	for _, hash := range req.Hashes {
 		txData := m.GetTx(hash)
-		if txData != nil {
-			txs = append(txs, txData)
+		if txData == nil {
+			continue
 		}
+		if totalBytes+4+len(txData) > maxTxHashResponseBytes {
+			break
+		}
+		totalBytes += 4 + len(txData)
+		txs = append(txs, txData)
 	}
 	if len(txs) == 0 {
 		return nil
@@ -440,6 +476,12 @@ func (m *CompactTxManager) HandleTxHashResponse(resp *TxHashResponse) [][]byte {
 		if !requested {
 			// R33 P2P-09: Drop unsolicited tx. Don't store in lookup, don't
 			// return to caller for txpool insertion.
+			continue
+		}
+
+		// run-12 FIX: drop responses that exceed the maximum legitimate tx
+		// size before retaining them in txLookup or forwarding to the txpool.
+		if len(txData) > maxTxLookupEntryBytes {
 			continue
 		}
 

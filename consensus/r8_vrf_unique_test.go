@@ -15,7 +15,7 @@ import (
 
 func TestR8_VRFUniqueOutputFromActivationEpoch(t *testing.T) {
 	old := VRFUniqueOutputActivation()
-	SetVRFUniqueOutputActivation(0)
+	SetVRFUniqueOutputActivation(10)
 	t.Cleanup(func() { SetVRFUniqueOutputActivation(old) })
 
 	kp, err := crypto.GenerateKeyPair()
@@ -74,7 +74,7 @@ func TestR8_VRFUniqueOutputFromActivationEpoch(t *testing.T) {
 	}
 }
 
-func TestR8_VRFWrapperStaysLegacyByDefault(t *testing.T) {
+func TestR8_VRFWrapperFailClosedByDefault(t *testing.T) {
 	old := VRFUniqueOutputActivation()
 	SetVRFUniqueOutputActivation(0)
 	t.Cleanup(func() { SetVRFUniqueOutputActivation(old) })
@@ -88,9 +88,9 @@ func TestR8_VRFWrapperStaysLegacyByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := computeVRFOutputFromProof(proof.Proof, kp.Public.Bytes())
+	want := computeVRFOutputUniqueV2(kp.Public.Bytes(), seed)
 	if !bytes.Equal(out.Value[:], want[:]) {
-		t.Fatal("default GenerateVRF must keep legacy output")
+		t.Fatal("default GenerateVRF must use unique v2 output (fail-closed)")
 	}
 	if err := VerifyVRF(kp.Public, seed, proof, out); err != nil {
 		t.Fatalf("default VerifyVRF failed: %v", err)

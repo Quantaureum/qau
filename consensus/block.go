@@ -157,6 +157,7 @@ var (
 	ErrInvalidAttestation   = errors.New("invalid attestation")
 	ErrDuplicateAttestation = errors.New("duplicate attestation")
 	ErrNotInCommittee       = errors.New("validator not in committee for this slot")
+	ErrCommitteeSeedCold    = errors.New("committee seed unavailable (cold start): epoch-2 VRF accumulator missing")
 	// R95-ATTEST-LOGLEVEL (2026-08-30): returned (wrapped) by
 	// ReviewChamber.ProcessReviewAttestation when ThreeChambersCoordinator
 	// .CanAttest refuses the attester. The overwhelmingly common cause is
@@ -706,6 +707,12 @@ type Attestation struct {
 	Target          AttestationCheckpoint // Current epoch checkpoint
 	ValidatorIndex  int                   // Index of attesting validator
 	Signature       []byte                // Dilithium3 signature
+	// SigningIndex is the validator index the signature was computed over when
+	// the census translates positions into the canonical reward domain
+	// (R29). HasSigningIndex gates its use so legacy attestations keep their
+	// zero value semantics.
+	SigningIndex    int
+	HasSigningIndex bool
 	// F1-6 MEDIUM FIX: KeyVersion binds the attestation to a specific validator key.
 	// After key rotation, attestations signed with old keys can be rejected by including
 	// the key version in the signed data. Without this, an attacker with a compromised

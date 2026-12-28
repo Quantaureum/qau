@@ -236,11 +236,12 @@ func (p *PeerConnPool) Get(ctx context.Context) (net.Conn, error) {
 					p.cond.Signal()
 					break
 				}
-				p.cond.Wait()
-				if waiterCtx.Err() != nil {
-					p.cond.Signal()
+				// Break once a slot or idle connection is available so the
+				// main goroutine retries Get.
+				if p.idle.Len() > 0 || int(atomic.LoadInt32(&p.numOpen)) < p.config.MaxConnsPerPeer {
 					break
 				}
+				p.cond.Wait()
 			}
 			p.mu.Unlock()
 			select {
@@ -323,12 +324,12 @@ func (p *PeerConnPool) Put(pc *PooledConn) {
 	if p.idle.Len() >= p.config.MaxIdleConns {
 		closeConnLog(pc.conn, "pc.conn.Close")
 		atomic.AddInt32(&p.numOpen, -1)
-		p.cond.Signal()
+		p.cond.Broadcast()
 		return
 	}
 
 	p.idle.PushBack(pc)
-	p.cond.Signal()
+	p.cond.Broadcast()
 }
 
 // dial creates a new connection to the peer.

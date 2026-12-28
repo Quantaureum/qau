@@ -5,7 +5,15 @@ import (
 	"github.com/quantaureum/qau/types"
 )
 
+// committeeCacheStoreHook, when non-nil, is invoked in the lock gap between
+// the committee computation and the write-locked cache store. Test-only.
+var committeeCacheStoreHook func()
+
 func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
+	return q.getCommitteeForSlot(slot, true)
+}
+
+func (q *QPOS) getCommitteeForSlot(slot uint64, retry bool) ([]*Validator, error) {
 	// R37-P3-25 FIX (2026-07-31): Capture q.validators under read lock to
 	// prevent TOCTOU race with updateValidatorSet. Previously the first
 	// access was unlocked, so a concurrent validator set update could swap
@@ -42,8 +50,38 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 	slotInEpoch := slot % SlotsPerEpoch
 
 	q.mu.Lock()
+	// Freshness re-validation under the write lock: a concurrent
+	// AddStakingValidator / RemoveStakingValidator mutates the set in place
+	// (pointer unchanged, ValidatorCount changed) and clears the caches, and
+	// updateValidatorSet swaps the set — any of these can land between our
+	// RLock snapshot above and this Lock. Recomputing with the stale n and
+	// storing unconditionally would re-pollute shuffleCache with a
+	// permutation of the old length for the rest of the epoch. Re-derive the
+	// snapshot here so the shuffle below is always computed for (and cached
+	// against) the live set.
+	if cur := q.validators; cur == nil {
+		q.mu.Unlock()
+		return nil, ErrNotInCommittee
+	} else if cur != vs || cur.ValidatorCount() != n {
+		vs = cur
+		n = cur.ValidatorCount()
+		if n == 0 {
+			q.mu.Unlock()
+			return nil, ErrNotInCommittee
+		}
+		// AUDIT run-08: The refreshed snapshot must re-apply the full-set
+		// shortcut. If the set shrank to n <= SlotsPerEpoch between the RLock
+		// snapshot and this lock, falling through to the sampled committee
+		// would return (and cache) a 3-member committee instead of the full
+		// set.
+		if n <= int(SlotsPerEpoch) {
+			result := vs.Validators()
+			q.mu.Unlock()
+			return result, nil
+		}
+	}
 	shuffled := q.shuffleCache[epoch]
-	if shuffled == nil {
+	if shuffled == nil || len(shuffled) != n {
 		var coldStart bool
 		shuffled, coldStart = q.computeDeterministicShuffleForEpoch(epoch, n)
 		q.shuffleCache[epoch] = shuffled
@@ -60,6 +98,9 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 	// R103-COMMITTEE-PARTITION: capture the cutover while we hold the lock
 	// (the partition branch below runs lock-free on the copied shuffle).
 	partitionCutover := q.weightedProposerCutover
+	// AUDIT (run-17): capture the shuffle seed used for this committee so the
+	// cache store below can reject a committee derived from a stale seed.
+	seedUsed, _ := q.epochSeedLocked(epoch)
 	q.mu.Unlock()
 
 	if len(shuffledCopy) == 0 {
@@ -95,6 +136,9 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 		return result, nil
 	}
 
+	if committeeCacheStoreHook != nil {
+		committeeCacheStoreHook()
+	}
 	q.mu.Lock()
 	// R38-P1-10 FIX (2026-08-01): Guard with pointer-equality check so we
 	// don't cache a committee computed for a validator set that has since
@@ -104,11 +148,22 @@ func (q *QPOS) GetCommitteeForSlot(slot uint64) ([]*Validator, error) {
 	// cache after the swap, causing GetCommitteeForSlot to return stale
 	// membership on subsequent calls until the slot is evicted by TTL.
 	// Mirrors the pointer-equality guard in qpos_proposer.go:225-237.
-	if q.validators == vs {
+	// Freshness fix: pointer equality alone cannot see an in-place
+	// AddStakingValidator append (same pointer, changed count) whose cache
+	// clear landed between the write-lock block above and here, so also
+	// require the count to match the snapshot the committee was computed
+	// from.
+	liveSeed, _ := q.epochSeedLocked(epoch)
+	cachedOK := false
+	if cur := q.validators; cur == vs && cur.ValidatorCount() == n && liveSeed == seedUsed {
 		q.committeeCache[slot] = committee
 		q.evictStaleCommitteeCacheLocked()
+		cachedOK = true
 	}
 	q.mu.Unlock()
+	if !cachedOK && retry {
+		return q.getCommitteeForSlot(slot, false)
+	}
 
 	result := make([]*Validator, len(committee))
 	copy(result, committee)
@@ -259,6 +314,57 @@ func (q *QPOS) IsInCommittee(slot uint64, validatorAddr types.Address) bool {
 	return false
 }
 
+// committeeSeedColdLocked reports whether the committee for epoch is derived
+// from the cold-start fallback seed because the epoch-2 VRF accumulator is
+// not known yet, with a validator set large enough to use shuffled per-slot
+// committees. Caller must hold q.mu.
+func (q *QPOS) committeeSeedColdLocked(epoch uint64) bool {
+	if epoch < 2 || q.validators == nil || q.validators.ValidatorCount() <= int(SlotsPerEpoch) {
+		return false
+	}
+	src := epoch - 2
+	if q.epochVRFAccumulator[src] != (types.Hash{}) {
+		return false
+	}
+	return !q.ChainStartsAfterEpoch(src)
+}
+
+// purgeEpochCommitteeCacheLocked drops cached committees for every slot of
+// epoch. Caller must hold q.mu (write lock).
+func (q *QPOS) purgeEpochCommitteeCacheLocked(epoch uint64) {
+	start := EpochStartSlot(epoch)
+	end := start + SlotsPerEpoch
+	for slot := range q.committeeCache {
+		if slot >= start && slot < end {
+			delete(q.committeeCache, slot)
+		}
+	}
+}
+
+// purgeEpochAttestationsLocked drops stored attestations (and the slashing
+// detection index) for every slot of epoch so attestations admitted under a
+// superseded committee cannot count toward finality. Caller must hold q.mu
+// (write lock).
+func (q *QPOS) purgeEpochAttestationsLocked(epoch uint64) {
+	start := EpochStartSlot(epoch)
+	end := start + SlotsPerEpoch
+	for slot := range q.attestations {
+		if slot >= start && slot < end {
+			delete(q.attestations, slot)
+		}
+	}
+	for idx, slots := range q.validatorAttestations {
+		for slot := range slots {
+			if slot >= start && slot < end {
+				delete(slots, slot)
+			}
+		}
+		if len(slots) == 0 {
+			delete(q.validatorAttestations, idx)
+		}
+	}
+}
+
 func (q *QPOS) isInCommitteeLocked(slot uint64, validatorAddr types.Address) bool {
 	n := q.validators.ValidatorCount()
 
@@ -294,7 +400,7 @@ func (q *QPOS) getCommitteeForSlotLocked(slot uint64) ([]*Validator, error) {
 	slotInEpoch := slot % SlotsPerEpoch
 
 	shuffled := q.shuffleCache[epoch]
-	if shuffled == nil {
+	if shuffled == nil || len(shuffled) != n {
 		var coldStart bool
 		shuffled, coldStart = q.computeDeterministicShuffleForEpoch(epoch, n)
 		q.shuffleCache[epoch] = shuffled

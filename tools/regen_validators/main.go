@@ -129,7 +129,11 @@ func main() {
 		}
 
 		pubKeyHex := hex.EncodeToString(pubKeyBytes)
-		addr := types.AddressFromPublicKey(pubKeyBytes)
+		addr, err := types.AddressFromPublicKeyE(pubKeyBytes)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: invalid public key: %v\n", err)
+			os.Exit(1)
+		}
 
 		// SECURITY FIX (audit 2026-06-26, P0-04): Encrypt private key with
 		// AES-256-GCM + scrypt(N=2^18) before writing to disk. Never write

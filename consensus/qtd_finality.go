@@ -2464,7 +2464,7 @@ func (qfs *QTDFinalityState) GetPendingSeal(slot uint64) *PendingSeal {
 		Slot:          p.Slot,
 		BlockHash:     p.BlockHash,
 		ApprovedAt:    p.ApprovedAt,
-		PartialSigs:   p.PartialSigs, // read-only; map values are not mutated after creation
+		PartialSigs:   copyPartialSigs(p.PartialSigs),
 		RequiredCount: p.RequiredCount,
 		Completed:     p.Completed,
 		// R39-P0-01: the domain-separation tuple travels with the snapshot.
@@ -2478,6 +2478,25 @@ func (qfs *QTDFinalityState) GetPendingSeal(slot uint64) *PendingSeal {
 		RequiredWeight: copyBigInt(p.RequiredWeight),
 		MemberStakes:   copyStakeMap(p.MemberStakes),
 	}
+}
+
+// copyPartialSigs deep-copies a partial-signature map so callers reading a
+// snapshot cannot race with SubmitPartialSeal writers on the live map.
+func copyPartialSigs(sigs map[int][]byte) map[int][]byte {
+	if sigs == nil {
+		return nil
+	}
+	out := make(map[int][]byte, len(sigs))
+	for idx, sig := range sigs {
+		if sig == nil {
+			out[idx] = nil
+			continue
+		}
+		cp := make([]byte, len(sig))
+		copy(cp, sig)
+		out[idx] = cp
+	}
+	return out
 }
 
 // copyBigInt returns an independent copy of value, or nil.

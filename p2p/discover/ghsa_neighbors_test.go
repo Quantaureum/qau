@@ -17,7 +17,7 @@ func TestGHSA_NeighborsCannotRepointExistingEndpoint(t *testing.T) {
 
 	honestID := enode.ID{0x11, 0x22}
 	honest := enode.NewNode(honestID, net.IPv4(198, 51, 100, 8), 30303, 30303)
-	if err := table.AddEndpointVerifiedNode(honest); err != nil {
+	if err := table.AddTrustedNode(honest); err != nil {
 		t.Fatalf("seed honest node: %v", err)
 	}
 

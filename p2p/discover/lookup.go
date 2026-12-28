@@ -111,11 +111,17 @@ func (it *lookup) addNodes(nodes []*enode.Node) {
 
 	it.replyBuffer = it.replyBuffer[:0]
 	for _, n := range nodes {
-		if n != nil && !it.seen[n.ID()] {
-			it.seen[n.ID()] = true
-			it.result.push(n, bucketSize)
-			it.replyBuffer = append(it.replyBuffer, n)
+		if n == nil || it.seen[n.ID()] {
+			continue
 		}
+		// Reject entries that are not valid FINDNODE targets (zero ID,
+		// unroutable IP, forged ENR) before scheduling probes against them.
+		if err := ValidateNodeID(n); err != nil {
+			continue
+		}
+		it.seen[n.ID()] = true
+		it.result.push(n, bucketSize)
+		it.replyBuffer = append(it.replyBuffer, n)
 	}
 }
 
@@ -166,23 +172,19 @@ func (it *lookup) query(n *enode.Node, reply chan<- []*enode.Node) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(os.Stderr, "discover lookup.query panic recovered (node=%s): %v\n", n.ID().String(), r)
-			// Best-effort: send nil so the iterator advances. Use
-			// non-blocking send with ctx fallback to avoid blocking
-			// the recovering goroutine if reply is full.
-			select {
-			case reply <- nil:
-			case <-it.ctx.Done():
-			}
+			// run-12 FIX: always deliver one reply so shutdown cannot block
+			// waiting for a query that exited via the ctx.Done arm.
+			reply <- nil
 		}
 	}()
 	r, err := it.queryFunc(n)
 	if err != nil && !errors.Is(err, errLookupClosed) {
 		it.tab.trackFailedQuery(n.ID())
 	}
-	select {
-	case reply <- r:
-	case <-it.ctx.Done():
-	}
+	// run-12 FIX: deliver unconditionally. shutdown holds it.mu and drains
+	// one reply per outstanding query; racing ctx.Done here could skip the
+	// send and deadlock shutdown forever.
+	reply <- r
 }
 
 type nodesByDistance struct {

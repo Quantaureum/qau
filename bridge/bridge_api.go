@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -113,6 +115,13 @@ type BridgeAPI struct {
 	// sit behind Caddy / another trusted reverse proxy that overwrites
 	// XFF). Protected by mu (RWMutex) for concurrent reads/writes.
 	TrustProxy bool
+	// TrustedProxies is the preferred allowlist of reverse-proxy IPs or
+	// CIDRs. When non-empty, X-Forwarded-For is honored only if the direct
+	// peer matches this list, and the chain is walked right-to-left (the
+	// same model as the RPC server). An empty list with TrustProxy=true is
+	// the legacy mode: XFF is honored from any peer and the rightmost valid
+	// entry is used (never the client-controlled leftmost entry).
+	TrustedProxies []string
 	// R43-BRIDGE-XFF-01 FIX (2026-08-03): throttled once-per-IP-per-second
 	// warning gate for "X-Forwarded-For seen but TrustProxy is false",
 	// so operators get a hint to enable TrustProxy if behind a reverse
@@ -185,6 +194,71 @@ func (api *BridgeAPI) SetTrustProxy(enabled bool) {
 	api.TrustProxy = enabled
 }
 
+// SetTrustedProxies installs the reverse-proxy allowlist (IPs or CIDRs).
+// Passing a non-empty list enables right-to-left X-Forwarded-For resolution
+// only for connections whose direct peer is listed; unsafe catch-all entries
+// ("0.0.0.0/0", "::/0") are ignored fail-closed.
+func (api *BridgeAPI) SetTrustedProxies(proxies []string) {
+	safe := make([]string, 0, len(proxies))
+	for _, entry := range proxies {
+		entry = strings.TrimSpace(entry)
+		if entry == "" || !isSafeBridgeProxyEntry(entry) {
+			continue
+		}
+		safe = append(safe, entry)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	api.TrustedProxies = safe
+	if len(safe) > 0 {
+		api.TrustProxy = true
+	}
+}
+
+// isSafeBridgeProxyEntry rejects catch-all trusted-proxy entries that would
+// let any client spoof X-Forwarded-For.
+func isSafeBridgeProxyEntry(entry string) bool {
+	if strings.Contains(entry, "/") {
+		ip, network, err := net.ParseCIDR(entry)
+		if err != nil || ip == nil || network == nil {
+			return false
+		}
+		ones, bits := network.Mask.Size()
+		return ones > 0 && bits > 0
+	}
+	return net.ParseIP(entry) != nil
+}
+
+func isTrustedBridgeProxy(ipStr string, proxies []string) bool {
+	ip := net.ParseIP(ipStr)
+	for _, proxy := range proxies {
+		if strings.Contains(proxy, "/") {
+			_, network, err := net.ParseCIDR(proxy)
+			if err == nil && ip != nil && network.Contains(ip) {
+				return true
+			}
+			continue
+		}
+		if proxy == ipStr {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardedForEntries parses every X-Forwarded-For header line left-to-right.
+func forwardedForEntries(h http.Header) []string {
+	var entries []string
+	for _, line := range h.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(line, ",") {
+			if entry := strings.TrimSpace(part); entry != "" && net.ParseIP(entry) != nil {
+				entries = append(entries, entry)
+			}
+		}
+	}
+	return entries
+}
+
 // R43-BRIDGE-XFF-01 FIX (2026-08-03): clientIP is now a method on
 // BridgeAPI instead of a free function. It honors X-Forwarded-For ONLY
 // when api.TrustProxy is true (operator-opt-in via SetTrustProxy). In
@@ -202,25 +276,45 @@ func (api *BridgeAPI) clientIP(r *http.Request) string {
 	xff := r.Header.Get("X-Forwarded-For")
 	api.mu.RLock()
 	trustProxy := api.TrustProxy
+	proxies := append([]string(nil), api.TrustedProxies...)
 	api.mu.RUnlock()
-	if trustProxy && xff != "" {
-		// Use the first (leftmost) entry, which is the original client.
-		for i := 0; i < len(xff); i++ {
-			if xff[i] == ',' {
-				return xff[:i]
-			}
+
+	remoteAddr := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		remoteAddr = host
+	} else {
+		remoteAddr = stripPort(remoteAddr)
+	}
+
+	if len(proxies) == 0 && !trustProxy {
+		if xff != "" {
+			api.warnXFFIgnored(remoteAddr)
 		}
-		return xff
+		return remoteAddr
 	}
-	if !trustProxy && xff != "" {
-		// Direct-exposure deployment with an XFF header present: warn
-		// the operator once per peer IP per second so they can enable
-		// TrustProxy if they are actually behind a reverse proxy.
-		peer := stripPort(r.RemoteAddr)
-		api.warnXFFIgnored(peer)
+	// With an allowlist, only a direct connection from a listed proxy may
+	// supply forwarding headers. Without an allowlist (legacy TrustProxy),
+	// all peers are treated as proxies but the chain is still parsed from
+	// the right so a client cannot choose its own identity by prepending
+	// entries.
+	if len(proxies) > 0 && !isTrustedBridgeProxy(remoteAddr, proxies) {
+		if xff != "" {
+			api.warnXFFIgnored(remoteAddr)
+		}
+		return remoteAddr
 	}
-	// Strip the port from RemoteAddr (host:port).
-	return stripPort(r.RemoteAddr)
+	entries := forwardedForEntries(r.Header)
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if len(proxies) > 0 && isTrustedBridgeProxy(entry, proxies) {
+			continue
+		}
+		return entry
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xri) != nil {
+		return xri
+	}
+	return remoteAddr
 }
 
 // warnXFFIgnored emits a throttled slog.Warn for a peer IP that sent an

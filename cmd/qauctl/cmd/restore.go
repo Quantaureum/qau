@@ -77,7 +77,24 @@ const (
 // restorePathIsKeystore reports whether a cleaned archive path (already
 // normalized and slash-separated) lives under the keystore directory.
 func restorePathIsKeystore(cleanSlash string) bool {
-	return cleanSlash == "keystore" || strings.HasPrefix(cleanSlash, "keystore/")
+	lower := strings.ToLower(cleanSlash)
+	return lower == "keystore" || strings.HasPrefix(lower, "keystore/")
+}
+
+// restorePathAliasFree rejects archive entry paths that rely on platform path
+// aliasing: Win32 trims trailing spaces/dots from each component and resolves
+// names case-insensitively, so lexical Clean/prefix checks cannot confine such
+// entries. Any component with a trailing space/dot is refused outright.
+func restorePathAliasFree(cleanName string) bool {
+	for _, part := range strings.FieldsFunc(cleanName, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if strings.TrimRight(part, " .") != part {
+			return false
+		}
+	}
+	return true
 }
 
 // ensureRestorePathSafe rejects a restore target when any existing component
@@ -187,6 +204,9 @@ func restoreBackup(backupPath string, force, skipKeystore bool) error {
 		cleanName := filepath.Clean(header.Name)
 		if cleanName == "." || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) || strings.HasPrefix(cleanName, string(filepath.Separator)) || filepath.IsAbs(cleanName) {
 			return fmt.Errorf("illegal tar entry path (traversal attempt): %s", header.Name)
+		}
+		if !restorePathAliasFree(cleanName) {
+			return fmt.Errorf("illegal tar entry path (platform path alias): %s", header.Name)
 		}
 		cleanSlash := filepath.ToSlash(cleanName)
 		if skipKeystore && restorePathIsKeystore(cleanSlash) {

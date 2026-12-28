@@ -63,14 +63,20 @@ const (
 	// 100 concurrent goroutines × 5s timeout = at most 100 goroutines blocked
 	// at any time, which is negligible memory (~100KB of stack).
 	maxConcurrentVerificationPINGs = 100
-)
 
-// P2-HANDLEPING-AUTH FIX (R29, 2026-07-26): verificationSem is a semaphore
-// that limits the number of concurrent verification PING goroutines. This
-// prevents goroutine exhaustion when an attacker floods us with PINGs from
-// many spoofed IPs. The semaphore is package-level (not per-transport) because
-// the goroutine cost is process-wide, not per-transport.
-var verificationSem = make(chan struct{}, maxConcurrentVerificationPINGs)
+	// maxConcurrentVerificationPINGsPerIP bounds how many verification PINGs
+	// a single source IP may hold in flight at once, so one (or a few) cheap
+	// PING sources cannot fill the global semaphore and starve honest peers'
+	// endpoint verification.
+	maxConcurrentVerificationPINGsPerIP = 4
+
+	// verificationSlotTTL is the maximum lifetime of an in-flight
+	// verification slot regardless of whether the pending request has been
+	// swept yet. A spoofed source never answers the verification PING, so
+	// without an independent expiry the slot would stay pinned until the
+	// 30s pending-cleanup ticker runs.
+	verificationSlotTTL = udpRespTimeout + time.Second
+)
 
 var (
 	errUDPClosed       = errors.New("UDP transport closed")
@@ -127,6 +133,10 @@ type UDPTransport struct {
 	// SECURITY (audit P2-06): IP rate limiter for FINDNODE to prevent
 	// reflection amplification attacks (16.5x amplification factor).
 	findNodeRateLimiter map[string]*ipRateEntry
+	// findNodeLimiterSwept throttles expired-entry sweeps so a unique-IP
+	// flood cannot force an O(n) scan under rateLimiterMu on every insert.
+	// Guarded by rateLimiterMu.
+	findNodeLimiterSwept time.Time
 
 	// SECURITY (audit P2P-08): PING rate limiter to prevent PING reflection
 	// abuse (unlimited PONG responses to spoofed/source-flooded PINGs).
@@ -158,6 +168,23 @@ type UDPTransport struct {
 
 	rateLimiterMu sync.Mutex
 
+	// verificationInFlight tracks, per source IP, how many verification PING
+	// goroutines are currently in flight. Guarded by rateLimiterMu.
+	verificationInFlight map[string]int
+
+	// verificationInFlightTotal is the process-wide count of in-flight
+	// verification PINGs, bounded by maxConcurrentVerificationPINGs so a
+	// many-source PING flood cannot fill the shared pending table.
+	// Guarded by rateLimiterMu.
+	verificationInFlightTotal int
+
+	// verificationInFlightAt records when each source IP last acquired a
+	// verification slot. Slots older than verificationSlotTTL are reclaimed
+	// by tryAcquireVerificationSlot so spoofed-source PINGs cannot pin the
+	// global pool while waiting for the coarse pending-cleanup ticker.
+	// Guarded by rateLimiterMu.
+	verificationInFlightAt map[string]time.Time
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -187,7 +214,8 @@ func NewUDPTransport(ctx context.Context, localNode *enode.Node, table *Table, a
 		ctx:       ctx,
 		cancel:    cancel,
 		// AUDIT N-19: dormant until the coordinated upgrade window activates it.
-		wireAuthOn: wireAuthActive(wireAuthActivation),
+		wireAuthOn:           wireAuthActive(wireAuthActivation),
+		verificationInFlight: make(map[string]int),
 	}
 
 	t.wg.Add(2)
@@ -372,7 +400,11 @@ func (t *UDPTransport) handlePing(from *net.UDPAddr, payload []byte) {
 	// active the PONG carries the address cookie that the peer echoes on its
 	// FINDNODE frames. When the gate is inactive this is skipped and the
 	// frame stays legacy-identical.
-	if t.wireAuthOn {
+	//
+	// Run-13/run-16: only attach the 44-byte cookie when the PING carries the
+	// standard 32-byte node-ID echo. Before, any 5-byte spoofed PING (type +
+	// reqID) elicited a 49-byte PONG (~10x UDP reflection amplification).
+	if t.wireAuthOn && len(payload) == 4+wireAuthPongEchoSize {
 		if cookie := t.issueWireAuthCookie(from); cookie != nil {
 			pongPacket = append(pongPacket, cookie.encode()...)
 		}
@@ -429,29 +461,18 @@ func (t *UDPTransport) handlePing(from *net.UDPAddr, payload []byte) {
 		var nodeID enode.ID
 		copy(nodeID[:], payload[4:36])
 		if !nodeID.IsEmpty() {
-			// Non-blocking semaphore acquire — if full, skip this verification.
-			select {
-			case verificationSem <- struct{}{}:
-				go func() {
-					defer func() { <-verificationSem }()
-					// Re-check ctx after acquiring the semaphore (the transport
-					// may have closed while we were waiting for the semaphore).
-					if t.ctx == nil || t.ctx.Err() != nil {
-						return
-					}
-					// Construct a minimal enode.Node for the Ping call.
-					// The node ID comes from the PING payload; the address
-					// comes from the UDP source.
-					node := enode.NewNode(nodeID, from.IP, from.Port, from.Port)
-					// Ping blocks until PONG or timeout. On success, handlePong
-					// marks the IP as verified. On failure/timeout, the peer
-					// remains unverified and their FINDNODE requests will be
-					// dropped — which is the correct fail-closed behavior.
-					_ = t.Ping(node)
-				}()
-			default:
-				// Semaphore full — too many concurrent verification PINGs.
-				// Skip this one; the peer can retry on their next PING.
+			ip := from.IP.String()
+			if t.tryAcquireVerificationSlot(ip) {
+				// Construct a minimal enode.Node for the verification PING.
+				// The node ID comes from the PING payload; the address comes
+				// from the UDP source.
+				node := enode.NewNode(nodeID, from.IP, from.Port, from.Port)
+				// Send the verification PING without blocking for the PONG.
+				// handlePong marks the IP verified on a matching PONG; the
+				// per-IP slot is released when the pending request completes
+				// or times out. No process-global semaphore is consulted, so
+				// a spoofed-source flood cannot starve honest peers.
+				t.sendVerificationPing(node, ip)
 			}
 		}
 	}
@@ -502,9 +523,16 @@ func (t *UDPTransport) handlePong(from *net.UDPAddr, payload []byte) {
 
 	// AUDIT N-19 (ported from node 8245a07): when wire authentication is
 	// active the echo may carry the address cookie, which is remembered for
-	// later FINDNODE frames. When the gate is inactive this returns the echo
-	// unchanged.
-	echo := t.capturePongCookie(from, payload[4:])
+	// later FINDNODE frames. Only a PONG that matches an outstanding request
+	// and comes from the address that request was sent to may populate the
+	// cache; unsolicited PONGs are trimmed but never cached, so an off-path
+	// attacker cannot poison or flush the cache with forged replies.
+	var echo []byte
+	if exists && req.expectedAddr != nil && sameUDPAddr(req.expectedAddr, from) {
+		echo = t.capturePongCookie(from, payload[4:])
+	} else {
+		echo = t.stripPongCookie(payload[4:])
+	}
 
 	// R32-P1-08 FIX (2026-07-28): Verify the PONG's RecipientID matches our
 	// local node ID before invoking any callback. The PONG echoes back the
@@ -639,11 +667,25 @@ func (t *UDPTransport) allowFindNode(ip string) bool {
 
 	entry, exists := t.findNodeRateLimiter[ip]
 	if !exists || now.After(entry.windowEnd) {
-		// Clean up expired entries to prevent unbounded map growth
-		if len(t.findNodeRateLimiter) > 1000 {
-			for k, v := range t.findNodeRateLimiter {
-				if now.After(v.windowEnd) {
+		// Hard-cap the map (run-15). The previous code only swept expired
+		// entries when len > 1000 and never enforced a size limit, rescanning
+		// the whole map under rateLimiterMu on every new source IP. Mirror
+		// allowPing's bounded policy and throttle full sweeps to one per
+		// rate window; between sweeps make room in O(1) by dropping one
+		// arbitrary entry.
+		if !exists && len(t.findNodeRateLimiter) >= rateLimiterMaxEntries {
+			if now.Sub(t.findNodeLimiterSwept) >= pingRateWindow {
+				for k, v := range t.findNodeRateLimiter {
+					if now.After(v.windowEnd) {
+						delete(t.findNodeRateLimiter, k)
+					}
+				}
+				t.findNodeLimiterSwept = now
+			}
+			for len(t.findNodeRateLimiter) >= rateLimiterMaxEntries {
+				for k := range t.findNodeRateLimiter {
 					delete(t.findNodeRateLimiter, k)
+					break
 				}
 			}
 		}
@@ -672,11 +714,19 @@ func (t *UDPTransport) allowPing(ip string) bool {
 
 	entry, exists := t.pingRateLimiter[ip]
 	if !exists || now.After(entry.windowEnd) {
-		// Clean up expired entries to prevent unbounded map growth
-		if len(t.pingRateLimiter) > rateLimiterMaxEntries {
+		// Enforce a hard entry cap: drop expired entries first, then evict
+		// arbitrary entries so spoofed unique source IPs cannot grow the map
+		// without bound within a single rate window.
+		if !exists && len(t.pingRateLimiter) >= rateLimiterMaxEntries {
 			for k, v := range t.pingRateLimiter {
 				if now.After(v.windowEnd) {
 					delete(t.pingRateLimiter, k)
+				}
+			}
+			for len(t.pingRateLimiter) >= rateLimiterMaxEntries {
+				for k := range t.pingRateLimiter {
+					delete(t.pingRateLimiter, k)
+					break
 				}
 			}
 		}
@@ -689,6 +739,116 @@ func (t *UDPTransport) allowPing(ip string) bool {
 	}
 	entry.count++
 	return true
+}
+
+// sendVerificationPing sends a single verification PING to node without
+// blocking for the PONG. The pending request callback releases the per-IP
+// in-flight slot when the PONG arrives or the request times out.
+func (t *UDPTransport) sendVerificationPing(node *enode.Node, ip string) {
+	if t.localNode == nil || t.ctx == nil || t.ctx.Err() != nil {
+		t.releaseVerificationSlot(ip)
+		return
+	}
+	reqID := t.nextReqID()
+
+	pingPayload := make([]byte, 4+32)
+	binary.BigEndian.PutUint32(pingPayload[:4], reqID)
+	copy(pingPayload[4:], t.localNode.ID().Bytes())
+
+	addr := &net.UDPAddr{IP: node.IP(), Port: node.UDP()}
+	packet := t.buildRequestFrame(1, pingPayload, addr)
+
+	// Verification requests are low priority: when the shared pending table is
+	// full they are dropped instead of evicting legitimate discovery requests.
+	if !t.tryRegisterPending(reqID, func(any, error) {
+		t.releaseVerificationSlot(ip)
+	}, addr, node) {
+		t.releaseVerificationSlot(ip)
+		return
+	}
+
+	if err := t.conn.SetWriteDeadline(time.Now().Add(udpWriteTimeout)); err != nil {
+		// Leave the pending entry in place so cleanupPending releases the
+		// per-IP slot when the request times out.
+		udpLog.Warn("verificationPing: SetWriteDeadline failed", map[string]any{
+			"addr": addr.String(), "err": err.Error(),
+		})
+		return
+	}
+	if _, err := t.conn.WriteToUDP(packet, addr); err != nil {
+		udpLog.Warn("verificationPing: WriteToUDP failed", map[string]any{
+			"addr": addr.String(), "err": err.Error(),
+		})
+	}
+}
+
+// tryAcquireVerificationSlot reserves one per-IP verification PING slot.
+// Returns false when the source IP already holds its in-flight budget.
+func (t *UDPTransport) tryAcquireVerificationSlot(ip string) bool {
+	t.rateLimiterMu.Lock()
+	defer t.rateLimiterMu.Unlock()
+
+	if t.verificationInFlight == nil {
+		t.verificationInFlight = make(map[string]int)
+	}
+	if t.verificationInFlightAt == nil {
+		t.verificationInFlightAt = make(map[string]time.Time)
+	}
+	t.pruneExpiredVerificationSlotsLocked(time.Now())
+	if t.verificationInFlight[ip] >= maxConcurrentVerificationPINGsPerIP {
+		return false
+	}
+	// Loopback is exempt (matching the inbound connection limiter): local
+	// test networks share loopback and must not starve each other.
+	if parsed := net.ParseIP(ip); parsed == nil || !parsed.IsLoopback() {
+		if t.verificationInFlightTotal >= maxConcurrentVerificationPINGs {
+			return false
+		}
+	}
+	t.verificationInFlight[ip]++
+	t.verificationInFlightTotal++
+	t.verificationInFlightAt[ip] = time.Now()
+	return true
+}
+
+// pruneExpiredVerificationSlotsLocked reclaims slots whose owner never
+// completed the PING/PONG exchange within verificationSlotTTL. Caller must
+// hold rateLimiterMu.
+func (t *UDPTransport) pruneExpiredVerificationSlotsLocked(now time.Time) {
+	for ip, at := range t.verificationInFlightAt {
+		if now.Sub(at) < verificationSlotTTL {
+			continue
+		}
+		if n := t.verificationInFlight[ip]; n > 0 {
+			if t.verificationInFlightTotal >= n {
+				t.verificationInFlightTotal -= n
+			} else {
+				t.verificationInFlightTotal = 0
+			}
+			delete(t.verificationInFlight, ip)
+		}
+		delete(t.verificationInFlightAt, ip)
+	}
+}
+
+// releaseVerificationSlot frees one per-IP verification PING slot.
+func (t *UDPTransport) releaseVerificationSlot(ip string) {
+	t.rateLimiterMu.Lock()
+	defer t.rateLimiterMu.Unlock()
+
+	n := t.verificationInFlight[ip]
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		delete(t.verificationInFlight, ip)
+		delete(t.verificationInFlightAt, ip)
+	} else {
+		t.verificationInFlight[ip] = n - 1
+	}
+	if t.verificationInFlightTotal > 0 {
+		t.verificationInFlightTotal--
+	}
 }
 
 // markVerified records that an IP has completed a PING/PONG exchange with us,
@@ -707,7 +867,32 @@ func (t *UDPTransport) markVerified(ip string) {
 	if t.verifiedPeers == nil {
 		t.verifiedPeers = make(map[string]time.Time)
 	}
-	t.verifiedPeers[ip] = time.Now()
+	now := time.Now()
+	if _, exists := t.verifiedPeers[ip]; !exists && len(t.verifiedPeers) >= rateLimiterMaxEntries {
+		cutoff := now.Add(-verifiedPeerTTL)
+		for k, v := range t.verifiedPeers {
+			if v.Before(cutoff) {
+				delete(t.verifiedPeers, k)
+			}
+		}
+		for len(t.verifiedPeers) >= rateLimiterMaxEntries {
+			var oldestKey string
+			var oldest time.Time
+			first := true
+			for k, v := range t.verifiedPeers {
+				if first || v.Before(oldest) {
+					oldestKey = k
+					oldest = v
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(t.verifiedPeers, oldestKey)
+		}
+	}
+	t.verifiedPeers[ip] = now
 }
 
 // isVerified checks if an IP has recently sent a PING (endpoint proof).
@@ -781,15 +966,35 @@ func (t *UDPTransport) handleNeighbors(from *net.UDPAddr, payload []byte) {
 	t.pendingMu.Unlock()
 
 	nodes := decodeUDPNeighbors(payload[4:])
-	if req.callback != nil {
-		safeCallback(req.callback, nodes, nil)
+
+	// SECURITY FIX H-4: Only process neighbors responses that correspond to a
+	// pending findNode request AND originate from the expected address.
+	if !exists {
+		return
+	}
+	if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
+		// Response from unexpected address — reject to prevent injection.
+		return
 	}
 
-	// SECURITY FIX H-4: Only add nodes from neighbors responses that
-	// correspond to a pending findNode request AND originate from the expected
-	// address.
-	if t.table != nil {
+	// R32-P1-07 FIX (2026-07-28): Pre-filter each node with ValidateNodeID
+	// (ENR signature when present, zero-ID, IP routability) before the lookup
+	// callback consumes it or it enters the routing table.
+	valid := make([]*enode.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if err := ValidateNodeID(n); err != nil {
+			udpLog.Debug("handleNeighbors: dropping invalid node from NEIGHBORS response",
+				map[string]any{"err": err.Error()})
+			continue
+		}
+		valid = append(valid, n)
+	}
 
+	if req.callback != nil {
+		safeCallback(req.callback, valid, nil)
+	}
+
+	if t.table != nil {
 		// R32-P1-07 FIX (2026-07-28): Defense against Eclipse attacks via
 		// malicious NEIGHBORS responses. Two layers of validation:
 		//
@@ -813,16 +1018,9 @@ func (t *UDPTransport) handleNeighbors(from *net.UDPAddr, payload []byte) {
 		//    multi-subnet diversity. The cap of 4 matches Ethereum's
 		//    discv4 implementation heuristic.
 		const maxNeighborsPerSubnet = 4
-		subnetCounts := make(map[string]int, len(nodes))
+		subnetCounts := make(map[string]int, len(valid))
 		added := 0
-		for _, n := range nodes {
-			// Layer 1: ENR signature + IP routability pre-validation.
-			if err := ValidateNodeID(n); err != nil {
-				udpLog.Debug("handleNeighbors: dropping invalid node from NEIGHBORS response",
-					map[string]any{"err": err.Error()})
-				continue
-			}
-
+		for _, n := range valid {
 			// Layer 2: per-/24-subnet diversity cap.
 			if n.IP() != nil {
 				subnet := ipToSubnet(n.IP().String())
@@ -986,11 +1184,27 @@ func (t *UDPTransport) nextReqID() uint32 {
 }
 
 func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node) {
+	t.registerPendingEvicting(reqID, callback, addr, node, true)
+}
+
+// tryRegisterPending registers a pending request only when the table has
+// room. It is used for unauthenticated verification requests so a flood of
+// them can never evict legitimate discovery requests. Returns false if the
+// table was full and nothing was registered.
+func (t *UDPTransport) tryRegisterPending(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node) bool {
+	return t.registerPendingEvicting(reqID, callback, addr, node, false)
+}
+
+func (t *UDPTransport) registerPendingEvicting(reqID uint32, callback func(any, error), addr *net.UDPAddr, node *enode.Node, evictIfFull bool) bool {
 	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
 
 	// CRITICAL: Enforce pending limit to prevent DoS via pending map exhaustion
 	const maxPending = 1000
+	if len(t.pending) >= maxPending && !evictIfFull {
+		t.pendingMu.Unlock()
+		return false
+	}
+	var evicted func(any, error)
 	if len(t.pending) >= maxPending {
 		// Evict oldest entry
 		var oldestID uint32
@@ -1001,7 +1215,10 @@ func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), 
 				oldestDeadline = req.deadline
 			}
 		}
-		delete(t.pending, oldestID)
+		if old, ok := t.pending[oldestID]; ok {
+			evicted = old.callback
+			delete(t.pending, oldestID)
+		}
 	}
 
 	t.pending[reqID] = &pendingRequest{
@@ -1010,6 +1227,12 @@ func (t *UDPTransport) registerPending(reqID uint32, callback func(any, error), 
 		expectedAddr: addr,
 		expectedNode: node,
 	}
+	t.pendingMu.Unlock()
+
+	if evicted != nil {
+		safeCallback(evicted, nil, errUDPTimeout)
+	}
+	return true
 }
 
 func (t *UDPTransport) cleanupPending() {

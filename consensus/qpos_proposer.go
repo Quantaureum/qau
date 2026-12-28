@@ -13,6 +13,7 @@ import (
 	logging "github.com/quantaureum/qau/log"
 	"github.com/quantaureum/qau/types"
 	"golang.org/x/crypto/sha3"
+	"sync/atomic"
 )
 
 var shuffleIndexBufPool = sync.Pool{
@@ -89,19 +90,33 @@ func (q *QPOS) GetRANDAO() types.Hash {
 }
 
 func (q *QPOS) ShuffleValidators(epoch uint64) []int {
-	if q.validators == nil {
+	// Freshness guard, same stale-n TOCTOU class closed in GetCommitteeForSlot
+	// / GetProposerForSlot (run-02 re-review residual). Previously the
+	// validator-set pointer and its size were read BEFORE q.mu was acquired
+	// (updateValidatorSet swaps q.validators under q.mu), so n could be stale
+	// by lock time, and the exists-only cache guard both returned a
+	// stale-LENGTH entry as-is and stored a stale-n permutation, re-polluting
+	// the cache even after a concurrent mutation path had cleared it. The
+	// whole function now runs under the write lock — the same lock discipline
+	// every mutation path (updateValidatorSet / AddStakingValidator /
+	// RemoveStakingValidator) uses, so the snapshot cannot go stale between
+	// the read and the store — and a cache hit is accepted only when its
+	// length matches the live set: stale entries are recomputed and replaced,
+	// matching the getters' self-healing semantics.
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	validators := q.validators
+	if validators == nil {
 		return nil
 	}
 
-	n := q.validators.Size()
+	n := validators.ValidatorCount()
 	if n == 0 {
 		return nil
 	}
 
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	if cached, exists := q.shuffleCache[epoch]; exists {
+	if cached, exists := q.shuffleCache[epoch]; exists && len(cached) == n {
 		return cached
 	}
 
@@ -265,6 +280,12 @@ func (q *QPOS) ChainStartsAfterEpoch(epoch uint64) bool {
 	return q.firstBlockEpoch.Load() > epoch
 }
 
+// proposerShuffleStoreHook, when non-nil, is invoked in the lock gap between
+// releasing the read lock and acquiring the write lock on the shuffle
+// cache-miss path. It exists only so tests can deterministically interleave
+// an epoch-state invalidation with the cache store.
+var proposerShuffleStoreHook func()
+
 func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error) {
 	// QR-21: fail closed for an epoch whose hardened VDF seed is unavailable.
 	// The defer covers the first call too — epochSeedLocked pins the epoch
@@ -325,6 +346,9 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 					q.coldStartEpochs[epoch] = struct{}{}
 				}
 			}
+			// Re-read the epoch seed under the write lock after any concurrent
+			// canonical import may have replaced the source-epoch accumulator.
+			seed, _ = q.epochSeedLocked(epoch)
 			q.mu.Unlock()
 		} else {
 			q.mu.RUnlock()
@@ -347,10 +371,13 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// Fall-through: legacy path with RLock re-acquired.
 	}
 
-	// Try cache under read lock (common fast path).
+	// Try cache under read lock (common fast path). A valid entry is a
+	// permutation of exactly the snapshot's n positions; anything else is
+	// treated as a miss so the write-locked path below recomputes (and
+	// replaces) it.
 	shuffled := q.shuffleCache[epoch]
 	var shuffledCopy []int
-	if shuffled != nil {
+	if shuffled != nil && len(shuffled) == n {
 		shuffledCopy = make([]int, len(shuffled))
 		copy(shuffledCopy, shuffled)
 		q.mu.RUnlock()
@@ -360,6 +387,7 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// VRF accumulator into the seed (audit R4-CORE-01 fix), making
 		// proposers unpredictable while remaining deterministic across nodes
 		// and immune to last-proposer grind (VRF output is ungrindable).
+		seedBefore, _ := q.epochSeedLocked(epoch)
 		computed, coldStart := q.computeDeterministicShuffleForEpoch(epoch, n)
 		shuffledCopy = make([]int, len(computed))
 		copy(shuffledCopy, computed)
@@ -370,9 +398,6 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		q.mu.RUnlock()
 
 		// Store in cache under write lock (brief, rare path).
-		// Guard with a pointer-equality check so we don't cache a shuffle
-		// computed for a validator set that has since been replaced by
-		// updateValidatorSet / AddStakingValidator (which also clear the cache).
 		//
 		// R88-B (2026-08-29): coldStartEpochs is ALSO marked here, under the
 		// WRITE lock — computeDeterministicShuffleForEpoch itself no longer
@@ -383,15 +408,50 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 		// the first computation of a cold-start epoch marks it so subsequent
 		// IsProposerScheduleReadyForSlot checks refuse to act on the fallback
 		// shuffle.
+		if proposerShuffleStoreHook != nil {
+			proposerShuffleStoreHook()
+		}
 		q.mu.Lock()
-		if q.validators == validators {
-			if _, exists := q.shuffleCache[epoch]; !exists {
-				q.shuffleCache[epoch] = computed
-				q.evictStaleShuffleCacheLocked()
+		// Freshness re-validation under the write lock: a concurrent
+		// AddStakingValidator / RemoveStakingValidator mutates the set in
+		// place (pointer unchanged, ValidatorCount changed) and clears the
+		// caches, and updateValidatorSet swaps the set — any of these can
+		// land between our RLock snapshot and this Lock, so a pointer guard
+		// alone would let the !exists check below store a shuffle computed
+		// for the stale n (the R38-P1-10 pointer guard cannot see in-place
+		// mutations). If the live set no longer matches the snapshot,
+		// re-derive it and recompute the shuffle under this lock before
+		// storing (computeDeterministicShuffleForEpoch is safe to call under
+		// the write lock — GetCommitteeForSlot already does).
+		//
+		// RUN-13: Also re-validate the shuffle seed. A concurrent
+		// SetEpochVRFAccumulator can commit a new accumulator for epoch-2
+		// and delete shuffleCache[epoch] in the lock gap; without the seed
+		// check the stale-seed permutation computed above would be stored
+		// back into the just-invalidated cache entry.
+		liveSeed, _ := q.epochSeedLocked(epoch)
+		if cur := q.validators; cur == nil || cur.ValidatorCount() != n || liveSeed != seedBefore {
+			if cur == nil || cur.ValidatorCount() == 0 {
+				q.mu.Unlock()
+				return nil, ErrNotProposer
 			}
-			if coldStart {
-				q.coldStartEpochs[epoch] = struct{}{}
-			}
+			validators = cur
+			n = cur.ValidatorCount()
+			computed, coldStart = q.computeDeterministicShuffleForEpoch(epoch, n)
+			shuffledCopy = make([]int, len(computed))
+			copy(shuffledCopy, computed)
+		} else if cur != validators {
+			// Same-size set swap: the permutation depends only on
+			// (epoch, n), so the computed shuffle stays valid — adopt the
+			// new set for the index→validator resolution below.
+			validators = cur
+		}
+		if cached, exists := q.shuffleCache[epoch]; !exists || len(cached) != n {
+			q.shuffleCache[epoch] = computed
+			q.evictStaleShuffleCacheLocked()
+		}
+		if coldStart {
+			q.coldStartEpochs[epoch] = struct{}{}
 		}
 		q.mu.Unlock()
 	}
@@ -459,27 +519,62 @@ func (q *QPOS) GetProposerForSlot(slot uint64) (result *Validator, retErr error)
 	proposer := validators.GetValidatorByIndex(proposerIdx)
 
 	if q.HasChambers() {
-		if !q.CanPropose(proposerIdx, slot) {
-			for offset := 1; offset < len(shuffledCopy); offset++ {
-				altIdx := shuffledCopy[(int(slotInEpoch)+offset)%len(shuffledCopy)]
-				if altIdx >= n {
-					altIdx = altIdx % n
-				}
-				if q.CanPropose(altIdx, slot) {
-					// audit-fix MEDIUM-1: Use local `validators` snapshot captured
-					// under q.mu instead of q.validators, which may have been
-					// replaced by updateValidatorSet after the lock was released.
-					proposer = validators.GetValidatorByIndex(altIdx)
-					proposerIdx = altIdx
-					break
+		if !ProposerFallbackV2Enabled() {
+			// Legacy compatibility path (pre-audit semantics): keep the
+			// original chamber fallback and its AssignProposing side effect
+			// until a coordinated activation enables the hardened path.
+			if !q.CanPropose(proposerIdx, slot) {
+				for offset := 1; offset < len(shuffledCopy); offset++ {
+					altIdx := shuffledCopy[(int(slotInEpoch)+offset)%len(shuffledCopy)]
+					if altIdx >= n {
+						altIdx = altIdx % n
+					}
+					if q.CanPropose(altIdx, slot) {
+						proposer = validators.GetValidatorByIndex(altIdx)
+						proposerIdx = altIdx
+						break
+					}
 				}
 			}
-		}
-		coordinator := q.GetChambersCoordinator()
-		if coordinator != nil {
-			if err := coordinator.AssignProposing(proposerIdx, slot); err != nil {
-				tpfLog.Warnf("AssignProposing failed for proposer %d slot %d: %v", proposerIdx, slot, err)
+			coordinator := q.GetChambersCoordinator()
+			if coordinator != nil {
+				if err := coordinator.AssignProposing(proposerIdx, slot); err != nil {
+					tpfLog.Warnf("AssignProposing failed for proposer %d slot %d: %v", proposerIdx, slot, err)
+				}
 			}
+		} else if !q.CanPropose(proposerIdx, slot) {
+			// R28-LOW: chamber fallback must enforce the same slashed/inactive
+			// eligibility as the primary selection, and prefer non-excluded
+			// candidates while keeping the legacy fail-open fallback when every
+			// eligible candidate is excluded by the liveness gate.
+			pickChamberAlt := func(skipExcluded bool) *Validator {
+				for offset := 1; offset < len(shuffledCopy); offset++ {
+					altIdx := shuffledCopy[(int(slotInEpoch)+offset)%len(shuffledCopy)]
+					if altIdx >= n {
+						altIdx = altIdx % n
+					}
+					if q.IsSlashed(altIdx) || !isValidatorActive(validators, altIdx) {
+						continue
+					}
+					if skipExcluded && proposerLivenessExcludedIdx(excluded, validators, altIdx) {
+						continue
+					}
+					if q.CanPropose(altIdx, slot) {
+						return validators.GetValidatorByIndex(altIdx)
+					}
+				}
+				return nil
+			}
+			var alt *Validator
+			if a := pickChamberAlt(len(excluded) > 0); a != nil {
+				alt = a
+			} else if len(excluded) > 0 {
+				alt = pickChamberAlt(false)
+			}
+			if alt == nil {
+				return nil, fmt.Errorf("no eligible proposer can propose slot %d (chambers gate)", slot)
+			}
+			proposer = alt
 		}
 	}
 
@@ -1047,3 +1142,15 @@ func (q *QPOS) HasAppliedBlockHeader(blockHash types.Hash) bool {
 	_, applied := q.appliedBlockRoots[blockHash]
 	return applied
 }
+
+// ProposerFallbackV2Enabled gates the run-28 chamber fallback hardening
+// (slashed/inactive/liveness filters and removal of the AssignProposing side
+// effect). Default false keeps the legacy proposer-choice behavior so mixed
+// fleets and historical replay agree until every node activates it together.
+var proposerFallbackV2Enabled atomic.Bool
+
+// SetProposerFallbackV2Enabled installs the process-wide activation switch.
+func SetProposerFallbackV2Enabled(enabled bool) { proposerFallbackV2Enabled.Store(enabled) }
+
+// ProposerFallbackV2Enabled reports whether the hardened fallback is active.
+func ProposerFallbackV2Enabled() bool { return proposerFallbackV2Enabled.Load() }

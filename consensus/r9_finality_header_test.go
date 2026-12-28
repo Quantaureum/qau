@@ -9,9 +9,9 @@ func TestR9_HeaderFinalityCheckpointsForHeader(t *testing.T) {
 	SetFinalityHeaderEvidenceActivation(0)
 	t.Cleanup(func() { SetFinalityHeaderEvidenceActivation(old) })
 
-	// Before activation legacy bounds apply (current-epoch claims allowed by old rule).
-	if !HeaderFinalityCheckpointsValidForHeader(9, 9, 9, 8, 8, 8) {
-		t.Fatal("legacy epoch below activation must keep legacy behavior")
+	// Unset activation (0) is fail-closed: strict bounds apply from epoch 0.
+	if HeaderFinalityCheckpointsValidForHeader(9, 9, 9, 8, 8, 8) {
+		t.Fatal("unset activation must reject current-epoch finality claims")
 	}
 
 	SetFinalityHeaderEvidenceActivation(10)

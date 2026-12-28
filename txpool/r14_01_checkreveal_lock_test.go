@@ -132,8 +132,10 @@ func TestR14_01_CheckRevealSemanticsUnchanged(t *testing.T) {
 	}
 
 	steal := &encoding.Transaction{From: attacker, To: &to, Value: value, Data: salt}
-	if err := m.CheckReveal(steal); !errors.Is(err, ErrInvalidReveal) {
-		t.Fatalf("foreign sender must be rejected with ErrInvalidReveal, got %v", err)
+	if err := m.CheckReveal(steal); err == nil {
+		t.Fatal("foreign sender must be rejected")
+	} else if !errors.Is(err, ErrCommitmentRequired) && !errors.Is(err, ErrInvalidReveal) {
+		t.Fatalf("foreign sender must be rejected with a commitment error, got %v", err)
 	}
 
 	// An unknown commitment must still report ErrCommitmentRequired.

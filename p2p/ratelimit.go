@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -123,7 +124,28 @@ func (rl *RateLimiter) evictExpiredLocked() {
 const rateLimiterEvictionSamples = 128
 
 // Allow checks if a request from a peer is allowed
+// normalizePeerRateKey aggregates IPv6 peers by /64 so a client rotating
+// source addresses inside its subnet cannot obtain fresh buckets.
+func normalizePeerRateKey(p PeerID) PeerID {
+	addr, err := netip.ParseAddr(string(p))
+	if err != nil {
+		return p
+	}
+	if addr.Is4In6() {
+		return PeerID(addr.Unmap().String())
+	}
+	if !addr.Is6() {
+		return p
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return p
+	}
+	return PeerID(prefix.String())
+}
+
 func (rl *RateLimiter) Allow(p PeerID) bool {
+	p = normalizePeerRateKey(p)
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -189,6 +211,7 @@ func (rl *RateLimiter) Allow(p PeerID) bool {
 
 // GetCount returns the current request count for a peer
 func (rl *RateLimiter) GetCount(p PeerID) int {
+	p = normalizePeerRateKey(p)
 	rl.mu.RLock()
 	defer rl.mu.RUnlock()
 
@@ -206,6 +229,7 @@ func (rl *RateLimiter) GetCount(p PeerID) int {
 
 // Reset resets the counter for a peer
 func (rl *RateLimiter) Reset(p PeerID) {
+	p = normalizePeerRateKey(p)
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	delete(rl.counters, p)
@@ -301,6 +325,7 @@ func (rl *RateLimiter) violationCleanup() {
 // expired entries and, if still at capacity, sample-evict the oldest
 // entry before inserting a new one, mirroring the counters map logic.
 func (rl *RateLimiter) RecordViolation(p PeerID) bool {
+	p = normalizePeerRateKey(p)
 	rl.violationsMu.Lock()
 	defer rl.violationsMu.Unlock()
 
@@ -360,6 +385,7 @@ func (rl *RateLimiter) RecordViolation(p PeerID) bool {
 // GetViolationCount returns the current violation count for a peer
 // audit-fix RATE-LIMIT-1: getter for violation count
 func (rl *RateLimiter) GetViolationCount(p PeerID) int {
+	p = normalizePeerRateKey(p)
 	rl.violationsMu.RLock()
 	defer rl.violationsMu.RUnlock()
 

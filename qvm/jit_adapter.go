@@ -429,6 +429,9 @@ func (a *jitEnvAdapter) Call(caller jit.Address, addr jit.Address, input []byte,
 	if value != nil && value.Sign() > 0 {
 		callerBalance := a.env.stateDB.GetBalance(a.env.ctx.Address)
 		if callerBalance.Cmp(value) < 0 {
+			// R28-LOW: release the snapshot taken above; otherwise every
+			// underfunded value-bearing CALL leaks one StateDB journal frame.
+			releaseFrame(a.env.stateDB, snapshot)
 			return nil, gas, fmt.Errorf("insufficient balance for value transfer")
 		}
 		a.env.stateDB.SetBalance(a.env.ctx.Address, new(big.Int).Sub(callerBalance, value))
@@ -535,6 +538,8 @@ func (a *jitEnvAdapter) CallCode(caller jit.Address, addr jit.Address, input []b
 	if value != nil && value.Sign() > 0 {
 		callerBalance := a.env.stateDB.GetBalance(a.env.ctx.Address)
 		if callerBalance.Cmp(value) < 0 {
+			// R28-LOW: release the snapshot taken above (CALLCODE frame leak).
+			releaseFrame(a.env.stateDB, snapshot)
 			return nil, gas, fmt.Errorf("insufficient balance for value transfer")
 		}
 		// R35-P3 FIX (2026-07-29): Removed redundant double SetBalance.
@@ -596,6 +601,7 @@ func (a *jitEnvAdapter) CallCode(caller jit.Address, addr jit.Address, input []b
 	if !a.env.PushActiveAddress(qAddr) {
 		a.env.activeAddresses = a.env.activeAddresses[:savedActiveLen]
 		a.env.callDepth--
+		releaseFrame(a.env.stateDB, snapshot)
 		return nil, gas, fmt.Errorf("max active call depth exceeded")
 	}
 	defer func() {

@@ -37,6 +37,8 @@ func TestM3_CrossLayer_QTD_Plus_KEM(t *testing.T) {
 }
 
 func TestM3_ThreeProvinces_AttackSurface(t *testing.T) {
+	SetProposerFallbackV2Enabled(true)
+	t.Cleanup(func() { SetProposerFallbackV2Enabled(false) })
 	t.Log("--- Three-chambers checks-and-balances attack surface ---")
 
 	qpos, coordinator, _ := setupFullProvinces(t)

@@ -329,6 +329,12 @@ type Topic struct {
 	// duplicates were re-delivered/re-forwarded, enabling amplification.
 	seenMessages map[MessageID]time.Time
 
+	// inFlightMessages reserves MessageIDs whose validation is in progress
+	// (run-13), so two concurrent deliveries of the same message cannot both
+	// pass dedup and invoke the topic handler / forwarding twice. Guarded by
+	// cacheMu alongside seenMessages.
+	inFlightMessages map[MessageID]struct{}
+
 	// P2P-H04 FIX (R29, 2026-07-26): Mesh message-delivery deficit tracking.
 	//
 	// windowDeliveredMsgIDs records the MessageIDs that the GossipSub
@@ -349,6 +355,11 @@ type Topic struct {
 	windowDeliveries    int // total messages delivered in current window
 	windowMsgCap        int
 	windowMsgTTL        time.Duration
+	// evaluatedMsgIDs records deliveredMsgPeers entries already scored by
+	// evaluateMissingForwards, so each message is charged at most once per
+	// window instead of once per heartbeat (run-16). Guarded by
+	// deliveredMsgPeersMu.
+	evaluatedMsgIDs map[MessageID]struct{}
 
 	// Sequence number counter
 	seqNo uint64
@@ -695,7 +706,8 @@ func (gs *GossipSub) JoinTopic(topicName string, handler MessageHandler) (*Topic
 		fanout:       make(map[PeerID]time.Time),
 		messageCache: make([]*Message, 0, gs.cfg.HistoryLength),
 		// AUDIT (2026) R3-P2P-04 FIX: Initialize the dedicated dedup cache.
-		seenMessages: make(map[MessageID]time.Time, gs.cfg.MaxSeenMessages),
+		seenMessages:     make(map[MessageID]time.Time, gs.cfg.MaxSeenMessages),
+		inFlightMessages: make(map[MessageID]struct{}),
 		// P2P-H04 FIX (R29, 2026-07-26): Initialize mesh-delivery deficit tracker.
 		// windowMsgCap bounds memory under high message rates; windowMsgTTL
 		// bounds the time a message stays in the deficit tracker (must be
@@ -859,6 +871,20 @@ func (gs *GossipSub) HandleRPC(from PeerID, data []byte) error {
 // Together these give the scorer the missing negative signals: invalid
 // messages strongly decrement the score, duplicates weakly decrement it.
 func (gs *GossipSub) deliverMessage(msg *Message) {
+	// Identity-binding fix: the wire-declared msg.ID is attacker-controlled.
+	// Dedup, IWANT-promise bookkeeping, mesh-delivery tracking, the IHAVE
+	// cache and mesh re-propagation all key on it, so an unverified declared
+	// ID lets a malicious peer announce a legitimate message's identity while
+	// delivering substitute content — suppressing the real message as a
+	// "duplicate" when it arrives and fulfilling its pending IWANT promise
+	// with junk. Honest senders always stamp ComputeMessageID(topic, data)
+	// (see Publish), so re-derive the identity here and overwrite the
+	// declared value BEFORE any dedup or promise bookkeeping. A frame that
+	// declared a different ID is processed under its true identity, which
+	// also makes forwardMessage/cacheMessage re-propagate and cache the
+	// computed ID network-wide.
+	msg.ID = ComputeMessageID(msg.Topic, msg.Data)
+
 	// SECURITY (audit 2026-06-24, M-3): Reject topics not in the whitelist.
 	if !isAllowedTopic(msg.Topic) {
 		return
@@ -894,17 +920,17 @@ func (gs *GossipSub) deliverMessage(msg *Message) {
 	gs.topicsMu.RLock()
 	t, exists := gs.topics[msg.Topic]
 	gs.topicsMu.RUnlock()
+	claimed := false
 	if exists {
-		// SECURITY FIX (audit P2-02): Acquire read lock around hasSeenMessage
-		// to prevent data race with cacheMessage's write lock. No other locks
-		// are held here (topicsMu was released above), so no deadlock risk.
-		t.cacheMu.RLock()
-		seen := t.hasSeenMessage(msg.ID)
-		t.cacheMu.RUnlock()
-		if seen {
-			// R33 P3-02 FIX: Duplicate of an already-seen message. Fulfill
-			// the promise because the peer did deliver a valid message
-			// (we already validated it earlier). This is a legitimate race.
+		// Run-13: atomically check the dedup cache AND reserve msg.ID for
+		// this delivery. Previously the seen check and the later cacheMessage
+		// insert were separate lock acquisitions, so two concurrent deliveries
+		// could both pass and invoke the handler/forward twice.
+		if !t.claimMessageDelivery(msg.ID) {
+			// R33 P3-02 FIX: Duplicate of an already-seen (or in-flight)
+			// message. Fulfill the promise because the peer did deliver a
+			// valid message (we already validated it earlier). This is a
+			// legitimate race.
 			gs.iwantPromisesMu.Lock()
 			delete(gs.iwantPromises, msg.ID)
 			gs.iwantPromisesMu.Unlock()
@@ -920,8 +946,17 @@ func (gs *GossipSub) deliverMessage(msg *Message) {
 			if gs.isRepeatDuplicateOrigin(msg.Topic, msg.ID, msg.From, gs.cfg.MessageDedupTTL) {
 				gs.scorer.RecordDuplicate(msg.From, msg.Topic)
 			}
+
+			// AUDIT (run-16): Record the duplicate forwarder in the
+			// deficit tracker so evaluateMissingForwards does not charge
+			// honest mesh peers that did forward the message.
+			gs.recordMeshDelivery(msg)
 			return // Already processed, skip
 		}
+		claimed = true
+		// Release the in-flight reservation on every exit path; the success
+		// path moves it into the seen cache below.
+		defer t.releaseMessageDelivery(msg.ID)
 	}
 
 	// AUDIT (2026) R4-P2P-03: Validation gate. Run the validator
@@ -969,6 +1004,13 @@ func (gs *GossipSub) deliverMessage(msg *Message) {
 	gs.iwantPromisesMu.Lock()
 	delete(gs.iwantPromises, msg.ID)
 	gs.iwantPromisesMu.Unlock()
+
+	// Run-13: move the in-flight claim into the seen cache before the handler
+	// runs so a concurrent duplicate observes it as already delivered.
+	if claimed {
+		t.cacheMessage(msg)
+		t.releaseMessageDelivery(msg.ID)
+	}
 
 	gs.handlersMu.RLock()
 	handler, handlerExists := gs.handlers[msg.Topic]
@@ -1070,6 +1112,7 @@ func (gs *GossipSub) recordMeshDelivery(msg *Message) {
 			}
 			if !first {
 				delete(t.deliveredMsgPeers, oldestID)
+				delete(t.evaluatedMsgIDs, oldestID)
 			}
 		}
 		t.windowDeliveries++
@@ -1123,8 +1166,19 @@ func (gs *GossipSub) evaluateMissingForwards(t *Topic) int {
 		}
 		if stale {
 			delete(t.deliveredMsgPeers, id)
+			delete(t.evaluatedMsgIDs, id)
 			continue
 		}
+
+		// Run-16: entries already evaluated in an earlier heartbeat must not
+		// be re-charged against the next heartbeat's one-window denominator.
+		if _, done := t.evaluatedMsgIDs[id]; done {
+			continue
+		}
+		if t.evaluatedMsgIDs == nil {
+			t.evaluatedMsgIDs = make(map[MessageID]struct{})
+		}
+		t.evaluatedMsgIDs[id] = struct{}{}
 
 		// Charge mesh peers not in the delivering-peers set.
 		for _, pid := range meshPeers {
@@ -1150,9 +1204,10 @@ func (gs *GossipSub) evaluateMissingForwards(t *Topic) int {
 	return totalDeliveries
 }
 
-// forwardMessage sends a received message to mesh peers (excluding sender)
-// SECURITY FIX (audit P2-01): Check cacheMessage return to skip forwarding
-// duplicate messages, preventing amplification attacks.
+// forwardMessage sends a received message to mesh peers (excluding sender).
+// deliverMessage has already atomically claimed msg.ID and cached the message
+// before invoking the handler (run-13), so forwarding here is single-shot for
+// each message identity.
 func (gs *GossipSub) forwardMessage(msg *Message) {
 	gs.topicsMu.RLock()
 	t, exists := gs.topics[msg.Topic]
@@ -1161,19 +1216,6 @@ func (gs *GossipSub) forwardMessage(msg *Message) {
 	if !exists {
 		return
 	}
-
-	// Cache the message for IHAVE and dedup.
-	// SECURITY FIX: If already cached (duplicate), skip forwarding.
-	// SECURITY FIX (audit P2-02): Acquire read lock around hasSeenMessage
-	// to prevent data race with cacheMessage's write lock. No other locks
-	// are held here (topicsMu was released above), so no deadlock risk.
-	t.cacheMu.RLock()
-	seen := t.hasSeenMessage(msg.ID)
-	t.cacheMu.RUnlock()
-	if seen {
-		return
-	}
-	t.cacheMessage(msg)
 
 	// Forward to mesh peers (excluding originator)
 	t.meshMu.RLock()
@@ -2589,6 +2631,32 @@ func (t *Topic) hasSeenMessage(id MessageID) bool {
 	// Caller holds cacheMu.RLock().
 	_, seen := t.seenMessages[id]
 	return seen
+}
+
+// claimMessageDelivery atomically checks the dedup cache and reserves id for
+// an in-flight delivery. Returns false when id is already seen or another
+// delivery currently owns the claim (run-13).
+func (t *Topic) claimMessageDelivery(id MessageID) bool {
+	t.cacheMu.Lock()
+	defer t.cacheMu.Unlock()
+	if _, seen := t.seenMessages[id]; seen {
+		return false
+	}
+	if _, busy := t.inFlightMessages[id]; busy {
+		return false
+	}
+	if t.inFlightMessages == nil {
+		t.inFlightMessages = make(map[MessageID]struct{})
+	}
+	t.inFlightMessages[id] = struct{}{}
+	return true
+}
+
+// releaseMessageDelivery drops an in-flight reservation (no-op if committed).
+func (t *Topic) releaseMessageDelivery(id MessageID) {
+	t.cacheMu.Lock()
+	delete(t.inFlightMessages, id)
+	t.cacheMu.Unlock()
 }
 
 func (t *Topic) findCachedMessage(id MessageID) *Message {

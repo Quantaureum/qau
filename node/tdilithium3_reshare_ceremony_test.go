@@ -195,6 +195,7 @@ func TestTDilithium3ReshareRemoveWireSeam(t *testing.T) {
 			}
 			if err := receiver.runner.Receive(tdilithium3ReshareDeltaDelivery{
 				RecipientPosition: wire.RecipientPosition,
+				AnchorPosition:    wire.AnchorPosition,
 				Delta: dilithium3v1.ReshareFoldDelta{
 					Source:    wire.SourceGroup,
 					Target:    wire.TargetGroup,

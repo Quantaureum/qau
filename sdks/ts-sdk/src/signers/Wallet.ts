@@ -149,6 +149,8 @@ export class Wallet implements Signer {
     provider?: Provider,
   ): Wallet {
     const w = new Wallet(kp.privateKey, kp.publicKey, provider);
+    // configurable: true so destroy() can delete these own properties without
+    // throwing in strict mode (a non-configurable delete raises TypeError).
     Object.defineProperty(w, '_mnemonic', {
       value: mnemonic,
       writable: false,
@@ -183,9 +185,6 @@ export class Wallet implements Signer {
    * Get the HD derivation path (if available)
    */
   get path(): string | null {
-    if (this.#destroyed) {
-      return null;
-    }
     return (this as unknown as { _path?: string })._path ?? this.#path;
   }
 
@@ -324,19 +323,13 @@ export class Wallet implements Signer {
     if (this.#destroyed) {
       return;
     }
+    // Mark destroyed first so every accessor fails closed even if clearing a
+    // property below were somehow impossible. Reflect.deleteProperty never
+    // throws (unlike strict-mode `delete` on a non-configurable property).
     this.#destroyed = true;
     this.#privateKey.fill(0);
-    const self = this as unknown as { _mnemonic?: string; _path?: string };
-    try {
-      delete self._mnemonic;
-    } catch {
-      self._mnemonic = undefined;
-    }
-    try {
-      delete self._path;
-    } catch {
-      self._path = undefined;
-    }
+    Reflect.deleteProperty(this, '_mnemonic');
+    Reflect.deleteProperty(this, '_path');
   }
 
   /**
@@ -426,16 +419,16 @@ export class Wallet implements Signer {
 
     // R40-P0-02 fix: default chainId is now the Quantaureum mainnet (1668),
     // NOT Ethereum mainnet (1).
-    const chainId = transaction.chainId ?? this.#chainOrDefault();
+    const chainId = toSafeUint(transaction.chainId ?? this.#chainOrDefault(), 'chainId');
 
     const txParams: SdkTxParams = {
       txType: this.#txTypeOrTransfer(transaction),
-      nonce: transaction.nonce ?? 0,
+      nonce: toSafeUint(transaction.nonce ?? 0, 'nonce'),
       from: this.address,
       to: transaction.to ?? null,
-      value: bigIntToHex(transaction.value ?? 0n),
-      gasLimit: bigIntToHex(transaction.gasLimit ?? 21000n),
-      gasPrice: bigIntToHex(transaction.gasPrice ?? 0n),
+      value: bigIntToHex(toQuantity(transaction.value ?? 0n, 'value')),
+      gasLimit: bigIntToHex(toQuantity(transaction.gasLimit ?? 21000n, 'gasLimit')),
+      gasPrice: bigIntToHex(toQuantity(transaction.gasPrice ?? 0n, 'gasPrice')),
       data: transaction.data ?? '0x',
       chainId,
     };
@@ -467,11 +460,9 @@ export class Wallet implements Signer {
    * default is `0` = TxTypeTransfer, matching the node.
    */
   #txTypeOrTransfer(transaction: TransactionRequest): number {
-    const t = transaction as TransactionRequest & { txType?: number };
-    if (typeof t.txType === 'number' && Number.isInteger(t.txType) && t.txType >= 0) {
-      return t.txType;
-    }
-    return 0;
+    const t = transaction as TransactionRequest & { txType?: unknown };
+    if (t.txType === undefined || t.txType === null) return 0;
+    return toSafeUint(t.txType, 'txType');
   }
 
   /**
@@ -505,6 +496,40 @@ export class Wallet implements Signer {
     const signedTx = await this.signTransaction(tx);
     return this.#provider.sendTransaction(signedTx);
   }
+}
+
+/**
+ * Runtime-normalize a non-negative integer quantity. TypeScript types are
+ * erased at runtime, so plain-JS callers or `any`/JSON values can pass a
+ * decimal string ("1000") or number where a bigint is expected; passing a
+ * string to String.prototype.toString(16) would silently be read as hex.
+ */
+function toQuantity(v: unknown, field: string): bigint {
+  if (typeof v === 'bigint' && v >= 0n) return v;
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
+  if (typeof v === 'string' && /^(0x[0-9a-fA-F]+|[0-9]+)$/.test(v)) return BigInt(v);
+  throw new ValidationError(
+    `Invalid "${field}" quantity`,
+    field,
+    String(v),
+    ErrorCode.INVALID_ARGUMENT,
+    'non-negative integer (bigint, safe integer, decimal string, or 0x hex string)',
+  );
+}
+
+/** Normalize a safe integer used in number-typed fields (nonce/chainId/txType). */
+function toSafeUint(v: unknown, field: string): number {
+  const n = toQuantity(v, field);
+  if (n > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new ValidationError(
+      `Invalid "${field}" quantity`,
+      field,
+      String(v),
+      ErrorCode.INVALID_ARGUMENT,
+      'a non-negative safe integer',
+    );
+  }
+  return Number(n);
 }
 
 function bigIntToHex(v: bigint): string {

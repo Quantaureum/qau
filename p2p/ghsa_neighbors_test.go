@@ -49,7 +49,7 @@ func TestGHSA_NeighborsHandlerDropsUnsolicitedAndCannotRepoint(t *testing.T) {
 	defer table.Close()
 
 	honestID := enode.ID{0xAA, 0xBB}
-	if err := table.AddEndpointVerifiedNode(enode.NewNode(honestID, net.IPv4(198, 51, 100, 8), 30303, 30303)); err != nil {
+	if err := table.AddTrustedNode(enode.NewNode(honestID, net.IPv4(198, 51, 100, 8), 30303, 30303)); err != nil {
 		t.Fatalf("seed honest node: %v", err)
 	}
 

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/quantaureum/qau/consensus"
+	"github.com/quantaureum/qau/encoding"
 	"github.com/quantaureum/qau/types"
 	"github.com/quantaureum/qau/wallet/tss/protocol"
 	"github.com/quantaureum/qau/wallet/tss/protocol/dilithium3v1"
@@ -118,6 +119,46 @@ const (
 	// MinBlockRequestSize is the minimum size for block request messages
 	MinBlockRequestSize = 20
 )
+
+// dasAggregateAttestMaxSize is the wire-size upper bound for
+// MsgTypeDASAggregateAttest (type 53) payloads. It is derived from the
+// encoder envelope DASAggregateAttestation.Encode (encoding/das.go) at its
+// legitimate maximum rather than hand-picked; a transition-mode (multi-sig)
+// aggregate is the largest honest payload:
+//
+//	   8  slot
+//	   4  blob-commitment count
+//	6*48  blob commitments (encoding.MaxBlobsPerBlock * len(KZGCommitment))
+//	   4  available count
+//	   4  total count
+//	   4  validator-bits length
+//	  64  validator bits (ceil(DAMaxAttestationsPerSlot=512 / 8))
+//	   4  signature count
+//	64*3297  transition signatures (DAMaxTransitionSignatures *
+//	         (4-byte length prefix + encoding.Dilithium3SignatureSize))
+//	   1  threshold-aggregated flag
+//	   4  committee size
+//	------
+//	211393 bytes
+//
+// The previous 10KB bound rejected honest transition-mode aggregates: the
+// QTD-failure fallback in DAAttestationCollector.BuildAggregateAttestation
+// (consensus/da_committee.go) emits up to 64 Dilithium3 signatures (~206KB),
+// and 4 signatures (13,172B) already exceed 10,240B. This matters because
+// ErrMessageTooLarge is not drop-only — readLoop charges the sender a
+// ViolationBadMessage penalty — so honest aggregate broadcasters would be
+// penalized once the (currently dormant, zero-production-caller) broadcast
+// path is wired. QTD threshold mode emits a single aggregated signature and
+// is strictly smaller, so the transition-mode envelope is the binding case.
+// The expression below auto-tracks the encoder if a protocol constant
+// changes; message_validator_das_test.go pins the numeric value.
+const dasAggregateAttestMaxSize uint64 = 8 + 4 +
+	uint64(encoding.MaxBlobsPerBlock)*uint64(len(encoding.KZGCommitment{})) +
+	4 + 4 + 4 +
+	(uint64(consensus.DAMaxAttestationsPerSlot)+7)/8 +
+	4 +
+	uint64(consensus.DAMaxTransitionSignatures)*(4+encoding.Dilithium3SignatureSize) +
+	1 + 4
 
 // Validation errors
 var (
@@ -384,6 +425,11 @@ func NewMessageValidator() *MessageValidator {
 	// + sealerCount(4) + sealers(4*N, N bounded by executive chamber size ~11).
 	v.RegisterValidator(MsgTypeQTDSealAnnouncement, &QTDSealAnnouncementValidator{})
 	v.RegisterValidator(MsgTypeQTDSealRequest, &QTDSealRequestValidator{})
+	// Run-02 residual: QTD partial seals (27) and the handshake PoW nonce (14)
+	// were still unregistered, so honest frames were rejected in readLoop as
+	// ErrInvalidMessageType and penalized as bad_message.
+	v.RegisterValidator(MsgTypeQTDPartialSeal, &QTDPartialSealValidator{})
+	v.RegisterValidator(MsgTypeProofOfWork, &sizeRangeValidator{minSize: 8, maxSize: 8})
 	v.RegisterValidator(MsgTypeChallenge, &ChallengeValidator{})
 	v.RegisterValidator(MsgTypeChallengeResponse, &ChallengeResponseValidator{})
 	v.RegisterValidator(MsgTypeBatch, &BatchMessageValidator{})
@@ -465,6 +511,29 @@ func NewMessageValidator() *MessageValidator {
 	v.RegisterValidator(MsgTypeShardAttestation, &sizeRangeValidator{minSize: 32, maxSize: 4 * 1024})
 	v.RegisterValidator(MsgTypeCrossShardMsg, &sizeRangeValidator{minSize: 32, maxSize: 64 * 1024})
 	v.RegisterValidator(MsgTypeCrossShardReceipt, &sizeRangeValidator{minSize: 32, maxSize: 4 * 1024})
+
+	// P0-10 DAS registration: register validators for the danksharding DAS
+	// protocol message types (50-53). Without these, ValidateRawMessage
+	// rejects every inbound DAS frame with ErrInvalidMessageType in readLoop
+	// BEFORE it reaches handleDASProtocol, and readLoop classifies that
+	// rejection as a ViolationBadMessage penalty against the SENDING peer
+	// and its IP — penalizing honest DAS-sampling validators. The bounds
+	// mirror handleDASProtocol's own envelope checks: sample request and
+	// response are fixed-size wire structs (encoding.DASSampleRequestSize /
+	// encoding.DASSampleResponseSize, which include the P1-12 RequestID
+	// field); attestations are variable but bounded at the handler's 10KB
+	// cap, with the decoder's minimum (61 fixed bytes + 4-byte signature
+	// length prefix = 65; aggregate decoder floor 20) as the lower bound.
+	// Type 53's upper bound is the derived honest aggregate envelope
+	// (dasAggregateAttestMaxSize) instead of the handler's 10KB cap: honest
+	// transition-mode aggregates reach ~206KB and an ErrMessageTooLarge
+	// rejection here is a penalized violation, not a silent drop.
+	// Malformed frames still fail here with ErrInvalidMessageFormat and are
+	// penalized as before — only the honest-type rejection is removed.
+	v.RegisterValidator(MsgTypeDASSampleReq, &sizeRangeValidator{minSize: encoding.DASSampleRequestSize, maxSize: encoding.DASSampleRequestSize})
+	v.RegisterValidator(MsgTypeDASSampleResp, &sizeRangeValidator{minSize: encoding.DASSampleResponseSize, maxSize: encoding.DASSampleResponseSize})
+	v.RegisterValidator(MsgTypeDASAttestation, &sizeRangeValidator{minSize: 65, maxSize: 10 * 1024})
+	v.RegisterValidator(MsgTypeDASAggregateAttest, &sizeRangeValidator{minSize: 20, maxSize: dasAggregateAttestMaxSize})
 
 	// L16-009 FIX: Start cleanup goroutine by default to prevent unbounded
 	// growth of seenMessages map. Uses context.Background() so the goroutine
@@ -589,7 +658,9 @@ func (v *MessageValidator) ValidateMessage(msg *Message) error {
 		// SECURITY (audit 2026-06-24, M-6): Use message content hash for replay
 		// protection instead of From field, which can be spoofed.
 		msgHash := sha3.Sum256(msg.Payload)
-		key := fmt.Sprintf("%x-%d", msgHash[:], msg.Type)
+		// R24: same content from two different senders must not collide in
+		// the replay table (From is assigned by the transport layer).
+		key := fmt.Sprintf("%s-%x-%d", msg.From, msgHash[:], msg.Type)
 
 		// MEDIUM FIX: Use mutex-protected map for atomic Load-Compare-Store
 		// This prevents race conditions where two goroutines could simultaneously
@@ -741,7 +812,10 @@ func (v *MessageValidator) ValidateMessage(msg *Message) error {
 		!isTDilithium3SigningMessageType(msg.Type) &&
 		msg.Type != MsgTypeTDilithium3DKGActivationCertificate &&
 		msg.Type != MsgTypeTDilithium3ProposalTrigger {
-		msgHash := fmt.Sprintf("%x-%d", sha3.Sum256(msg.Payload), msg.Type)
+		// R24: bind content dedup to the transport-authenticated sender so a
+		// peer cannot pre-insert a deterministic payload (e.g. a seal
+		// request) to suppress the legitimate sender's message.
+		msgHash := fmt.Sprintf("%s-%x-%d", msg.From, sha3.Sum256(msg.Payload), msg.Type)
 		if v.IsDuplicate(msgHash) {
 			return ErrDuplicateMessage
 		}
@@ -848,18 +922,19 @@ func (v *MessageValidator) IsDuplicate(msgHash string) bool {
 	return false
 }
 
-// ValidateRawMessage validates raw message data before decoding
-// This is used for early rejection of oversized messages
-// Requirements: 3.3
-func (v *MessageValidator) ValidateRawMessage(data []byte) error {
-	if len(data) < MsgHeaderSize {
+// ValidateRawHeader validates the fixed 17-byte message header (type and
+// declared payload length) against the per-type validator. The P2P read loop
+// calls it BEFORE allocating or reading the attacker-declared payload
+// (run-20), so an oversized declaration is rejected without the allocation.
+func (v *MessageValidator) ValidateRawHeader(header []byte) error {
+	if len(header) < MsgHeaderSize {
 		return ErrMalformedMessage
 	}
 
 	// Extract message type, clearing compression flag if present
-	msgTypeWithFlags := data[0]
+	msgTypeWithFlags := header[0]
 	msgType := msgTypeWithFlags &^ MsgFlagCompressed // Clear compression flag (0x80)
-	length := binary.BigEndian.Uint32(data[1:5])
+	length := binary.BigEndian.Uint32(header[1:5])
 
 	// Get validator for this message type
 	validator, exists := v.validators[msgType]
@@ -874,6 +949,13 @@ func (v *MessageValidator) ValidateRawMessage(data []byte) error {
 	}
 
 	return nil
+}
+
+// ValidateRawMessage validates raw message data before decoding
+// This is used for early rejection of oversized messages
+// Requirements: 3.3
+func (v *MessageValidator) ValidateRawMessage(data []byte) error {
+	return v.ValidateRawHeader(data)
 }
 
 // GetMaxSizeForType returns the maximum allowed size for a message type
@@ -1214,6 +1296,28 @@ func (v *QTDSealRequestValidator) MaxSize() uint64 { return 48 }
 func (v *QTDSealRequestValidator) Validate(payload []byte) error {
 	if len(payload) != 40 && len(payload) != 48 {
 		return fmt.Errorf("%w: QTD seal request requires 40 bytes (or 48 with a retry ordinal)", ErrInvalidMessageFormat)
+	}
+	return nil
+}
+
+// QTDPartialSealValidator bounds MsgTypeQTDPartialSeal frames. Payload:
+// slot(8) || validatorIndex(8) || sigLen(4) || signature(sigLen).
+// sigLen is capped at 4096 to match node/qtd_seal.go's hard cap.
+type QTDPartialSealValidator struct{}
+
+func (v *QTDPartialSealValidator) MinSize() uint64 { return 20 }
+func (v *QTDPartialSealValidator) MaxSize() uint64 { return 20 + 4096 }
+
+func (v *QTDPartialSealValidator) Validate(payload []byte) error {
+	if len(payload) < 20 {
+		return fmt.Errorf("%w: QTD partial seal requires at least 20 bytes", ErrInvalidMessageFormat)
+	}
+	sigLen := binary.BigEndian.Uint32(payload[16:20])
+	if sigLen > 4096 {
+		return fmt.Errorf("%w: QTD partial seal sigLen %d exceeds 4096", ErrInvalidMessageFormat, sigLen)
+	}
+	if uint64(len(payload)) < 20+uint64(sigLen) {
+		return fmt.Errorf("%w: QTD partial seal payload shorter than declared signature", ErrInvalidMessageFormat)
 	}
 	return nil
 }

@@ -21,7 +21,7 @@ import (
 //   swapExactQauForToken(minOut) payable
 //   swapTokenForQau(tokenIn, minQauOut)    — token approve router
 
-var rSelAddLiquidity = []byte{0x9c, 0xd4, 0x41, 0xda}    // addLiquidity(uint256,uint256)
+var rSelAddLiquidity = []byte{0x42, 0x2f, 0x10, 0x43}    // addLiquidity(uint256,uint256,uint256)
 var rSelRemoveLiquidity = []byte{0x9d, 0x7d, 0xe6, 0xb3} // removeLiquidity(uint256,uint256)
 var rSelSwapQauForToken = []byte{0x37, 0xc6, 0x89, 0xb3} // swapExactQauForToken(uint256,uint256)
 var rSelSwapTokenForQau = []byte{0x60, 0x65, 0x4f, 0x00} // swapTokenForQau(uint256,uint256,uint256)
@@ -34,6 +34,14 @@ var rSelGetAmountOut = []byte{0x05, 0x4d, 0x50, 0xd4}
 var pSelApprove = []byte{0x09, 0x5e, 0xa7, 0xb3}
 
 func rDeadlineWord() []byte { return u256(big.NewInt(2_000_000_000)) }
+
+func rAddLiquidityInput(tokenAmt, minLpOut *big.Int) []byte {
+	input := append([]byte{}, rSelAddLiquidity...)
+	input = append(input, u256(tokenAmt)...)
+	input = append(input, u256(minLpOut)...)
+	input = append(input, rDeadlineWord()...)
+	return input
+}
 
 func slotKey(i int) Hash {
 	key := Hash{}
@@ -183,7 +191,7 @@ func (f *routerFixture) seedPool(t *testing.T, qauAmt, tokenAmt int64) {
 		t.Fatalf("alice approve router: %v", err)
 	}
 	// addLiquidity: native QAU value + tokenAmt
-	input := append(append(append([]byte{}, rSelAddLiquidity...), u256(big.NewInt(tokenAmt))...), rDeadlineWord()...)
+	input := rAddLiquidityInput(big.NewInt(tokenAmt), big.NewInt(0))
 	if _, err := f.callRouterValue(f.alice, input, 8_000_000, big.NewInt(qauAmt)); err != nil {
 		t.Fatalf("alice addLiquidity: %v", err)
 	}
@@ -238,6 +246,30 @@ func TestR122RouterAddLiquidity(t *testing.T) {
 	// wqau belongs to the pair: alice native → deposit → pair holds wQAU 1M
 	if got := f.tokenBal(t, f.wqau, f.pair); got.Cmp(big.NewInt(1_000_000)) != 0 {
 		t.Fatalf("pair wqau bal = %s, want 1M", got)
+	}
+}
+
+// R27-LOW: addLiquidity rejects a mint below the caller's minLpOut floor
+// (reverting the whole call, including the token pull and native deposit).
+func TestR122RouterAddLiquidityMinLpFloor(t *testing.T) {
+	f := newRouterFixture(t)
+	f.seedPool(t, 1_000_000, 4_000_000)
+	lpBefore := f.lpBalanceOf(t, f.alice)
+
+	tooHigh := rAddLiquidityInput(big.NewInt(100_000), big.NewInt(9_000_000))
+	if _, err := f.callRouterValue(f.alice, tooHigh, 8_000_000, big.NewInt(25_000)); err == nil {
+		t.Fatal("addLiquidity must revert when minted LP is below minLpOut")
+	}
+	if got := f.lpBalanceOf(t, f.alice); got.Cmp(lpBefore) != 0 {
+		t.Fatalf("reverted addLiquidity changed LP balance: %s -> %s", lpBefore, got)
+	}
+
+	okFloor := rAddLiquidityInput(big.NewInt(100_000), big.NewInt(1))
+	if _, err := f.callRouterValue(f.alice, okFloor, 8_000_000, big.NewInt(25_000)); err != nil {
+		t.Fatalf("addLiquidity with satisfiable minLpOut failed: %v", err)
+	}
+	if got := f.lpBalanceOf(t, f.alice); got.Cmp(lpBefore) <= 0 {
+		t.Fatalf("addLiquidity did not mint LP: %s -> %s", lpBefore, got)
 	}
 }
 
@@ -369,7 +401,7 @@ func TestR122RouterPauseGate(t *testing.T) {
 		t.Fatal("swap while paused should revert")
 	}
 	// addLiquidity is gated
-	in2 := append(append(append([]byte{}, rSelAddLiquidity...), u256(big.NewInt(1))...), rDeadlineWord()...)
+	in2 := rAddLiquidityInput(big.NewInt(1), big.NewInt(0))
 	if _, err := f.callRouterValue(f.bob, in2, 5_000_000, big.NewInt(100)); err == nil {
 		t.Fatal("addLiquidity while paused should revert")
 	}
@@ -397,7 +429,7 @@ func TestR122RouterAddLiquidityRefund(t *testing.T) {
 	// pool r0(wqau)=1M / r1(mock)=4M; required QAU = 100k * 1M / 4M = 25k
 	aliceNativeBefore := f.db.GetBalance(f.alice)
 	aliceMockBefore := f.tokenBal(t, f.mock, f.alice)
-	input := append(append(append([]byte{}, rSelAddLiquidity...), u256(big.NewInt(100_000))...), rDeadlineWord()...)
+	input := rAddLiquidityInput(big.NewInt(100_000), big.NewInt(0))
 	res := f.exec.Call(f.db, f.alice, f.router, input, 8_000_000, big.NewInt(2_000_000), f.ctx, 0)
 	if res.Err != nil {
 		t.Fatalf("alice oversized addLiquidity: %v (gasUsed=%d ret=%x)", res.Err, res.GasUsed, res.ReturnData)
@@ -458,7 +490,7 @@ func TestR122RouterAddLiquidityRefundFail(t *testing.T) {
 	recvNativeBefore := f.db.GetBalance(receiver)
 	recvMockBefore := f.tokenBal(t, f.mock, receiver)
 	r0, r1 := f.reserves(t)
-	input := append(append(append([]byte{}, rSelAddLiquidity...), u256(big.NewInt(100_000))...), rDeadlineWord()...)
+	input := rAddLiquidityInput(big.NewInt(100_000), big.NewInt(0))
 	if _, err := f.callRouterValue(receiver, input, 8_000_000, big.NewInt(2_000_000)); err == nil {
 		t.Fatal("addLiquidity with reverting refund receiver should revert the whole tx")
 	}
@@ -481,7 +513,7 @@ func TestR122RouterAddLiquidityOversizedRefund(t *testing.T) {
 	// excess refunded: pool ratio 1:4 — 400k mock needs only 100k QAU,
 	// so 2M - 100k = 1.9M must come back to alice.
 	excessRefund := big.NewInt(1_900_000)
-	input := append(append(append([]byte{}, rSelAddLiquidity...), u256(big.NewInt(400_000))...), rDeadlineWord()...)
+	input := rAddLiquidityInput(big.NewInt(400_000), big.NewInt(0))
 	aliceQauBefore := f.db.GetBalance(f.alice)
 	aliceMockBefore := f.tokenBal(t, f.mock, f.alice)
 	if _, err := f.callRouterValue(f.alice, input, 8_000_000, big.NewInt(2_000_000)); err != nil {

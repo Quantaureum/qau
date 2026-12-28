@@ -3,11 +3,13 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -34,6 +36,10 @@ func main() {
 	}()
 
 	cli := config.DefineFlags()
+	if flag.NArg() > 0 {
+		_, _ = fmt.Fprintf(os.Stderr, "qaud: unexpected positional argument(s): %s (qaud takes flags only; use --config PATH)\n", strings.Join(flag.Args(), " "))
+		os.Exit(2)
+	}
 
 	if *cli.ShowVersion {
 		fmt.Printf("Quantaureum Node\n")

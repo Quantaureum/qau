@@ -30,7 +30,10 @@ var (
 // group, identified by its position in the NEW committee.
 type tdilithium3ReshareDeltaDelivery struct {
 	RecipientPosition uint8
-	Delta             dilithium3v1.ReshareFoldDelta
+	// AnchorPosition is the supplying anchor's NEW-committee position as
+	// carried on the authenticated wire envelope.
+	AnchorPosition uint8
+	Delta          dilithium3v1.ReshareFoldDelta
 }
 
 // tdilithium3ReshareRemoveRunner drives one continuing member through a
@@ -132,6 +135,7 @@ func newTDilithium3ReshareRemoveRunner(
 			}
 			runner.outgoing = append(runner.outgoing, tdilithium3ReshareDeltaDelivery{
 				RecipientPosition: recipient,
+				AnchorPosition:    runner.newPosition,
 				Delta:             delta,
 			})
 		}
@@ -184,6 +188,32 @@ func (runner *tdilithium3ReshareRemoveRunner) Receive(delivery tdilithium3Reshar
 	}
 	if _, replay := runner.received[delivery.Delta.Target]; replay {
 		return fmt.Errorf("%w: duplicate fold delta for group %06b", errReshareRunnerInput, uint16(delivery.Delta.Target))
+	}
+	// Audit run-15: bind the delivery to the plan's fold assignment. The
+	// supplying anchor must be the one the plan designated for this target
+	// (in new-committee coordinates), and the delta must carry the planned
+	// source group. Otherwise any committee member could corrupt the
+	// recipient's rotated share with a forged first delta.
+	var assigned bool
+	for _, fold := range runner.plan.FoldAssignments {
+		if fold.Target != delivery.Delta.Target {
+			continue
+		}
+		anchorNew := fold.AnchorPosition
+		if anchorNew > runner.plan.Leaver {
+			anchorNew--
+		}
+		if delivery.AnchorPosition != anchorNew {
+			return fmt.Errorf("%w: fold delta for group %06b supplied by anchor %d, plan assigns anchor %d", errReshareRunnerInput, uint16(delivery.Delta.Target), delivery.AnchorPosition, anchorNew)
+		}
+		if delivery.Delta.Source != fold.Source {
+			return fmt.Errorf("%w: fold delta source %06b does not match planned source %06b", errReshareRunnerInput, uint16(delivery.Delta.Source), uint16(fold.Source))
+		}
+		assigned = true
+		break
+	}
+	if !assigned {
+		return fmt.Errorf("%w: fold delta target %06b has no fold assignment", errReshareRunnerInput, uint16(delivery.Delta.Target))
 	}
 	runner.received[delivery.Delta.Target] = delivery.Delta
 	delete(runner.pending, delivery.Delta.Target)

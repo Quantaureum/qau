@@ -215,6 +215,65 @@ func diagnoseTDilithium3ActivationCertificate(
 	}
 }
 
+// verifyActivationCandidateBinding checks that a certificate's acknowledgement
+// for this participant describes share: the same session, epoch, key,
+// committee, transcript and candidate digest. It omits the identity-signature
+// check because a replayed certificate may have been signed under participant
+// bindings a later rotation no longer exposes; the signature was verified when
+// the certificate was first adopted.
+func verifyActivationCandidateBinding(certificate dilithium3v1.DKGActivationCertificate, share *dilithium3v1.LocalShare, sessionDigest [32]byte) error {
+	if share == nil || share.Validate() != nil {
+		return fmt.Errorf("local share invalid")
+	}
+	if int(share.ParticipantPosition) >= len(certificate.Acknowledgements) {
+		return fmt.Errorf("share position %d outside %d acknowledgements", share.ParticipantPosition, len(certificate.Acknowledgements))
+	}
+	acknowledgement := certificate.Acknowledgements[share.ParticipantPosition]
+	shareKeyDigest, err := share.Key.CanonicalDigest()
+	if err != nil {
+		return fmt.Errorf("share key digest: %v", err)
+	}
+	certificateKeyDigest, err := acknowledgement.Key.CanonicalDigest()
+	if err != nil {
+		return fmt.Errorf("certificate key digest: %v", err)
+	}
+	shareCommitteeDigest, err := share.Committee.CanonicalDigest()
+	if err != nil {
+		return fmt.Errorf("share committee digest: %v", err)
+	}
+	certificateCommitteeDigest, err := acknowledgement.Committee.CanonicalDigest()
+	if err != nil {
+		return fmt.Errorf("certificate committee digest: %v", err)
+	}
+	if acknowledgement.SessionDigest != sessionDigest {
+		return fmt.Errorf("acknowledgement session %x != %x", acknowledgement.SessionDigest[:8], sessionDigest[:8])
+	}
+	if acknowledgement.ParticipantID != share.ParticipantID {
+		return fmt.Errorf("acknowledgement participant %d != share participant %d", acknowledgement.ParticipantID, share.ParticipantID)
+	}
+	if acknowledgement.ActivationEpoch != share.ActivationEpoch {
+		return fmt.Errorf("acknowledgement epoch %d != share epoch %d", acknowledgement.ActivationEpoch, share.ActivationEpoch)
+	}
+	if acknowledgement.TranscriptDigest != share.TranscriptDigest {
+		return fmt.Errorf("acknowledgement transcript %x != share transcript %x", acknowledgement.TranscriptDigest[:8], share.TranscriptDigest[:8])
+	}
+	if certificateKeyDigest != shareKeyDigest {
+		return fmt.Errorf("certificate key digest differs from the share's")
+	}
+	if certificateCommitteeDigest != shareCommitteeDigest {
+		return fmt.Errorf("certificate committee digest differs from the share's")
+	}
+	encoded, err := share.MarshalBinary()
+	if err != nil {
+		return fmt.Errorf("share encoding: %v", err)
+	}
+	defer clear(encoded)
+	if digest := sha3.Sum256(encoded); digest != acknowledgement.CandidateDigest {
+		return fmt.Errorf("candidate digest %x != acknowledgement's %x", digest[:8], acknowledgement.CandidateDigest[:8])
+	}
+	return nil
+}
+
 func (store *thresholdShareStore) ActivateCandidate(
 	certificate dilithium3v1.DKGActivationCertificate,
 	sessionDigest [32]byte,
@@ -308,6 +367,13 @@ func (store *thresholdShareStore) ActivateCandidate(
 			// or no-op. Verifier checks are unnecessary noise here.
 			if activeExists && ledgerExists && bytes.Equal(active, candidateHead) && bytes.Equal(ledger, candidateHead) {
 				return nil
+			}
+			// The idempotent path may only finish writing the share this
+			// certificate certified. A candidate head that belongs to a later
+			// DKG ceremony must never be promoted by replaying an older
+			// certificate, which would install an unactivated share as active.
+			if err := verifyActivationCandidateBinding(certificate, stored, sessionDigest); err != nil {
+				return fmt.Errorf("threshold activation replay does not match the certified candidate: %w", err)
 			}
 			goto writeDurable
 		}

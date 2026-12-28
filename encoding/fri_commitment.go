@@ -633,6 +633,13 @@ func FRIVerify(commitment *FRICommitment, proof *FRIProof, queryIndices []int, c
 	if finalRoot != commitment.LayerRoots[commitment.NumLayers] {
 		return false
 	}
+	// R28: bind the declared final-layer size to NumLayers/DomainSize so an
+	// attacker cannot shrink FinalValues below the low-degree test threshold
+	// (len < 4 skips friVerifyFinalLowDegree entirely).
+	finalLayerSize := commitment.DomainSize >> uint(commitment.NumLayers)
+	if finalLayerSize != len(commitment.FinalValues) || finalLayerSize < 4 {
+		return false
+	}
 
 	// Recompute Fiat-Shamir challenges
 	challenges := make([]GF64Element, commitment.NumLayers)

@@ -86,6 +86,13 @@ type Round1CommitmentMessage struct {
 	// contribution to t = Σ (A·s1_i + s2_i). This is safe to broadcast
 	// because recovering s1_i from A·s1_i is the SIS problem (lattice-hard).
 	PubContribution []byte
+	// PubContributionEvaluations publishes t_i(x) = A·P_i(x) + Q_i(x) for
+	// x = 1..totalParticipants (each a packed PolyVec), where P_i/Q_i are the
+	// Vandermonde evaluations of the Shamir splitting polynomials committed in
+	// Commitment. PubContribution is the constant term t_i(0); every recipient
+	// recomputes t_i(pid) from the VSS-verified shares it received and rejects
+	// a mismatch, so PubContribution is bound to the committed polynomials.
+	PubContributionEvaluations [][]byte
 }
 
 // Round1OpenMessage is the Round 2 distribution of a participant's Shamir

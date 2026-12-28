@@ -280,6 +280,12 @@ func FRIDAVerifyCell(cell Cell, commitment *FRIDACommitment, proof *FRIDACellPro
 	if commitment.NumQueries > MaxFRIDANumQueries {
 		return false
 	}
+	// R31: NumQueries is commitment-declared. Requiring the production floor
+	// stops a prover from submitting NumQueries=1 and collapsing the query set
+	// to its own chosen cell index.
+	if commitment.NumQueries < MinProductionNumQueries {
+		return false
+	}
 	// R39-P2-03 (2026-08-02) FIX: require FinalLayerSize >= 2. A
 	// FinalLayerSize of 1 means the FR.I folding stops as soon as the
 	// domain shrinks to 1 element, with NO degree-bound final check —

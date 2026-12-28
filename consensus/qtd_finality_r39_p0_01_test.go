@@ -187,7 +187,7 @@ func TestR39_P0_01_CrossChainReplay_Rejected(t *testing.T) {
 	// Produce a seal on chain A. With a mock signer where signature ==
 	// canonical message, producing the seal is just "compute the signed
 	// message under chain A".
-	sealMsg := qtdSignedMessage(qfs.chainID, epoch, slot, blockHash)
+	sealMsg := qtdSignedMessageFor(qfs.chainID, epoch, slot, blockHash, nil)
 	sig := append([]byte(nil), sealMsg...)
 
 	// Verify the seal on chain A → MUST succeed.
@@ -220,7 +220,7 @@ func TestR39_P0_01_CrossEpochReplay_Rejected(t *testing.T) {
 		blockHash[i] = byte(0xA0 + i)
 	}
 
-	sealMsg := qtdSignedMessage(qfs.chainID, epochA, slotA, blockHash)
+	sealMsg := qtdSignedMessageFor(qfs.chainID, epochA, slotA, blockHash, nil)
 	sig := append([]byte(nil), sealMsg...)
 
 	groupKey := []byte{0x42}

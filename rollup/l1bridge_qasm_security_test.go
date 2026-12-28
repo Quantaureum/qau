@@ -150,7 +150,7 @@ func TestL1BridgeQASMWithdrawalReplayAndDispatch(t *testing.T) {
 	root, sibs := l1bAuditBuildProof(withdrawer, amount, 0)
 
 	// recordFinalizedBatch stores the state root in batchIndex+0x1000;
-	// recordWithdrawalRoot stores the withdrawal tree root in batchIndex+0x2000.
+	// recordWithdrawalRoot stores the withdrawal tree root in batchIndex|2^254.
 	stateRoot := types.Hash{0x77}
 	recRes := call(owner, EncodeRecordFinalizedBatch(1, stateRoot))
 	if recRes.Err != nil {

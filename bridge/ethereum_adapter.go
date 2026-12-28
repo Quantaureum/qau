@@ -538,6 +538,16 @@ func (e *ExternalChainAdapter) SubmitMessage(ctx context.Context, msg *BridgeMes
 //	[HIGH] FIX: Returns error on panic during signing, preventing zeroed
 //
 // signature from being blindly assigned and returned as valid.
+// PublicKeyBytes returns the configured relayer public key bytes, if any.
+func (e *ExternalChainAdapter) PublicKeyBytes() []byte {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.relayerPublicKey == nil {
+		return nil
+	}
+	return e.relayerPublicKey.Bytes()
+}
+
 func (e *ExternalChainAdapter) SignMessage(ctx context.Context, msg *BridgeMessage) ([]byte, error) {
 	// AUDIT (2026 security review) R4-BRDG ( regression): Check for nil BEFORE
 	// dereferencing — same fix as SubmitMessage above.
@@ -1686,6 +1696,11 @@ func (e *ExternalChainAdapter) FetchHeader(ctx context.Context, blockNumber uint
 func (e *ExternalChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*BridgeMessage, error) {
 	defer e.observeRPC("getBridgeMessagesAtHeight", time.Now())
 	const maxBridgeLogsPerBlock = 10000
+	// R30: an empty contract address would remove the eth_getLogs address
+	// filter and let unrelated logs be decoded as bridge events — fail closed.
+	if strings.TrimSpace(e.bridgeContractAddress) == "" {
+		return nil, fmt.Errorf("bridge contract address is not configured")
+	}
 
 	filterParams := map[string]any{
 		"fromBlock": fmt.Sprintf("0x%x", height),
@@ -1778,6 +1793,10 @@ func (e *ExternalChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*Brid
 // parseBridgeLog parses a single EVM log entry into a fully-populated BridgeMessage.
 // Verifies quantum signature embedded in the log data (topics or data field).
 func (e *ExternalChainAdapter) parseBridgeLog(logEntry map[string]any, height uint64) (*BridgeMessage, error) {
+	if addr, ok := logEntry["address"].(string); ok && strings.TrimSpace(e.bridgeContractAddress) != "" &&
+		!strings.EqualFold(strings.TrimSpace(addr), strings.TrimSpace(e.bridgeContractAddress)) {
+		return nil, fmt.Errorf("log address %s does not match bridge contract", addr)
+	}
 	topics, ok := logEntry["topics"].([]any)
 	if !ok || len(topics) < 1 {
 		return nil, fmt.Errorf("log missing topics field")

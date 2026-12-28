@@ -24,7 +24,6 @@ package node
 
 import (
 	"bytes"
-	"encoding/binary"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
@@ -42,22 +41,11 @@ func rekeyHistoryTestKey(t *testing.T, era string) (*mode3.PublicKey, *mode3.Pri
 	return publicKey, privateKey
 }
 
-// rekeyHistorySealMessage rebuilds the canonical domain-separated QTD seal
-// message (consensus.qtdSignedMessage layout) for the given tuple: the node
-// package cannot import the unexported consensus helper, and the byte layout
-// is pinned by the R39-P0-01 domain-separation contract.
+// rekeyHistorySealMessage builds the QTD seal message using the production
+// signing helper so the test follows the fail-closed default sealer-list
+// binding (empty sealer list when none is supplied).
 func rekeyHistorySealMessage(chainID, epoch, slot uint64, blockHash types.Hash) []byte {
-	const (
-		domainSepLen = len(consensus.QTDDomainSep)
-		messageLen   = domainSepLen + 8 + 8 + 8 + 32
-	)
-	message := make([]byte, messageLen)
-	copy(message, consensus.QTDDomainSep)
-	binary.BigEndian.PutUint64(message[domainSepLen:domainSepLen+8], chainID)
-	binary.BigEndian.PutUint64(message[domainSepLen+8:domainSepLen+16], epoch)
-	binary.BigEndian.PutUint64(message[domainSepLen+16:domainSepLen+24], slot)
-	copy(message[domainSepLen+24:], blockHash[:])
-	return message
+	return consensus.QTDSignedMessageFor(chainID, epoch, slot, blockHash, nil)
 }
 
 // rekeyHistoryNode assembles the node under test: an experimental-gate node

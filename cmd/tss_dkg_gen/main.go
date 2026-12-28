@@ -67,6 +67,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -193,33 +194,46 @@ func shortHex(b []byte) string {
 }
 
 func main() {
-	threshold := flag.Int("threshold", 4, "TSS threshold T (must be >= 2; T=1 is single-signer mode and is NOT supported by this tool)")
-	totalShares := flag.Int("total-shares", 6, "TSS total shares N (N >= T, max 100)")
-	outputDir := flag.String("output-dir", "./dkg_output", "Output directory for share_<N>.enc files and group_public_key.bin")
-	groupKeyFileName := flag.String("group-key-file", "group_public_key.bin", "Filename for the group public key export (saved in output-dir)")
-	password := flag.String("password", "", "deprecated and rejected; use QAU_TSS_PASSWORD or the interactive prompt")
-	seedHex := flag.String("seed-hex", "", "(optional) deterministic DKG seed in hex. Most ceremonies should leave this empty for crypto/rand-based DKG. Setting this requires QAU_ALLOW_TRUSTED_DEALER_CEREMONY=1.")
-	dryRun := flag.Bool("dry-run", false, "If set, performs DKG and prints fingerprints WITHOUT writing any files. Useful for ceremony rehearsal.")
-	flag.Parse()
-	if flagWasProvided("password") {
-		fmt.Fprintln(os.Stderr, "[tss_dkg_gen] FATAL: -password is insecure because process listings expose argv; use QAU_TSS_PASSWORD")
-		os.Exit(1)
-	}
-
-	if err := run(*threshold, *totalShares, *outputDir, *groupKeyFileName, *password, *seedHex, *dryRun); err != nil {
+	if err := runCLI(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "[tss_dkg_gen] FATAL: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func flagWasProvided(name string) bool {
-	provided := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == name {
-			provided = true
+// runCLI parses command-line flags and runs the ceremony. Secret material
+// (password, deterministic DKG seed) is never accepted from argv: process
+// listings and shell history expose command lines. Both values are read from
+// the environment instead (QAU_TSS_PASSWORD / QAU_TSS_DKG_SEED_HEX).
+func runCLI(args []string) error {
+	fs := flag.NewFlagSet("tss_dkg_gen", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	threshold := fs.Int("threshold", 4, "TSS threshold T (must be >= 2; T=1 is single-signer mode and is NOT supported by this tool)")
+	totalShares := fs.Int("total-shares", 6, "TSS total shares N (N >= T, max 100)")
+	outputDir := fs.String("output-dir", "./dkg_output", "Output directory for share_<N>.enc files and group_public_key.bin")
+	groupKeyFileName := fs.String("group-key-file", "group_public_key.bin", "Filename for the group public key export (saved in output-dir)")
+	password := fs.String("password", "", "deprecated and rejected; use QAU_TSS_PASSWORD")
+	fs.String("seed-hex", "", "deprecated and rejected; use QAU_TSS_DKG_SEED_HEX")
+	dryRun := fs.Bool("dry-run", false, "If set, performs DKG and prints fingerprints WITHOUT writing any files. Useful for ceremony rehearsal.")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	passwordProvided := false
+	seedProvided := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "password":
+			passwordProvided = true
+		case "seed-hex":
+			seedProvided = true
 		}
 	})
-	return provided
+	if passwordProvided {
+		return fmt.Errorf("-password is insecure because process listings expose argv; use QAU_TSS_PASSWORD")
+	}
+	if seedProvided {
+		return fmt.Errorf("-seed-hex is insecure because process listings expose argv; use QAU_TSS_DKG_SEED_HEX")
+	}
+	return run(*threshold, *totalShares, *outputDir, *groupKeyFileName, *password, os.Getenv("QAU_TSS_DKG_SEED_HEX"), *dryRun)
 }
 
 func run(threshold, totalShares int, outputDir, groupKeyFileName, passwordFlag, seedHex string, dryRun bool) error {
@@ -272,15 +286,15 @@ func run(threshold, totalShares int, outputDir, groupKeyFileName, passwordFlag, 
 		// distributed path itself rejects seeds — this guard produces a
 		// clearer error).
 		if os.Getenv("QAU_ALLOW_TRUSTED_DEALER_CEREMONY") != "1" {
-			return fmt.Errorf("-seed-hex was provided but QAU_ALLOW_TRUSTED_DEALER_CEREMONY=1 is not set. " +
+			return fmt.Errorf("QAU_TSS_DKG_SEED_HEX was set but QAU_ALLOW_TRUSTED_DEALER_CEREMONY=1 is not set. " +
 				"Seeded DKG is the trusted-dealer path (full key reconstructed in memory) and requires the env var to acknowledge that risk.")
 		}
 		seed, err := hex.DecodeString(seedHex)
 		if err != nil {
-			return fmt.Errorf("decode -seed-hex: %w", err)
+			return fmt.Errorf("decode QAU_TSS_DKG_SEED_HEX: %w", err)
 		}
 		if len(seed) < 32 {
-			return fmt.Errorf("-seed-hex must be at least 32 bytes; got %d", len(seed))
+			return fmt.Errorf("QAU_TSS_DKG_SEED_HEX must be at least 32 bytes; got %d", len(seed))
 		}
 		cfg.Seed = seed
 		fmt.Println("WARNING: deterministic seed mode is active. The owner of this seed " +

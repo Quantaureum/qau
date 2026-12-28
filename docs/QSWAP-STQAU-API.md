@@ -26,21 +26,16 @@
 
 ## 1. Mainnet contract addresses
 
-> ⏳ R123 stQAU is not yet deployed. Wallet constants are filled in once, after deployment.
+Current mainnet deployment (2026-12-27, blocks 0x8fb89-0x8fb8d):
 
 ```ts
-// === after deployment, update all of these constants (address case is irrelevant; RPC responses are authoritative) ===
-
-wqaustqau: 0x????????????????????????????????????????  // R122 WQAU contract
-stqau:     0x????????????????????????????????????????  // R123 stQAU contract
-pair:      0x????????????????????????????????????????  // WQAU/stQAU pair contract
-router:    0x????????????????????????????????????????  // QSwap Router contract
+wqau:   0x7a84128ea7f0db54063c85a1e954d3e8336d3d39
+stqau:  0x43a2b04109934d1a342bf746f97599e7adae6171
+pair:   0x06422e352bb1a3b4f2848e3c5414be35ea110eca
+router: 0xf9cb130ea4acec340f464ca3225370c681f1e1f3
 ```
 
-**Action required** — immediately after deployment:
-1. fill the actual addresses into this document
-2. fill the same values into both wallets' `QSWAP_CONTRACTS` (extension `lib/qswap/contracts.ts` / mobile `src/chain/qswap/constants.ts`)
-3. the deploy script automatically publishes `qau_getQSwapContracts` via RPC for the deployed Router — wallets then cross-check it at startup
+The extension's `lib/qswap/contracts.ts` carries the same snapshot.
 
 ---
 
@@ -88,7 +83,7 @@ symbol()                      0x95d89b41 → "stQAU"
 ### QSwap Router
 
 ```
-addLiquidity(uint256 tokenAmt, uint256 deadline)        0x9cd441da   (payable: QAU sent together with tokenAmt)
+addLiquidity(uint256 tokenAmt, uint256 minLpOut, uint256 deadline) 0x422f1043   (payable: QAU sent together with tokenAmt; reverts if LP minted < minLpOut)
 removeLiquidity(uint256 lp, uint256 deadline)           0x9d7de6b3   (needs prior approve(pair, lp))
 swapExactQauForToken(uint256 minOut, uint256 deadline)  0x37c689b3   (payable: QAU in)
 swapTokenForQau(uint256 tokenIn, uint256 minQauOut, uint256 deadline) 0x60654f00  (needs approve(router, tokenIn))
@@ -173,8 +168,8 @@ TX:
 Data(selector=095ea7b3) + pad32(router) + pad32(tokenAmt)
 to = stqau contract, value = 0
 
-// Step 2: router.addLiquidity(tokenAmt, deadline) carrying QAU
-Data(selector=9cd441da) + pad32(tokenAmt) + pad32(deadline)
+// Step 2: router.addLiquidity(tokenAmt, minLpOut, deadline) carrying QAU
+Data(selector=422f1043) + pad32(tokenAmt) + pad32(minLpOut) + pad32(deadline)
 to = router, value = <the staked QAU amount>
 ```
 

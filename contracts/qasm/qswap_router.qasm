@@ -16,7 +16,7 @@
 // CODECOPY'd to mem[0x100] for reading.
 //
 // ============ ABI ============
-//   addLiquidity(uint256 tokenAmt, uint256 deadline) payable 0x9cd441da
+//   addLiquidity(uint256 tokenAmt, uint256 minLpOut, uint256 deadline) payable 0x422f1043
 //     native QAU value = CALLVALUE; the user's token must approve(Router) first
 //     flow: wqau.deposit{value}(pair) -> token.transferFrom(user,pair)
 //           -> pair.mint(user) -> LP goes straight to the user
@@ -134,7 +134,7 @@ dispatch:
     AND
 
     DUP1
-    PUSH4 0x9cd441da
+    PUSH4 0x422f1043
     EQ
     JUMPI @fn_add_liquidity
 
@@ -672,8 +672,9 @@ hsn_ok:
     JUMP
 
 // ============================================================
-// addLiquidity(uint256 tokenAmt) payable
-//   CALLVALUE = native QAU amount; tokenAmt = ERC20 token amount
+// addLiquidity(uint256 tokenAmt, uint256 minLpOut, uint256 deadline) payable
+//   CALLVALUE = native QAU amount; tokenAmt = ERC20 token amount;
+//   minLpOut = minimum LP minted to CALLER enforced on pair.mint's return value
 //   the user must first approve the Router for the token
 //   flow:
 //     1. gates: not paused; tokenAmt>0 and CALLVALUE>0
@@ -685,10 +686,10 @@ hsn_ok:
 // ============================================================
 fn_add_liquidity:
     JUMPDEST
-    // Audit 2026-12-15: deadline gate (calldata[36:68]); revert if
-    // deadline < NUMBER.
+    // Deadline gate (calldata[68:100], third arg after tokenAmt and minLpOut);
+    // revert if deadline < NUMBER.
     NUMBER
-    PUSH1 0x24
+    PUSH1 0x44
     CALLDATALOAD
     LT
     ISZERO
@@ -1046,7 +1047,19 @@ add_no_refund:
     JUMP @helper_call1_big
 add_minted:
     JUMPDEST
-    POP                     // drop mint's return value (true)
+    // R27-LOW: pair.mint returns the LP amount minted (top of stack). Revert
+    // the whole add if it is below the caller's minLpOut (calldata[68:100]).
+    PUSH1 0x24
+    CALLDATALOAD            // minLpOut (top), minted LP (second)
+    GT                      // top > second -> minLpOut > minted
+    ISZERO
+    JUMPI @add_minlp_ok
+    PUSH1 0x00
+    PUSH1 0x00
+    REVERT
+add_minlp_ok:
+    JUMPDEST
+    POP                     // drop minted LP
     // return true
     PUSH1 0x01
     PUSH1 0x00

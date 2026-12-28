@@ -206,7 +206,7 @@ var (
 	stSelRate       = []byte{0x3b, 0xa0, 0xb9, 0xa9} // exchangeRate()
 	stSelBacking    = []byte{0xeb, 0x2c, 0xd2, 0x58} // totalBacking()
 
-	rSelAddLiq = []byte{0x9c, 0xd4, 0x41, 0xda} // addLiquidity(uint256,uint256)
+	rSelAddLiq = []byte{0x42, 0x2f, 0x10, 0x43} // addLiquidity(uint256,uint256,uint256)
 	rSelRemLiq = []byte{0x9d, 0x7d, 0xe6, 0xb3} // removeLiquidity(uint256,uint256)
 	rSelSwapQ  = []byte{0x37, 0xc6, 0x89, 0xb3} // swapExactQauForToken(uint256,uint256)
 	rSelSwapT  = []byte{0x60, 0x65, 0x4f, 0x00} // swapTokenForQau(uint256,uint256,uint256)
@@ -354,7 +354,7 @@ func main() {
 
 		// ---- 3. router.addLiquidity(80, deadline){20 QAU} --------------------------
 		sendTx("router.addLiquidity(80)", priv, user, router,
-			append(append(append([]byte{}, rSelAddLiq...), uintWord(tokAmt)...), uintWord(big.NewInt(2_000_000_000))...),
+			append(append(append(append([]byte{}, rSelAddLiq...), uintWord(tokAmt)...), uintWord(big.NewInt(0))...), uintWord(big.NewInt(2_000_000_000))...),
 			new(big.Int).Set(qauAmt), next(), chainID)
 
 		// reserves after add
@@ -533,7 +533,7 @@ func main() {
 		// router.addLiquidity(seedTok){seedTok QAU} — native QAU side via CV;
 		// the pool takes stQAU (token) + native QAU (CV) 1:1-ish seed.
 		sendTx("router.addLiquidity(stqau)", priv, user, router,
-			append(append(append([]byte{}, rSelAddLiq...), uintWord(seedTok)...), uintWord(big.NewInt(2_000_000_000))...),
+			append(append(append(append([]byte{}, rSelAddLiq...), uintWord(seedTok)...), uintWord(big.NewInt(0))...), uintWord(big.NewInt(2_000_000_000))...),
 			new(big.Int).Set(seedTok), next(), chainID)
 		stRes, wqRes := callViewReserves(pair)
 		fmt.Printf("  pool after seed: stQAU-side=%s wQAU-side=%s\n", stRes.String(), wqRes.String())

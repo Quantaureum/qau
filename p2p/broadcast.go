@@ -31,6 +31,11 @@ const (
 	// and only deletes expired entries, but under high throughput the maps can
 	// grow rapidly between cleanups. This limit triggers forced eviction.
 	maxSeenEntries = 100000
+
+	// minSeenCleanupInterval bounds how often forced cleanups may start while
+	// the seen maps remain saturated, preventing back-to-back O(n) full-map
+	// walks on attacker-driven insert bursts.
+	minSeenCleanupInterval = time.Second
 )
 
 // Broadcaster handles message broadcasting with deduplication
@@ -47,6 +52,15 @@ type Broadcaster struct { //nolint:unused
 	// a trigger for forced cleanup when the maps exceed maxSeenEntries. The
 	// counter is periodically recounted in cleanupCache() to correct drift.
 	seenCount atomic.Int64
+
+	// cleanupRunMu serializes cleanupSeenMaps bodies so forced and periodic
+	// cleanups never execute overlapping full-map walks.
+	cleanupRunMu sync.Mutex
+	// seenCleanMu guards seenCleanRun and seenCleanLast, which coalesce
+	// on-demand cleanup launches and enforce minSeenCleanupInterval.
+	seenCleanMu   sync.Mutex
+	seenCleanRun  bool
+	seenCleanLast time.Time
 
 	// Nonce tracking per sender
 	lastNonces sync.Map // map[string]uint64
@@ -74,12 +88,31 @@ func NewBroadcaster(host *Host) *Broadcaster {
 }
 
 // trackSeenEntry increments the approximate seen counter and triggers forced
-// cleanup when the maps exceed maxSeenEntries.
+// cleanup when the maps exceed maxSeenEntries. At most one forced cleanup is
+// in flight at a time, and starts are spaced by minSeenCleanupInterval, so
+// saturated inserts cannot spawn an uncoalesced goroutine per entry.
 // I22-003 FIX: prevents unbounded growth of seenBlocks/seenTxs/seenVotes.
 func (b *Broadcaster) trackSeenEntry() {
-	if b.seenCount.Add(1) > maxSeenEntries {
-		go b.cleanupSeenMaps()
+	if b.seenCount.Add(1) <= maxSeenEntries {
+		return
 	}
+	b.seenCleanMu.Lock()
+	if b.seenCleanRun || time.Since(b.seenCleanLast) < minSeenCleanupInterval {
+		b.seenCleanMu.Unlock()
+		return
+	}
+	b.seenCleanRun = true
+	b.seenCleanLast = time.Now()
+	b.seenCleanMu.Unlock()
+
+	go func() {
+		defer func() {
+			b.seenCleanMu.Lock()
+			b.seenCleanRun = false
+			b.seenCleanMu.Unlock()
+		}()
+		b.cleanupSeenMaps()
+	}()
 }
 
 // cleanupSeenMaps removes expired entries from all seen maps and enforces
@@ -88,12 +121,15 @@ func (b *Broadcaster) trackSeenEntry() {
 // approximate counter exceeds maxSeenEntries.
 //
 // CRIT-08 (R17, 2026-07-23): This function is launched as a short-lived
-// goroutine via `go b.cleanupSeenMaps()` in trackSeenEntry(). A panic here
-// (e.g., from a malformed map entry during Range) would crash the node.
-// The recover protects both the async launch and the synchronous call from
-// cleanupCache. On panic, the cleanup is abandoned for this cycle — the
-// next cycle (or the next trackSeenEntry trigger) will retry.
+// goroutine by trackSeenEntry() and called synchronously from cleanupCache.
+// A panic here (e.g., from a malformed map entry during Range) would crash
+// the node. The recover protects both the async launch and the synchronous
+// call from cleanupCache. On panic, the cleanup is abandoned for this cycle —
+// the next cycle (or the next trackSeenEntry trigger after the cooldown) will
+// retry. cleanupRunMu prevents overlapping runs between the two callers.
 func (b *Broadcaster) cleanupSeenMaps() {
+	b.cleanupRunMu.Lock()
+	defer b.cleanupRunMu.Unlock()
 	defer func() {
 		if r := recover(); r != nil {
 			logging.Global().Error("broadcast cleanupSeenMaps panic recovered", map[string]any{

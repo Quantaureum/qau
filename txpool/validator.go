@@ -211,7 +211,7 @@ func intrinsicGasForValidation(tx *encoding.Transaction) uint64 {
 			gas += txDataNonZero
 		}
 	}
-	if tx.Type == encoding.TxTypeCreate {
+	if tx.Type == encoding.TxTypeCreate || (tx.Type == encoding.TxTypeDynamicFee && tx.To == nil) {
 		gas += txCreate
 	}
 	return gas
@@ -342,6 +342,26 @@ func (v *TxValidator) validateBasicFields(tx *encoding.Transaction) error {
 		}
 		if tx.MaxPriorityFeePerGas.Cmp(tx.MaxFeePerGas) > 0 {
 			return errors.New("dynamic fee transaction MaxPriorityFeePerGas exceeds MaxFeePerGas")
+		}
+		if tx.MaxFeePerGas.Cmp(minGasPrice) < 0 {
+			return ErrGasPriceTooLow
+		}
+	}
+
+	// Dynamic-fee transactions must carry both fee fields, with the tip capped
+	// by the total fee cap and the cap at least at the pool minimum. Without
+	// this, a sender could set an arbitrarily high MaxPriorityFeePerGas (used
+	// for ordering/eviction) on a transaction whose MaxFeePerGas can never pay
+	// a fee at execution time.
+	if tx.Type == encoding.TxTypeDynamicFee {
+		if tx.MaxFeePerGas == nil || tx.MaxPriorityFeePerGas == nil {
+			return errors.New("dynamic-fee transaction requires MaxFeePerGas and MaxPriorityFeePerGas")
+		}
+		if tx.MaxFeePerGas.Sign() < 0 || tx.MaxPriorityFeePerGas.Sign() < 0 {
+			return errors.New("dynamic-fee fields must be non-negative")
+		}
+		if tx.MaxPriorityFeePerGas.Cmp(tx.MaxFeePerGas) > 0 {
+			return errors.New("MaxPriorityFeePerGas exceeds MaxFeePerGas")
 		}
 		if tx.MaxFeePerGas.Cmp(minGasPrice) < 0 {
 			return ErrGasPriceTooLow

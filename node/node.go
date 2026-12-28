@@ -47,6 +47,7 @@ import (
 	"github.com/quantaureum/qau/quantum"
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/qvm/parallel"
+	"github.com/quantaureum/qau/qvm/precompiled"
 	"github.com/quantaureum/qau/qvm/qvmasync"
 	"github.com/quantaureum/qau/rollup"
 	"github.com/quantaureum/qau/rpc"
@@ -180,7 +181,7 @@ type NewAttestationEvent struct {
 // but operators should be aware they are operating without PoW protection.
 func (n *Node) validateProductionConfig() error {
 	// DevMode bypasses PoW - this is only safe for isolated local development
-	if n.config.DevMode && n.config.NetworkID == MainnetNetworkID {
+	if n.config.DevMode && params.IsProduction(n.config.NetworkID) {
 		return fmt.Errorf("DevMode is enabled on mainnet (networkId=%d): "+
 			"DevMode bypasses PoW verification which is a critical Sybil resistance mechanism. "+
 			"This configuration is unsafe for production use. "+
@@ -771,6 +772,9 @@ func NewNode(cfg *Config) (*Node, error) {
 	// verifying path (syncer) must translate census indices identically. A
 	// value of 0 keeps the legacy live-order translation.
 	SetEpochRewardsCanonicalOrderActivation(cfg.EpochRewardsCanonicalOrderActivationEpoch)
+	state.SetTxScopedOriginalStorageEnabled(cfg.TxScopedOriginalStorageEnabled)
+	precompiled.SetMultisigV2GasPricingEnabled(cfg.MultisigV2GasPricingEnabled)
+	consensus.SetProposerFallbackV2Enabled(cfg.ProposerFallbackV2Enabled)
 
 	// M4-F4 fork guard: chain history produced before this epoch was settled
 	// under the legacy live-order index domain. Replaying it with the value
@@ -796,6 +800,11 @@ func NewNode(cfg *Config) (*Node, error) {
 	// semantics for every epoch, which is what from-zero replay of chain
 	// history requires until the network arms the strict semantics.
 	consensus.SetEpochRewardsCensusPropStrictActivation(cfg.EpochRewardsCensusPropStrictActivationEpoch)
+
+	// CENSUS-SIGNING-INDEX: v2 census wire format (magic + per-attestation
+	// signing index) is gated behind a coordinated activation epoch. 0 keeps
+	// legacy v1 bytes so mixed old/new fleets do not fork at a boundary block.
+	consensus.SetEpochRewardsCensusSigningIndexActivation(cfg.EpochRewardsCensusSigningIndexActivationEpoch)
 
 	// R123-GHSA-x52v: bind the QTD sealer list into the signed seal message
 	// from the configured epoch onward. Process-wide so producing, validating
@@ -4158,6 +4167,10 @@ func (n *Node) initRPC() (retErr error) {
 	if tpErr != nil {
 		return fmt.Errorf("invalid RPC trusted proxies: %w", tpErr)
 	}
+	// Wire the resolved list into the Server as well so contextKeyClientIP
+	// (filter ownership scopes, audit logs, IP auto-pinning) matches the
+	// client IP attributed by the auth manager and rate limiter.
+	n.rpcServer.SetTrustedProxies(trustedProxies)
 	if len(trustedProxies) > 0 {
 		nodeLog.Info("RPC client-IP attribution trusts X-Forwarded-For from %d proxy entr(ies): %s",
 			len(trustedProxies), strings.Join(trustedProxies, ","))
@@ -4243,6 +4256,11 @@ func (n *Node) initRPC() (retErr error) {
 	// hot-reload can update its limits in place (nil when rate limiting is off).
 	n.rateLimiter = rateLimiter
 	n.rpcServer.SetAuthManager(n.authManager)
+	// R25: share the persistent replay store with the HMAC nonce cache so a
+	// node restart cannot reopen the replay window for accepted signatures.
+	if n.authManager != nil && n.authReplayStore != nil {
+		n.authManager.SetAuthReplayStore(n.authReplayStore)
+	}
 	// R6-security: ChainID validation is handled in the RPC request pipeline via chainInfo.NetworkID()
 
 	// API-key persistence + runtime key management (admin-gated RPC).
@@ -7874,6 +7892,18 @@ func (n *Node) startBridgeAPI() {
 
 	vn := qb.GetValidatorNetwork()
 	n.bridgeAPI = bridge.NewBridgeAPI(qb, n.bridgeRelayer, n.assetLockManager, vn, apiKey)
+	trustedProxies := append([]string(nil), n.config.BridgeTrustedProxies...)
+	if env := strings.TrimSpace(os.Getenv("QAU_BRIDGE_TRUSTED_PROXIES")); env != "" {
+		trustedProxies = trustedProxies[:0]
+		for _, entry := range strings.Split(env, ",") {
+			if entry = strings.TrimSpace(entry); entry != "" {
+				trustedProxies = append(trustedProxies, entry)
+			}
+		}
+	}
+	if len(trustedProxies) > 0 {
+		n.bridgeAPI.SetTrustedProxies(trustedProxies)
+	}
 	if err := n.bridgeAPI.Start(apiAddr); err != nil {
 		nodeLog.Warn("BridgeAPI start failed on %s: %v", apiAddr, err)
 		n.bridgeAPI = nil

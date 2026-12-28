@@ -117,24 +117,21 @@ func (p *DASProtocol) SendSampleRequest(peerID string, msgType uint8, data []byt
 	dataCopy := make([]byte, len(data))
 	copy(dataCopy, data)
 
-	// P1-12: Generate a fresh RequestID. atomic.AddUint64 wraps around at
-	// uint64 max — acceptable (would take ~584 years at 1B requests/sec).
-	// Start at 1 so RequestID=0 remains a sentinel for "uninitialized".
-	requestID := atomic.AddUint64(&p.requestIDCounter, 1)
-
-	// P1-12: Write the RequestID into the request header (bytes [0:8]).
-	// The caller (BlobNetworkManager.RequestCell) leaves RequestID=0 in
-	// the encoded buffer because it doesn't know the per-call ID — we
-	// overwrite it here at the protocol boundary (in the copy, not the
-	// caller's original buffer — see R33 P2-12 FIX above).
-	binary.BigEndian.PutUint64(dataCopy[0:8], requestID)
+	// AUDIT (run-23): preserve a caller-minted RequestID (BlobNetworkManager
+	// .RequestCell binds responses to its nonce); only mint a counter-based
+	// ID when the header slot is zero.
+	requestID := binary.BigEndian.Uint64(dataCopy[0:8])
+	if requestID == 0 {
+		requestID = atomic.AddUint64(&p.requestIDCounter, 1)
+		binary.BigEndian.PutUint64(dataCopy[0:8], requestID)
+	}
 
 	// P1-12: Register a per-request pending channel BEFORE sending the
 	// request. If we sent first and registered second, a fast peer could
 	// return a response before we registered, and handleDASProtocol would
 	// drop it (no pending channel found). Register-then-send guarantees
 	// the channel exists when the response arrives.
-	respCh := p.host.RegisterDASResponseChannel(requestID)
+	respCh := p.host.RegisterDASResponseChannel(requestID, PeerID(peerID))
 	defer p.host.UnregisterDASResponseChannel(requestID)
 
 	// Send the request to the peer.

@@ -641,6 +641,16 @@ func (q *QuantaureumChainAdapter) persistLastNoncesLocked() {
 //	[HIGH] FIX: Returns error on panic during signing, preventing zeroed
 //
 // signature from being blindly assigned and returned as valid.
+// PublicKeyBytes returns the configured validator public key bytes, if any.
+func (q *QuantaureumChainAdapter) PublicKeyBytes() []byte {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.validatorPublicKey == nil {
+		return nil
+	}
+	return q.validatorPublicKey.Bytes()
+}
+
 func (q *QuantaureumChainAdapter) SignMessage(ctx context.Context, msg *BridgeMessage) ([]byte, error) {
 	// AUDIT (2026 security review) BRDG- Same nil-deref regression as SubmitMessage.
 	// Check for nil BEFORE dereferencing the pointer to avoid panic when keys
@@ -1903,6 +1913,11 @@ func (q *QuantaureumChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*B
 	// malicious contracts emitting excessive events in a single block.
 	const maxBridgeLogsPerBlock = 10000
 	log := logging.Global()
+	// R31: an empty contract address disables the eth_getLogs address filter
+	// and would decode unrelated contracts' logs as bridge events — fail closed.
+	if strings.TrimSpace(q.bridgeContractAddress) == "" {
+		return nil, fmt.Errorf("bridge contract address is not configured")
+	}
 
 	// Build eth_getLogs request to fetch bridge contract events at this height.
 	// Block range [height, height] captures all events emitted in this block.
@@ -1996,6 +2011,10 @@ func (q *QuantaureumChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*B
 
 // parseBridgeLog parses a single EVM log entry into a fully-populated BridgeMessage.
 func (q *QuantaureumChainAdapter) parseBridgeLog(logEntry map[string]any, height uint64) (*BridgeMessage, error) {
+	if addr, ok := logEntry["address"].(string); ok && strings.TrimSpace(q.bridgeContractAddress) != "" &&
+		!strings.EqualFold(strings.TrimSpace(addr), strings.TrimSpace(q.bridgeContractAddress)) {
+		return nil, fmt.Errorf("log address %s does not match bridge contract", addr)
+	}
 	topics, ok := logEntry["topics"].([]any)
 	if !ok || len(topics) < 1 {
 		return nil, fmt.Errorf("log missing topics field")

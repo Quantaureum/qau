@@ -121,7 +121,13 @@ func (c *PQTLSConfig) ToTLSConfig() (*tls.Config, error) {
 	// the configured CA never authenticates peers (auth against the wrong trust
 	// anchor). Use the same CA pool to verify inbound client certs.
 	if c.ClientAuth >= tls.VerifyClientCertIfGiven {
-		tlsCfg.ClientCAs = c.RootCAs
+		if c.RootCAs != nil {
+			tlsCfg.ClientCAs = c.RootCAs
+		} else {
+			// Fail closed: an empty pool rejects every client certificate
+			// instead of falling back to the host's system root pool.
+			tlsCfg.ClientCAs = x509.NewCertPool()
+		}
 	}
 
 	if c.EnableHybridExchange {

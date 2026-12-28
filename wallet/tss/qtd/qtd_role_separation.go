@@ -24,11 +24,13 @@
 // CLOSURE: This file adds TWO mechanisms:
 //
 //  1. DeriveRoleAssignment: deterministically derives W/Z/H role assignment
-//     from sessionID. Roles rotate per session — no participant plays the
-//     same role across consecutive sessions. To continuously recover s1,
-//     an attacker must compromise the rotating W-agg (or H-agg) node of
-//     EACH session, raising collusion cost from "1 node forever" to
-//     "many nodes over time".
+//     from a per-session ID. Roles rotate per session only when the ID
+//     carries unpredictable entropy (the initiator's random nonce carried
+//     in SessionInit); an ID derived solely from public inputs makes the
+//     assignment a public schedule. To continuously recover s1, an attacker
+//     must compromise the rotating W-agg (or H-agg) node of EACH session,
+//     raising collusion cost from "1 node forever" to "many nodes over
+//     time".
 //
 //  2. SetRoleAssignment + enforcement: when enabled, the legacy
 //     Round2Aggregate method is DISABLED (returns ErrRoleSeparationRequired),
@@ -107,10 +109,14 @@ type RoleAssignment struct {
 // Algorithm:
 //  1. Sort participant IDs canonically (all participants agree on ordering).
 //  2. Derive a rotation offset from HMAC-SHA256(sessionID, "qtd-role-rotation").
-//     HMAC is used so that an attacker who cannot control sessionID cannot
-//     predict (and thus target) which participant will play W-agg.
 //  3. Assign W, Z, H to participants[offset], participants[offset+1],
 //     participants[offset+2] (mod n) — three DISTINCT participants.
+//
+// SECURITY: the assignment is only as unpredictable as sessionID. Callers
+// MUST pass a per-session ID containing secret entropy not derivable from
+// the signed message and participant list (for example the initiator's
+// random session nonce); otherwise an observer can compute the role
+// assignment in advance and target the W-aggregator.
 //
 // When n < 3, role separation cannot be fully enforced (some participant
 // must play multiple roles). The function returns
@@ -141,6 +147,22 @@ func DeriveRoleAssignment(sessionID []byte, participants []int) (RoleAssignment,
 		ZAggregator: sorted[(offset+1)%len(sorted)],
 		HAggregator: sorted[(offset+2)%len(sorted)],
 	}, nil
+}
+
+// SetRoleAssignmentFromSessionID derives the W/Z/H role assignment from a
+// per-session ID containing unpredictable entropy and installs it with
+// enforcement enabled. The ID should be the initiator-generated randomized
+// session ID shared with participants through SessionInit.
+func (s *QTDSession) SetRoleAssignmentFromSessionID(sessionID []byte) error {
+	s.mu.Lock()
+	participants := append([]int(nil), s.participants...)
+	s.mu.Unlock()
+	roles, err := DeriveRoleAssignment(sessionID, participants)
+	if err != nil {
+		return err
+	}
+	s.SetRoleAssignment(roles)
+	return nil
 }
 
 // SetRoleAssignment configures the session to enforce role separation.

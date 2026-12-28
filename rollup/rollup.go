@@ -116,7 +116,8 @@ type RollupEngine struct {
 	// every non-sequencer node would take over after SequencerTimeout ticks
 	// even when the current sequencer is healthy, producing dual sequencers
 	// and conflicting batches (P1-ROLLUP-02).
-	// Zero means "never observed" — failover is allowed after the timeout.
+	// Zero means "never observed" — failover is denied (fail-closed) until
+	// positive silence evidence exists.
 	// P1-ROLLUP-02 FIX (2026-07-30)
 	lastObservedBatchTime time.Time
 
@@ -251,11 +252,16 @@ func (e *RollupEngine) GetL2Bridge() *L2Bridge {
 func (e *RollupEngine) Start() error {
 	// W-P1-3 (2026-07-13): Restore persisted L2 state BEFORE acquiring the
 	// status lock + starting batchLoop. RestoreState acquires e.mu itself,
-	// so it must run outside the lock below. If restore fails, the engine
-	// still starts (in-memory fresh state) but logs a warning.
+	// so it must run outside the lock below.
+	//
+	// R27 (2026-12-27): fail closed on restore errors. RestoreState returns
+	// errors when the persisted state is inconsistent (for example a missing
+	// snapshot with existing batches) and has already partially mutated the
+	// managers by then; starting the engine anyway would run on a corrupted,
+	// half-restored state and bypass the fraud-proof finalization gates.
 	if e.persistence != nil {
 		if err := e.RestoreState(); err != nil {
-			log.Printf("[rollup] WARN: state restore failed, starting fresh: %v", err)
+			return fmt.Errorf("restore rollup state: %w", err)
 		}
 	}
 

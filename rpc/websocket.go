@@ -161,7 +161,10 @@ type WSConn struct {
 	// L9-016 FIX: preserve auth/forwarding headers from the HTTP upgrade request
 	// so that WebSocket requests go through the same auth pipeline as HTTP.
 	header http.Header
-	mu     sync.Mutex
+	// run-11 FIX: client IP resolved at upgrade time via the trusted-proxy
+	// configuration. Empty falls back to the raw TCP peer address.
+	clientIP string
+	mu       sync.Mutex
 	// FIX: pongSem limits concurrent pong-response goroutines to 1
 	// per connection. Without this, a client can flood the server with ping
 	// frames, each spawning a new goroutine (each waiting up to 5s for the
@@ -435,6 +438,22 @@ func getClientIPFromConn(conn net.Conn) string {
 		return conn.RemoteAddr().String()
 	}
 	return host
+}
+
+// wsClientIP resolves the client IP for a WebSocket connection through the
+// backing RPC server's trusted-proxy configuration so that per-IP limits do
+// not collapse to the proxy address behind a reverse proxy.
+func (ws *WebSocketServer) wsClientIP(conn net.Conn, header http.Header) string {
+	if ws.rpcServer != nil {
+		ws.rpcServer.mu.RLock()
+		trusted := append([]string(nil), ws.rpcServer.trustedProxies...)
+		ws.rpcServer.mu.RUnlock()
+		if len(trusted) > 0 {
+			r := &http.Request{RemoteAddr: conn.RemoteAddr().String(), Header: header}
+			return getClientIPWithTrust(r, trusted)
+		}
+	}
+	return getClientIPFromConn(conn)
 }
 
 // NewWebSocketServer creates a new WebSocket server
@@ -800,8 +819,10 @@ func (ws *WebSocketServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reader: bufrw.Reader,
 		// L9-016 FIX: clone headers from the upgrade request so auth/rate-limit
 		// checks on the WS transport can read API keys and forwarding headers.
-		header:  r.Header.Clone(),
-		pongSem: make(chan struct{}, 1), //  limit 1 concurrent pong goroutine
+		header: r.Header.Clone(),
+		// run-11 FIX: key per-IP limits on the trusted-proxy-aware client IP.
+		clientIP: ws.wsClientIP(conn, r.Header),
+		pongSem:  make(chan struct{}, 1), //  limit 1 concurrent pong goroutine
 		// AUDIT-FULL H-6: per-connection outbound queue (see comment on field).
 		sendCh: make(chan []byte, wsSendQueueSize),
 	}
@@ -841,7 +862,10 @@ func (ws *WebSocketServer) handleConnection(conn *WSConn) {
 	}()
 	// R50-RP-01 FIX: Per-IP connection limit to prevent a single attacker
 	// from exhausting all global connection slots.
-	clientIP := getClientIPFromConn(conn.conn)
+	clientIP := conn.clientIP
+	if clientIP == "" {
+		clientIP = getClientIPFromConn(conn.conn)
+	}
 	ws.connCountPerIPMu.Lock()
 	ipCount := ws.connCountPerIP[clientIP] + 1
 	if ipCount > int32(MaxWSConnectionsPerIP) {
@@ -1686,6 +1710,16 @@ func (ws *WebSocketServer) handleRequest(conn *WSConn, req *Request) *Response {
 // auth/rate-limit checks are skipped (caller has already verified them at the
 // batch level — FIX for consistent WebSocket/HTTP batch authentication).
 func (ws *WebSocketServer) handleRequestInternal(conn *WSConn, req *Request, skipAuth bool) *Response {
+	// AUDIT (2026-12-24, run-08): rate-limit before authentication so failed or
+	// unauthenticated requests still consume the client's token budgets.
+	// R48-RP-05: rate limiting applies even when skipAuth=true (batch mode).
+	if ws.rpcServer.rateLimiter != nil {
+		fakeReq := &http.Request{Header: conn.header, RemoteAddr: conn.conn.RemoteAddr().String()}
+		if err := ws.rpcServer.rateLimiter.Allow(fakeReq, req.Method); err != nil {
+			return &Response{JSONRPC: JSONRPCVersion, Error: NewError(ErrCodeUnauthorized, "rate limit exceeded"), ID: req.ID}
+		}
+	}
+
 	// audit-fix R40-H9: Auth check MUST run BEFORE subscribe/unsubscribe dispatch.
 	// Previously, eth_subscribe and eth_unsubscribe were handled in a switch
 	// statement above the auth check, allowing unauthenticated clients to create
@@ -1734,17 +1768,6 @@ func (ws *WebSocketServer) handleRequestInternal(conn *WSConn, req *Request, ski
 		} // end else (authManager != nil)
 	}
 
-	// audit-fix R40-H9: Rate-limit check also before subscribe/unsubscribe
-	// R48-RP-05 FIX: Rate limiting applies even when skipAuth=true (batch mode).
-	// Auth was verified at batch level, but rate limiting must still apply
-	// per-request to prevent DoS via large batches.
-	if ws.rpcServer.rateLimiter != nil {
-		fakeReq := &http.Request{Header: conn.header, RemoteAddr: conn.conn.RemoteAddr().String()}
-		if err := ws.rpcServer.rateLimiter.Allow(fakeReq, req.Method); err != nil {
-			return &Response{JSONRPC: JSONRPCVersion, Error: NewError(ErrCodeUnauthorized, "rate limit exceeded"), ID: req.ID}
-		}
-	}
-
 	// Now dispatch subscribe/unsubscribe after auth is validated
 	switch req.Method {
 	case "eth_subscribe":
@@ -1764,7 +1787,14 @@ func (ws *WebSocketServer) handleRequestInternal(conn *WSConn, req *Request, ski
 	// "IP:port" made that "IP:port:0", which SplitHostPort rejects, so the
 	// whole string (unique per connection) became the brute-force lockout key
 	// and a client could reset its failure counter simply by reconnecting.
-	ctx := context.WithValue(context.Background(), contextKeyClientIP{}, wsClientIP(conn.conn.RemoteAddr().String()))
+	// run-12 FIX: use the trusted-proxy-aware client IP resolved at upgrade
+	// time so filter ownership and admin key pinning do not collapse to the
+	// reverse proxy's address.
+	rpcClientIP := conn.clientIP
+	if rpcClientIP == "" {
+		rpcClientIP = wsClientIP(conn.conn.RemoteAddr().String())
+	}
+	ctx := context.WithValue(context.Background(), contextKeyClientIP{}, rpcClientIP)
 	// R41-RP-001 FIX: Copy conn.header into the synthetic request so that
 	// admin re-authentication (ValidateAdminRequest) can read HMAC/API-Key
 	// headers. Without this, all admin methods fail with "authentication required".

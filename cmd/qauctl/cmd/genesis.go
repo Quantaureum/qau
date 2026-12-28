@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -249,12 +250,10 @@ func showValidators(validatorKeys string) error {
 }
 
 // readPublicKeyFromKeyFile reads the public key hex from a key file.
-// R8 2026-07-19 FIX: When the key file is in `dilithium3:hex_priv:hex_pub`
-// format, read the embedded public key directly instead of re-deriving it
-// from the private key. PrivateKeyFromBytes + PublicKey() can produce
-// truncated/incorrect output on certain key encodings (observed 990 bytes
-// instead of the expected 1952), causing genesis validation failures
-// (`publicKey length 990 does not match Dilithium3 size 1952`).
+// When the key file is in `dilithium3:hex_priv:hex_pub` format the embedded
+// public key is accepted only if it matches the key derived from the private
+// key (run-16): an unbound embedded key would let genesis list an arbitrary
+// public key next to an address derived from a different private key.
 func readPublicKeyFromKeyFile(keyFile string) (string, error) {
 	data, err := os.ReadFile(keyFile)
 	if err != nil {
@@ -275,14 +274,6 @@ func readPublicKeyFromKeyFile(keyFile string) (string, error) {
 			return "", splitErr
 		}
 
-		// FAST PATH: key file already contains the public key.
-		// Trust the embedded public key — it was generated alongside the private
-		// key by the same keygen tool and is the authoritative source.
-		if pubKeyHex != "" {
-			return pubKeyHex, nil
-		}
-
-		// SLOW PATH: only private key in file (dilithium3:priv), derive pub.
 		keyBytes, err := hex.DecodeString(privKeyHex)
 		if err != nil {
 			return "", err
@@ -297,8 +288,19 @@ func readPublicKeyFromKeyFile(keyFile string) (string, error) {
 			return "", err
 		}
 
-		pubKey := privKey.PublicKey()
-		return hex.EncodeToString(pubKey.Bytes()), nil
+		derivedPub := privKey.PublicKey().Bytes()
+		if pubKeyHex != "" {
+			embeddedPub, err := hex.DecodeString(pubKeyHex)
+			if err != nil {
+				return "", fmt.Errorf("invalid embedded public key hex: %w", err)
+			}
+			if !bytes.Equal(embeddedPub, derivedPub) {
+				return "", fmt.Errorf("embedded public key does not match the private key in %s", filepath.Base(keyFile))
+			}
+			return hex.EncodeToString(derivedPub), nil
+		}
+
+		return hex.EncodeToString(derivedPub), nil
 	}
 
 	return "", fmt.Errorf("unsupported key format for public key extraction")

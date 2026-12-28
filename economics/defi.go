@@ -2311,12 +2311,14 @@ func (lm *LendingManager) Repay(poolID string, user types.Address, amount *big.I
 			remaining.Set(borrow.Principal)
 		}
 		borrow.Principal.Sub(borrow.Principal, remaining)
-		if pool.TotalBorrowed.Cmp(remaining) >= 0 {
-			pool.TotalBorrowed.Sub(pool.TotalBorrowed, remaining)
-		} else {
-			// Out-of-sync — reset to zero rather than wrapping negative.
-			pool.TotalBorrowed.SetInt64(0)
-		}
+	}
+	// The full repayment (interest + principal) reduces pool debt, since
+	// accrueInterest adds both to pool.TotalBorrowed. Clamp to zero to
+	// avoid big.Int underflow if the ledger is out of sync.
+	if pool.TotalBorrowed.Cmp(amount) >= 0 {
+		pool.TotalBorrowed.Sub(pool.TotalBorrowed, amount)
+	} else {
+		pool.TotalBorrowed.SetInt64(0)
 	}
 
 	// N1 FIX: Use deterministic block-based time instead of wall-clock time.

@@ -26,6 +26,13 @@ const MaxCompressSize = 100 * 1024 * 1024
 // in the header, so we check via snappy.DecodedLen() before allocating.
 const maxDecompressedSize = 16 * 1024 * 1024
 
+// DecompressedSize returns the snappy-declared decompressed length of a
+// compressed frame without allocating, so callers can enforce a per-type size
+// limit before DecodeMessage expands it.
+func DecompressedSize(data []byte) (int, error) {
+	return snappy.DecodedLen(data)
+}
+
 // Compressor defines the interface for message compression
 type Compressor interface {
 	// Compress compresses the input data
@@ -129,6 +136,21 @@ func (c *SnappyCompressor) Decompress(data []byte) ([]byte, error) {
 	copy(result, decompressed)
 
 	return result, nil
+}
+
+// CompressedDecodedLen reports the uncompressed length a compressed payload
+// declares in its snappy header, without allocating the decoded buffer. A
+// caller that applies its own size bound (e.g. the handshake frame reader)
+// can reject an oversized frame before Decompress runs.
+func CompressedDecodedLen(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, ErrEmptyData
+	}
+	decodedLen, err := snappy.DecodedLen(data)
+	if err != nil {
+		return 0, ErrDecompressionFailed
+	}
+	return decodedLen, nil
 }
 
 // CompressMessage compresses a P2P message payload.

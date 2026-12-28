@@ -1957,8 +1957,15 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 	// it is used for payload bounds or deserialization. A boundary census can
 	// contain at most one proposer per slot in an epoch.
 	boundaryProposerCount := 0
-	if isEpochBoundary && len(block.Header.Attestations) >= 4 {
-		rawProposerCount := binary.BigEndian.Uint32(block.Header.Attestations[:4])
+	censusMagicLen := 0
+	if isEpochBoundary && consensus.IsV2AttestationCensus(block.Header.Attestations) {
+		if !consensus.EpochRewardsCensusSigningIndexActive(consensus.SlotToEpoch(block.Header.Slot)) {
+			return nil, nil, fmt.Errorf("invalid attestation census: v2 census format before its activation epoch")
+		}
+		censusMagicLen = 4
+	}
+	if isEpochBoundary && len(block.Header.Attestations) >= censusMagicLen+4 {
+		rawProposerCount := binary.BigEndian.Uint32(block.Header.Attestations[censusMagicLen : censusMagicLen+4])
 		if rawProposerCount > uint32(consensus.SlotsPerEpoch) {
 			return nil, nil, fmt.Errorf("invalid attestation census: proposer count %d exceeds slots per epoch %d",
 				rawProposerCount, consensus.SlotsPerEpoch)
@@ -1989,7 +1996,7 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 		if isEpochBoundary {
 			// New census format: proposerCount(4) + [slot(8)+proposerIdx(4)]*
 			// proposerCount, then attCount(4).
-			propLen := 4 + boundaryProposerCount*12
+			propLen := censusMagicLen + 4 + boundaryProposerCount*12
 			if len(block.Header.Attestations) >= propLen+4 {
 				attestationCount = int(binary.BigEndian.Uint32(block.Header.Attestations[propLen : propLen+4]))
 			}
@@ -2017,17 +2024,17 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 	// header (proposer table + 4-byte attCount prefix) itself, anything beyond
 	// that is fraud. For count>0 we keep the per-attestation conservative max
 	// (60 + 2 + Dilithium3 sig).
-	maxAttestationPayload := 60 + 2 + crypto.Dilithium3SignatureSize
+	maxAttestationPayload := 60 + censusMagicLen + 2 + crypto.Dilithium3SignatureSize
 	// Fixed header length: legacy = count(4). Census = proposerCount(4) +
 	// proposer table + attCount(4). Proposer entries are bounded: at most one
 	// per slot in an epoch, and each is 12 bytes.
 	maxProposerCount := 0
-	if isEpochBoundary && len(block.Header.Attestations) >= 4 {
+	if isEpochBoundary && len(block.Header.Attestations) >= censusMagicLen+4 {
 		maxProposerCount = boundaryProposerCount
 	}
 	censusHeaderLen := 4
 	if isEpochBoundary {
-		censusHeaderLen = 4 + maxProposerCount*12 + 4
+		censusHeaderLen = censusMagicLen + 4 + maxProposerCount*12 + 4
 	}
 	maxExpectedLen := censusHeaderLen
 	if attestationCount > 0 {
@@ -2191,11 +2198,13 @@ func (v *BlockValidator) verifyBlockDA(block *encoding.Block, engine *Dankshardi
 	// versioned hashes (SHA256 of commitment), which cannot be reversed to
 	// obtain the raw commitment.
 	var commitments []encoding.KZGCommitment
+	var versionedHashes []types.Hash
 	hasBlobTxWithoutSidecar := false
 	for _, tx := range block.Transactions {
 		if !tx.IsBlobTx() {
 			continue
 		}
+		versionedHashes = append(versionedHashes, tx.BlobVersionedHashes...)
 		sidecar := tx.BlobTxSidecar()
 		if sidecar == nil {
 			// AUDIT (2026) DA-FIX: Can't sample without raw
@@ -2211,7 +2220,10 @@ func (v *BlockValidator) verifyBlockDA(block *encoding.Block, engine *Dankshardi
 	// Fall back to the DA committee's aggregate attestation. If the
 	// aggregate is missing or insufficient, reject the block (fail-closed).
 	if hasBlobTxWithoutSidecar {
-		aggregate := engine.GetAggregateAttestation(block.Header.Slot)
+		// AUDIT run-08: bind the aggregate to THIS block's blob commitments
+		// (via their versioned hashes) instead of accepting any sufficient
+		// aggregate for the slot.
+		aggregate := engine.GetAggregateAttestationForVersionedHashes(block.Header.Slot, versionedHashes)
 		if aggregate == nil || !aggregate.IsSufficient() {
 			logging.Global().Warn("DA check FAILED: blob tx without sidecar and no sufficient aggregate attestation (DA-)",
 				map[string]any{
@@ -2364,7 +2376,17 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 	nr := v.nonceReader
 	chainID := v.chainID
 	txChainIDEpoch := v.txChainIDEnforcementEpoch
+	forkProvider := v.forkRuleProvider
 	v.mu.RUnlock()
+
+	// AUDIT run-08: enforce the fork-selected MaxTxSize. The rule was plumbed
+	// into ForkRules but only MaxBlockGas was consulted during validation.
+	var maxTxSize uint64
+	if forkProvider != nil {
+		if rules := forkProvider.GetRulesAtHeight(block.Header.Height); rules != nil {
+			maxTxSize = rules.MaxTxSize
+		}
+	}
 
 	// H-03: one pure decision for the whole block. Inactive
 	// (TxChainIDEnforcementDisabled) keeps the legacy path byte-identically;
@@ -2390,6 +2412,10 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 	var multisigPending []sigItem
 
 	for i, tx := range block.Transactions {
+		if maxTxSize > 0 && uint64(tx.Size()) > maxTxSize {
+			return fmt.Errorf("block tx %d size %d exceeds fork MaxTxSize %d", i, tx.Size(), maxTxSize)
+		}
+
 		// AUDIT (2026) M-02 NOTE: block-level zero-fee protection. The
 		// tx.Validate() call below is the consensus gate against zero-cost
 		// transactions: it rejects any non-blob tx with nil or non-positive
@@ -2637,7 +2663,6 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 	// R11-CORE-002 FIX: Read maxGasLimit under RLock.
 	v.mu.RLock()
 	maxGasLimit := v.maxGasLimit
-	forkProvider := v.forkRuleProvider
 	v.mu.RUnlock()
 
 	// AUDIT (2026) R4-NODE-01: If a fork rule provider is configured,

@@ -1049,6 +1049,12 @@ func encryptedDial(addr string, nodeKey *crypto.KeyPair, localID PeerID, powNonc
 }
 
 func (c *encryptedConn) RotateKeys() error {
+	// Audit run-10: an established connection has no responder-side rekey
+	// protocol. Refuse without touching the stream so the responder-side
+	// connection stays usable.
+	if !c.isInitiator {
+		return errors.New("key rotation unsupported on responder-side connection")
+	}
 	// GHSA-xwvp-f45j-9xvq (H-09): an in-place re-handshake on an established
 	// connection writes raw handshake bytes into the peer's AES-GCM stream,
 	// corrupting the connection and desynchronizing nonces. Close and zero

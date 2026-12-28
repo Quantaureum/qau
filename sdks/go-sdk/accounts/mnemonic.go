@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/cloudflare/circl/sign/dilithium/mode3"
@@ -70,11 +71,24 @@ func validateDerivationPath(path string) error {
 	return nil
 }
 
-// parseUint32 parses a string to uint32
+// parseUint32 parses a canonical unsigned decimal string to uint32. It is
+// intentionally stricter than fmt.Sscanf: leading/trailing whitespace, signs
+// and trailing garbage are rejected so Go and TypeScript parse derivation
+// paths identically.
 func parseUint32(s string) (uint32, error) {
-	var result uint32
-	_, err := fmt.Sscanf(s, "%d", &result)
-	return result, err
+	if s == "" {
+		return 0, fmt.Errorf("empty uint32")
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("non-decimal character in uint32 %q", s)
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(v), nil
 }
 
 // GenerateMnemonic generates a new random mnemonic phrase.

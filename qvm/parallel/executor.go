@@ -5,6 +5,7 @@
 package parallel
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/quantaureum/qau/encoding"
+	"github.com/quantaureum/qau/evmcompat"
 	"github.com/quantaureum/qau/privacy"
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
@@ -271,6 +273,14 @@ func (pe *ParallelExecutor) ExecuteBlock(
 	pe.baseState = state
 	pe.mvMemory.Clear()
 	pe.scheduler = NewScheduler(len(txs))
+	// FIX(run-02): on every abort (direct or cascaded), delete the aborted
+	// incarnation's MVMemory entries so aborted writes cannot leak into
+	// other transactions' validation results. H-3's incarnation check in
+	// DeleteVersion guarantees a retry that already re-wrote a key with a
+	// newer incarnation is never clobbered by this cleanup.
+	pe.scheduler.SetAbortHook(func(txIdx, incarnation int) {
+		pe.mvMemory.DeleteVersion(txIdx, incarnation)
+	})
 	pe.results = make([]*Receipt, len(txs))
 	pe.stopCh = make(chan struct{})
 
@@ -307,12 +317,16 @@ func (pe *ParallelExecutor) ExecuteBlock(
 
 	select {
 	case <-pe.scheduler.Done():
-		// All transactions completed successfully
+		// All transactions completed successfully; stop and join every worker
+		// before applying state so a lingering worker from this block can
+		// never pop a transaction from the next ExecuteBlock call.
+		close(pe.stopCh)
+		<-done
 	case <-done:
 		// Workers finished (possibly due to error)
 	case err := <-pe.errCh:
 		close(pe.stopCh)
-		pe.wg.Wait()
+		<-done
 		return nil, err
 	}
 
@@ -369,9 +383,16 @@ func (pe *ParallelExecutor) worker(txs []*encoding.Transaction, blockCtx *BlockC
 			// error receipt is in place, and any retry that overwrites it
 			// does so legitimately (with a newer incarnation result).
 			func(idx int) {
+				incarnation := pe.scheduler.GetIncarnation(idx)
 				defer func() {
 					if r := recover(); r != nil {
 						log.Printf("Parallel executor: panic during executeAndRecord for tx %d: %v", idx, r)
+						// SECURITY FIX (run-05): purge any partial writes this
+						// incarnation already made to MVMemory before the panic
+						// (e.g. upfront gas/nonce writes). Without this, higher
+						// transactions could read the aborted write and commit
+						// derived state diverging from serial execution.
+						pe.mvMemory.DeleteVersion(idx, incarnation)
 						// R14-MED: Store error receipt FIRST, before
 						// FinishExecution, to close the race window.
 						pe.resultsMu.Lock()
@@ -476,22 +497,25 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 	valid := true
 
 	// Check each read against current multi-version memory.
-	// GHSA-xwvp-f45j-9xvq (C-09): a speculative read (TxIndex >= 0) whose
-	// version is no longer present (found == false) is a phantom-read conflict,
-	// not a validation success.
+	//
+	// Two validation policies are enforced together:
+	//  1. Self-reads (read.Version.TxIndex == txIdx) validate trivially: the
+	//     tx's own write is fixed within an incarnation and can never be
+	//     invalidated by another transaction's abort.
+	//  2. Speculative reads whose writer version is missing (found == false)
+	//     are phantom reads and fail validation; known versions must match
+	//     TxIndex, Incarnation, and the recorded value.
 	for _, read := range readSet {
+		if read.Version.TxIndex == txIdx {
+			continue
+		}
+
 		var (
 			currentVersion Version
 			found          bool
 			knownKey       = true
 		)
-		// R40-H4 FIX: Check both TxIndex AND Incarnation. Previously only
-		// TxIndex was compared. When a transaction is retried (higher
-		// incarnation), its writes get a new incarnation number. Without
-		// checking incarnation, a read from a previous (aborted) execution
-		// could validate against a write from a different incarnation,
-		// producing state inconsistent with serial execution and causing
-		// consensus forks.
+		// R40-H4 FIX: Check both TxIndex AND Incarnation.
 		switch key := read.Key.(type) {
 		case balanceKey:
 			_, currentVersion, found = pe.mvMemory.ReadBalance(key.addr, txIdx)
@@ -509,16 +533,15 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 		}
 
 		if !knownKey {
-			// Unknown descriptor cannot be proven valid; retry rather than
-			// silently accepting it.
 			valid = false
-		} else if found {
-			if currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation {
+		} else if !found {
+			// Speculative version was aborted/deleted after this read: phantom.
+			if read.Version.TxIndex >= 0 {
 				valid = false
 			}
-		} else if read.Version.TxIndex >= 0 {
-			// Speculative version was aborted/deleted after this read: phantom.
+		} else if currentVersion.TxIndex != read.Version.TxIndex ||
+			currentVersion.Incarnation != read.Version.Incarnation ||
+			!versionValuesEqual(read.Version.Value, currentVersion.Value) {
 			valid = false
 		}
 
@@ -528,6 +551,33 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 	}
 
 	pe.scheduler.FinishValidation(txIdx, valid)
+}
+
+// versionValuesEqual compares the value captured in a read version against the
+// value currently stored for the same MVMemory version. Matching TxIndex and
+// Incarnation alone is insufficient: an in-flight writer replaces its MVMemory
+// entry in place under the same (txIndex, incarnation) on every subsequent
+// write (e.g. upfront gas debit, then transfer, then unused-gas refund), so a
+// read of an intermediate value must be rejected at validation.
+func versionValuesEqual(recorded, current any) bool {
+	if recorded == nil || current == nil {
+		return recorded == nil && current == nil
+	}
+	switch rv := recorded.(type) {
+	case *big.Int:
+		cv, ok := current.(*big.Int)
+		return ok && rv.Cmp(cv) == 0
+	case uint64:
+		cv, ok := current.(uint64)
+		return ok && rv == cv
+	case types.Hash:
+		cv, ok := current.(types.Hash)
+		return ok && rv == cv
+	case []byte:
+		cv, ok := current.([]byte)
+		return ok && bytes.Equal(rv, cv)
+	}
+	return false
 }
 
 // executeTransaction executes a single transaction.
@@ -988,9 +1038,8 @@ func (pe *ParallelExecutor) executeContractCreate(tx *encoding.Transaction, stat
 	// QVM bytecode that starts with SLOAD (0x60) as EVM bytecode.
 	initCode := tx.Data
 	if len(initCode) > 0 && qvm.IsEVMBytecode(initCode) {
-		// GHSA-xwvp-f45j-9xvq (H-14): share the sequential executor's
-		// translator so both paths accept/reject identical bytecode.
-		translated, err := qvm.TranslateEVMBytecode(initCode)
+		compatLayer := evmcompat.NewEVMCompatLayer(evmcompat.DefaultEVMCompatConfig())
+		translated, _, err := compatLayer.TranslateBytecode(initCode)
 		if err != nil {
 			// R122-STEP6 fail-closed: EVM bytecode that cannot be translated
 			// is NOT executed natively — the QVM interpreter would
@@ -1194,6 +1243,16 @@ type mvStateWrapper struct {
 	writeSet    []WriteDescriptor
 	mu          sync.Mutex
 
+	// pending caches this transaction's own writes, keyed by the same key
+	// types used in readSet/writeSet. MVMemory reads use a strictly-less-than
+	// txIndex comparison, so a transaction's own write (txIndex == self) is
+	// invisible through MVMemory. Every read must consult this cache FIRST
+	// (mirroring isolatedStateWrapper's own-changes layer) or intra-tx
+	// read-after-write returns stale state: the gas debit would be invisible,
+	// and same-tx storage guards (SSTORE-then-SLOAD reentrancy pattern) would
+	// read false. Rebuilt from writeSet by RevertToSnapshot.
+	pending map[any]any
+
 	// audit-fix R2-M1: snapshot/revert support for correct revert semantics.
 	// V21-015 FIX: snapshots now track both writeSet and readSet lengths.
 	snapshots []snapshotInfo
@@ -1208,12 +1267,52 @@ type snapshotInfo struct {
 	incarnation int
 }
 
+// setPending records a write in the transaction's own pending-write cache.
+// Caller decides copy semantics for the stored value.
+func (w *mvStateWrapper) setPending(key any, value any) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pending == nil {
+		w.pending = make(map[any]any)
+	}
+	w.pending[key] = value
+}
+
+// ownWrite returns the transaction's most recent pending write for key.
+// The returned value is the cached copy; readers must not mutate it.
+func (w *mvStateWrapper) ownWrite(key any) (any, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	v, ok := w.pending[key]
+	return v, ok
+}
+
+// rebuildPendingLocked re-derives the pending-write cache from the (already
+// truncated) writeSet. Later entries overwrite earlier ones, matching the
+// last-write-wins semantics of the setters. Caller must hold w.mu.
+func (w *mvStateWrapper) rebuildPendingLocked() {
+	w.pending = make(map[any]any)
+	for _, wd := range w.writeSet {
+		w.pending[wd.Key] = wd.Value
+	}
+}
+
 // GetBalance reads balance from multi-version memory or base state.
 // HIGH-4 (R8 2026-07-19 FIX): baseState path returns the underlying *big.Int
 // pointer directly. Callers mutating this value would corrupt baseState,
 // causing concurrent transactions to see inconsistent balances —
 // nondeterministic consensus results. Return a defensive copy.
 func (w *mvStateWrapper) GetBalance(addr types.Address) *big.Int {
+	// Own-write layer first: reads must observe this transaction's pending
+	// writes (gas debit, mid-tx transfers) even though MVMemory's
+	// strictly-less-than lookup would hide them.
+	if val, ok := w.ownWrite(balanceKey{addr}); ok {
+		if balance, isBalance := val.(*big.Int); isBalance {
+			w.recordRead(balanceKey{addr}, Version{TxIndex: w.txIndex, Incarnation: w.incarnation, Value: new(big.Int).Set(balance)})
+			return new(big.Int).Set(balance)
+		}
+	}
+
 	// First check multi-version memory
 	balance, version, found := w.mvMemory.ReadBalance(addr, w.txIndex)
 	if found {
@@ -1231,11 +1330,20 @@ func (w *mvStateWrapper) GetBalance(addr types.Address) *big.Int {
 // SetBalance writes balance to multi-version memory.
 func (w *mvStateWrapper) SetBalance(addr types.Address, balance *big.Int) {
 	w.mvMemory.WriteBalance(addr, w.txIndex, w.incarnation, balance)
+	w.setPending(balanceKey{addr}, new(big.Int).Set(balance))
 	w.recordWrite(balanceKey{addr}, new(big.Int).Set(balance))
 }
 
 // GetNonce reads nonce from multi-version memory or base state.
 func (w *mvStateWrapper) GetNonce(addr types.Address) uint64 {
+	// Own-write layer first (see GetBalance).
+	if val, ok := w.ownWrite(nonceKey{addr}); ok {
+		if nonce, isNonce := val.(uint64); isNonce {
+			w.recordRead(nonceKey{addr}, Version{TxIndex: w.txIndex, Incarnation: w.incarnation, Value: nonce})
+			return nonce
+		}
+	}
+
 	nonce, version, found := w.mvMemory.ReadNonce(addr, w.txIndex)
 	if found {
 		w.recordRead(nonceKey{addr}, version)
@@ -1250,6 +1358,7 @@ func (w *mvStateWrapper) GetNonce(addr types.Address) uint64 {
 // SetNonce writes nonce to multi-version memory.
 func (w *mvStateWrapper) SetNonce(addr types.Address, nonce uint64) {
 	w.mvMemory.WriteNonce(addr, w.txIndex, w.incarnation, nonce)
+	w.setPending(nonceKey{addr}, nonce)
 	w.recordWrite(nonceKey{addr}, nonce)
 }
 
@@ -1262,6 +1371,16 @@ func (w *mvStateWrapper) SetNonce(addr types.Address, nonce uint64) {
 // observe partial writes via slice aliasing, leading to nondeterministic
 // consensus results. Copy the slice before returning.
 func (w *mvStateWrapper) GetCode(addr types.Address) []byte {
+	// Own-write layer first (see GetBalance).
+	if val, ok := w.ownWrite(codeKey{addr}); ok {
+		if code, isCode := val.([]byte); isCode {
+			w.recordRead(codeKey{addr}, Version{TxIndex: w.txIndex, Incarnation: w.incarnation, Value: code})
+			codeCopy := make([]byte, len(code))
+			copy(codeCopy, code)
+			return codeCopy
+		}
+	}
+
 	code, version, found := w.mvMemory.ReadCode(addr, w.txIndex)
 	if found {
 		w.recordRead(codeKey{addr}, version)
@@ -1283,6 +1402,7 @@ func (w *mvStateWrapper) SetCode(addr types.Address, code []byte) {
 	w.mvMemory.WriteCode(addr, w.txIndex, w.incarnation, code)
 	codeCopy := make([]byte, len(code))
 	copy(codeCopy, code)
+	w.setPending(codeKey{addr}, codeCopy)
 	w.recordWrite(codeKey{addr}, codeCopy)
 }
 
@@ -1294,6 +1414,16 @@ func (w *mvStateWrapper) GetCodeSize(addr types.Address) int {
 
 // GetState reads storage from multi-version memory or base state.
 func (w *mvStateWrapper) GetState(addr types.Address, key types.Hash) types.Hash {
+	// Own-write layer first (see GetBalance). Without this, a nested call's
+	// SLOAD after the same transaction's SSTORE (reentrancy-guard pattern)
+	// reads baseState's stale value and the guard never engages.
+	if val, ok := w.ownWrite(storageKeyWrapper{addr, key}); ok {
+		if value, isHash := val.(types.Hash); isHash {
+			w.recordRead(storageKeyWrapper{addr, key}, Version{TxIndex: w.txIndex, Incarnation: w.incarnation, Value: value})
+			return value
+		}
+	}
+
 	value, version, found := w.mvMemory.ReadStorage(addr, key, w.txIndex)
 	if found {
 		w.recordRead(storageKeyWrapper{addr, key}, version)
@@ -1308,6 +1438,7 @@ func (w *mvStateWrapper) GetState(addr types.Address, key types.Hash) types.Hash
 // SetState writes storage to multi-version memory.
 func (w *mvStateWrapper) SetState(addr types.Address, key, value types.Hash) {
 	w.mvMemory.WriteStorage(addr, key, w.txIndex, w.incarnation, value)
+	w.setPending(storageKeyWrapper{addr, key}, value)
 	w.recordWrite(storageKeyWrapper{addr, key}, value)
 }
 
@@ -1358,6 +1489,11 @@ func (w *mvStateWrapper) RevertToSnapshot(id int) {
 	if snap.readLen < len(w.readSet) {
 		w.readSet = w.readSet[:snap.readLen]
 	}
+
+	// FIX(run-02): Re-derive the own-write pending cache from the truncated
+	// write set so reverted writes stop being visible to intra-tx reads.
+	// (Caller holds w.mu, hence the Locked variant.)
+	w.rebuildPendingLocked()
 
 	// R36-P1-QVMP-02 FIX: Replay pre-snapshot writes to mvMemory.
 	// DeleteVersion removed ALL versions (including pre-snapshot ones),

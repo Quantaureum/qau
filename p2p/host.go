@@ -35,6 +35,7 @@ import (
 	"github.com/quantaureum/qau/p2p/discover"
 	"github.com/quantaureum/qau/p2p/enode"
 	"github.com/quantaureum/qau/p2p/gossipsub"
+	"github.com/quantaureum/qau/params"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -93,6 +94,12 @@ const (
 	// flooding. Legitimate peers that need more concurrent inbound
 	// handshakes should use distinct IPs.
 	defaultMaxPerIPHandshakes = 3
+
+	// defaultMaxPerPrefixHandshakes caps concurrent inbound PQ handshakes
+	// per source prefix (/24 for IPv4, /64 for IPv6). Without it an attacker
+	// controlling several addresses in one routine /64 can bypass the
+	// per-IP limit and occupy every handshakeSem slot.
+	defaultMaxPerPrefixHandshakes = 8
 
 	// defaultMaxPerIPMessages caps the number of post-handshake messages
 	// a single remote IP may send per second. P2P-R12-M02 (2026-07-20):
@@ -189,39 +196,62 @@ const (
 // could hold all 32 slots for the full handshake timeout. This limiter
 // provides the missing pre-handshake per-IP admission control.
 type perIPHandshakeLimiter struct {
-	mu       sync.Mutex
-	counts   map[string]int
-	maxPerIP int
+	mu           sync.Mutex
+	counts       map[string]int
+	prefixCounts map[string]int
+	maxPerIP     int
+	maxPerPrefix int
 }
 
 func newPerIPHandshakeLimiter(maxPerIP int) *perIPHandshakeLimiter {
+	maxPerPrefix := defaultMaxPerPrefixHandshakes
+	if maxPerPrefix < maxPerIP {
+		maxPerPrefix = maxPerIP
+	}
 	return &perIPHandshakeLimiter{
-		counts:   make(map[string]int),
-		maxPerIP: maxPerIP,
+		counts:       make(map[string]int),
+		prefixCounts: make(map[string]int),
+		maxPerIP:     maxPerIP,
+		maxPerPrefix: maxPerPrefix,
 	}
 }
 
-// acquire returns true if the IP is below the per-IP cap and increments
-// the in-flight count. Returns false if the IP is already at the cap.
+// acquire returns true if the IP and its source prefix are below their caps
+// and increments the in-flight counts. Returns false if either is at the cap.
 func (l *perIPHandshakeLimiter) acquire(ip string) bool {
+	prefix := subnetKeyFromIP(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.counts[ip] >= l.maxPerIP {
 		return false
 	}
+	if prefix != "" && l.prefixCounts[prefix] >= l.maxPerPrefix {
+		return false
+	}
 	l.counts[ip]++
+	if prefix != "" {
+		l.prefixCounts[prefix]++
+	}
 	return true
 }
 
-// release decrements the in-flight count for the IP. Safe to call even if
-// the count is already zero (defensive — the caller uses defer).
+// release decrements the in-flight counts for the IP and its prefix. Safe to
+// call even if the count is already zero (defensive — the caller uses defer).
 func (l *perIPHandshakeLimiter) release(ip string) {
+	prefix := subnetKeyFromIP(ip)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.counts[ip] > 0 {
 		l.counts[ip]--
 		if l.counts[ip] == 0 {
 			delete(l.counts, ip)
+		}
+	}
+	if prefix != "" {
+		if l.prefixCounts[prefix] > 1 {
+			l.prefixCounts[prefix]--
+		} else {
+			delete(l.prefixCounts, prefix)
 		}
 	}
 }
@@ -420,7 +450,7 @@ type Host struct {
 	// allowing a malicious peer to inject arbitrary cell data matched
 	// to the wrong request, or to starve a specific sampler by
 	// pre-empting its response.
-	dasPending   map[uint64]chan PeerMessage
+	dasPending   map[uint64]dasPendingRequest
 	dasPendingMu sync.Mutex
 
 	// P1-1 (2026-07-14): Shard protocol channels
@@ -900,7 +930,7 @@ func NewHost(cfg *Config) (*Host, error) {
 		tssCh:                make(chan PeerMessage, 4096),
 		qtdSealCh:            make(chan PeerMessage, 4096),
 		dasReqCh:             make(chan PeerMessage, 100),
-		dasPending:           make(map[uint64]chan PeerMessage),
+		dasPending:           make(map[uint64]dasPendingRequest),
 		shardBlockCh:         make(chan []byte, 200),
 		shardBlockReqCh:      make(chan PeerMessage, 50),
 		shardBlockRespCh:     make(chan PeerMessage, 50),
@@ -1057,6 +1087,7 @@ func NewHost(cfg *Config) (*Host, error) {
 
 	// Phase 2: Initialize GossipSub router for topic-based message propagation
 	h.gossipSubRouter = gossipsub.NewGossipSub(nil, h)
+	h.gossipSubRouter.SetMessageValidator(h)
 
 	return h, nil
 }
@@ -1361,6 +1392,36 @@ const crlRateLimitInterval = 5 * time.Minute
 // unbounded memory growth from sybil peers. R15-CRIT-001.
 const crlRateLimitMaxEntries = 10000
 
+// maxCRLSnapshotSize caps the CRL snapshot payload size to prevent OOM from a
+// malicious peer sending a huge snapshot.
+const maxCRLSnapshotSize = 1 << 20 // 1MB
+
+// ValidateMessage implements gossipsub.TopicMessageValidator. It rejects
+// CRL-topic messages that fail the same issuer authentication enforced by
+// handleCRLMessage so they are never delivered or forwarded to mesh peers.
+func (h *Host) ValidateMessage(msg *gossipsub.Message) error {
+	if msg == nil || msg.Topic != gossipsub.TopicCRL {
+		return nil
+	}
+	if h.certManager == nil {
+		return fmt.Errorf("crl: certificate manager unavailable")
+	}
+	if len(msg.Data) == 0 {
+		return fmt.Errorf("crl: empty snapshot")
+	}
+	if len(msg.Data) > maxCRLSnapshotSize {
+		return fmt.Errorf("crl: snapshot too large (%d bytes)", len(msg.Data))
+	}
+	var snap CRLSnapshot
+	if err := json.Unmarshal(msg.Data, &snap); err != nil {
+		return fmt.Errorf("crl: invalid snapshot encoding: %w", err)
+	}
+	if !h.crlAuthorizeIssuer(PeerID(msg.From), &snap) {
+		return fmt.Errorf("crl: issuer not authorized")
+	}
+	return nil
+}
+
 // handleCRLMessage is the GossipSub handler for incoming CRL snapshot
 // messages. It unmarshals the snapshot, enforces per-peer rate limiting,
 // authenticates the issuer (signature or trusted-peer authorization),
@@ -1388,10 +1449,7 @@ func (h *Host) handleCRLMessage(msg *gossipsub.Message) {
 		return
 	}
 	// Defense-in-depth: cap the snapshot size to prevent OOM from a
-	// malicious peer sending a huge snapshot. A CRL with 1M revoked
-	// serials would be ~50MB (each serial is ~20 chars + timestamp);
-	// 1MB is more than enough for any realistic CRL.
-	const maxCRLSnapshotSize = 1 << 20 // 1MB
+	// malicious peer sending a huge snapshot.
 	if len(msg.Data) > maxCRLSnapshotSize {
 		logging.Global().Warn("Dropping oversized CRL snapshot",
 			map[string]any{"size": len(msg.Data), "max": maxCRLSnapshotSize})
@@ -1599,29 +1657,48 @@ func (h *Host) encryptionKeyRotationLoop() {
 		case <-h.ctx.Done():
 			return
 		case <-ticker.C:
-			h.peersMu.RLock()
-			peers := make([]*Peer, 0, len(h.peers))
-			for _, peer := range h.peers {
-				if peer.Connected {
-					peers = append(peers, peer)
-				}
-			}
-			h.peersMu.RUnlock()
-			for _, peer := range peers {
-				if encConn, ok := peer.Conn.(*encryptedConn); ok {
-					if err := encConn.RotateKeys(); err != nil {
-						logging.Global().Debug("Key rotation failed, connection will reconnect", map[string]any{
-							"peer":  string(peer.ID),
-							"error": err.Error(),
-						})
-					} else {
-						logging.Global().Debug("Encryption key rotated successfully", map[string]any{
-							"peer": string(peer.ID),
-						})
-					}
-				}
-			}
+			h.rotatePeerKeysByReconnect()
 		}
+	}
+}
+
+// rotatePeerKeysByReconnect rotates the session keys of long-lived encrypted
+// connections. Audit run-10: the transport has no responder-side rekey
+// protocol, so an in-place client handshake on an established stream fails
+// and desynchronizes the connection. Closing the peer connections instead
+// forces a fresh full handshake (and therefore fresh session keys) on the
+// normal reconnect path.
+func (h *Host) rotatePeerKeysByReconnect() {
+	h.peersMu.Lock()
+	var reconnectAddrs []reconnectTarget
+	count := 0
+	for id, peer := range h.peers {
+		if !peer.Connected {
+			continue
+		}
+		if _, ok := peer.Conn.(*encryptedConn); !ok {
+			continue
+		}
+		peer.stop()
+		if peer.Conn != nil {
+			peer.Conn.Close() // #nosec G104 -- non-critical //nolint:errcheck
+		}
+		h.peerScorer.OnDisconnect(peer.ID, true)
+		count++
+		if peer.Addr != "" && !h.isBootstrapAddr(peer.Addr) {
+			reconnectAddrs = append(reconnectAddrs, reconnectTarget{addr: peer.Addr, id: peer.ID})
+		}
+		delete(h.peers, id)
+	}
+	h.peersMu.Unlock()
+
+	if count == 0 {
+		return
+	}
+	logging.Global().Info("P2P key rotation: disconnected peers to force fresh session keys",
+		map[string]any{"peer_count": count, "reconnect_candidates": len(reconnectAddrs)})
+	if len(reconnectAddrs) > 0 {
+		go h.reconnectAfterCertRotation(reconnectAddrs)
 	}
 }
 
@@ -2682,9 +2759,12 @@ func (h *Host) acceptLoop() {
 						metrics.Global().AddHandshakeFailure()
 						return
 					}
+					// Configures per-IP and per-prefix admission before any
+					// handshake slot is taken, so one IPv6 /64 cannot occupy
+					// the entire handshakeSem pool.
 					if !h.perIPLimiter.acquire(ip) {
 						rawConn.Close()
-						logging.Global().Warn("Inbound handshake rejected: per-IP limit exceeded (pre-handshake DoS protection)", map[string]any{
+						logging.Global().Warn("Inbound handshake rejected: per-IP/per-prefix limit exceeded (pre-handshake DoS protection)", map[string]any{
 							"addr": rawConn.RemoteAddr().String(),
 							"ip":   ip,
 						})
@@ -2920,12 +3000,7 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 					"peerID":      string(peerID),
 					"existingDir": existing.Direction.String(),
 				})
-				conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
-				if !h.isBootstrapPeer(peerID) {
-					// Release the sybil-resistance IP quota charged by CheckConnection.
-					h.sybilResistance.OnDisconnect(peerID, peer.Addr)
-				}
-				return fmt.Errorf("duplicate connection: keeping existing")
+				return h.rejectDuplicatePeer(peer)
 			}
 		} else {
 			if dir == DirInbound {
@@ -2945,12 +3020,7 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 					"peerID":      string(peerID),
 					"existingDir": existing.Direction.String(),
 				})
-				conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
-				if !h.isBootstrapPeer(peerID) {
-					// Release the sybil-resistance IP quota charged by CheckConnection.
-					h.sybilResistance.OnDisconnect(peerID, peer.Addr)
-				}
-				return fmt.Errorf("duplicate connection: keeping existing")
+				return h.rejectDuplicatePeer(peer)
 			}
 		}
 	} else {
@@ -2970,6 +3040,23 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 	go h.writeLoop(peer)
 
 	return nil
+}
+
+// rejectDuplicatePeer tears down a newly-created peer that lost duplicate
+// connection resolution. The peer's child context is canceled (run-19: it was
+// previously left registered under h.ctx for the host's lifetime), the
+// connection is closed, and the sybil-resistance IP quota is released.
+func (h *Host) rejectDuplicatePeer(peer *Peer) error {
+	if peer != nil {
+		peer.stop()
+		if peer.Conn != nil {
+			peer.Conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
+		}
+		if !h.isBootstrapPeer(peer.ID) {
+			h.sybilResistance.OnDisconnect(peer.ID, peer.Addr)
+		}
+	}
+	return fmt.Errorf("duplicate connection: keeping existing")
 }
 
 func (h *Host) isBootstrapPeer(id PeerID) bool {
@@ -3246,7 +3333,7 @@ func (h *Host) verifyPeerProofOfWork(conn net.Conn, peerID PeerID) error {
 	// we add an explicit assertion here as a safety net. If DevMode+Mainnet somehow reaches
 	// this code, we MUST fail rather than silently bypass security.
 	if h.config.DevMode {
-		if h.config.NetworkID == 1668 { // MainnetNetworkID
+		if params.IsProduction(h.config.NetworkID) {
 			// SECURITY: This should NEVER happen due to node.go startup check, but if it does,
 			// we MUST fail hard rather than bypass PoW on mainnet.
 			logging.Error("SECURITY ASSERTION FAILED: DevMode is enabled on Mainnet! "+
@@ -3852,6 +3939,26 @@ func (h *Host) readLoop(peer *Peer) {
 			return
 		}
 
+		// AUDIT run-20: validate the declared length against the per-type
+		// validator BEFORE allocating or reading the payload. Rejecting here
+		// means the stream is not drained, so the connection is closed
+		// (the same handling as an over-MaxMsgSize length above).
+		if h.messageValidator != nil {
+			if verr := h.messageValidator.ValidateRawHeader(header); verr != nil {
+				logging.Global().Warn("readLoop: header validation failed, disconnecting peer", map[string]any{
+					"peerID":  string(peer.ID),
+					"addr":    peer.Addr,
+					"msgType": header[0] &^ MsgFlagCompressed,
+					"length":  length,
+					"error":   verr.Error(),
+				})
+				if h.handleMalformedMessageWithIP(peer.ID, peer.Addr, verr) {
+					h.peerScorer.RecordProtocolViolation(peer.ID)
+				}
+				return
+			}
+		}
+
 		payload := make([]byte, length)
 		if length > 0 {
 			if _, err := readFull(peer.Conn, payload); err != nil {
@@ -3871,6 +3978,19 @@ func (h *Host) readLoop(peer *Peer) {
 
 		msgType := header[0]
 		pureMsgType := msgType &^ MsgFlagCompressed
+
+		// AUDIT (run-21): enforce the per-type payload limit on the declared
+		// decompressed length before DecodeMessage allocates up to 16 MiB.
+		if msgType&MsgFlagCompressed != 0 {
+			if cerr := checkCompressedFrameSize(h.messageValidator, pureMsgType, payload); cerr != nil {
+				logging.Global().Warn("readLoop: compressed frame size check failed, disconnecting peer", map[string]any{
+					"peerID":  string(peer.ID),
+					"msgType": pureMsgType,
+					"error":   cerr.Error(),
+				})
+				return
+			}
+		}
 
 		{
 			// Host-level per-IP and per-peer rate budgets apply to ALL message
@@ -4010,6 +4130,12 @@ func readFull(conn net.Conn, buf []byte) (int, error) {
 	return total, nil
 }
 
+// maxHandshakeMessageSize bounds a single handshake frame and its decompressed
+// payload. Handshake messages are read before any PoW, QNR or challenge
+// verification, so a peer-declared length must not be allowed to claim the
+// general MaxMsgSize (10 MB) and allocate that much per handshake slot.
+const maxHandshakeMessageSize = 64 * 1024
+
 // readHandshakeMessage reads a complete P2P message during handshake using
 // readFull to prevent partial reads on TCP streams.
 // audit-fix R3-M6: replaces single conn.Read() calls that may return partial
@@ -4024,11 +4150,24 @@ func readHandshakeMessage(conn net.Conn) (*Message, error) {
 	if length > MaxMsgSize {
 		return nil, ErrMsgTooLarge
 	}
+	if length > maxHandshakeMessageSize {
+		return nil, fmt.Errorf("handshake message too large: %d bytes (max %d)", length, maxHandshakeMessageSize)
+	}
 
 	payload := make([]byte, length)
 	if length > 0 {
 		if _, err := readFull(conn, payload); err != nil {
 			return nil, fmt.Errorf("failed to read message payload: %w", err)
+		}
+	}
+
+	if header[0]&MsgFlagCompressed != 0 {
+		decodedLen, err := CompressedDecodedLen(payload)
+		if err != nil {
+			return nil, fmt.Errorf("handshake message: %w", err)
+		}
+		if decodedLen > maxHandshakeMessageSize {
+			return nil, fmt.Errorf("handshake message too large after decompression: %d bytes (max %d)", decodedLen, maxHandshakeMessageSize)
 		}
 	}
 
@@ -4189,14 +4328,52 @@ func (h *Host) writeLoop(peer *Peer) {
 	}
 }
 
+// checkCompressedFrameSize rejects a compressed frame whose declared
+// decompressed length exceeds the per-type payload limit, before allocation.
+func checkCompressedFrameSize(v *MessageValidator, pureMsgType uint8, payload []byte) error {
+	decoded, err := DecompressedSize(payload)
+	if err != nil {
+		return err
+	}
+	maxSize, err := v.GetMaxSizeForType(pureMsgType)
+	if err != nil {
+		return err
+	}
+	if uint64(decoded) > maxSize {
+		return fmt.Errorf("decoded size %d exceeds per-type max %d", decoded, maxSize)
+	}
+	return nil
+}
+
 // releaseLargeBytes subtracts a drained/dropped message's byte-accounting from
 // the per-peer large-send backlog (R113-SENDQ-MEMCAP). Only messages above
 // largeSendMsgBytes were counted on enqueue, so sub-1MB messages are a no-op.
 // Called from writeLoop only; the cap itself lives in SendRaw.
 func (p *Peer) releaseLargeBytes(data []byte) {
 	const largeSendMsgBytes = 1 << 20 // must match SendRaw
+	if n := int64(len(data)); n <= largeSendMsgBytes {
+		return
+	} else {
+		for {
+			cur := p.queuedLargeBytes.Load()
+			next := cur - n
+			if next < 0 {
+				next = 0
+			}
+			if p.queuedLargeBytes.CompareAndSwap(cur, next) {
+				return
+			}
+		}
+	}
+}
+
+// chargeLargeBytes adds a large message's size to the per-peer byte backlog.
+// Every sendCh enqueue path must charge so that releaseLargeBytes stays
+// symmetric (audit run-18).
+func (p *Peer) chargeLargeBytes(data []byte) {
+	const largeSendMsgBytes = 1 << 20 // must match SendRaw
 	if n := int64(len(data)); n > largeSendMsgBytes {
-		p.queuedLargeBytes.Add(-n)
+		p.queuedLargeBytes.Add(n)
 	}
 }
 
@@ -5124,7 +5301,7 @@ func (h *Host) handleDASProtocol(msg *Message) error {
 		// to the per-request pending channel registered by SendSampleRequest.
 		requestID := binary.BigEndian.Uint64(msg.Payload[0:8])
 		h.dasPendingMu.Lock()
-		ch, ok := h.dasPending[requestID]
+		pending, ok := h.dasPending[requestID]
 		h.dasPendingMu.Unlock()
 		if !ok {
 			// No pending channel for this RequestID. Common causes:
@@ -5136,17 +5313,30 @@ func (h *Host) handleDASProtocol(msg *Message) error {
 				map[string]any{"from": msg.From, "requestID": requestID})
 			return nil
 		}
+		// Only the peer the request was addressed to may fill the pending
+		// channel. Checking this before the enqueue prevents a forged frame
+		// from occupying the cap-1 channel and dropping the real response.
+		if msg.From != pending.expectedPeer {
+			logging.Global().Debug("handleDASProtocol: DASSampleResp from unexpected peer",
+				map[string]any{"from": msg.From, "expected": pending.expectedPeer, "requestID": requestID})
+			return nil
+		}
 		select {
-		case ch <- PeerMessage{From: msg.From, Type: msg.Type, Payload: msg.Payload}:
+		case pending.ch <- PeerMessage{From: msg.From, Type: msg.Type, Payload: msg.Payload}:
 		default:
 			logging.Global().Warn("handleDASProtocol: pending channel full, dropping sample response",
 				map[string]any{"from": msg.From, "requestID": requestID})
 		}
 	case MsgTypeDASAttestation, MsgTypeDASAggregateAttest:
-		// Attestations are bounded at 10KB (well under MaxMsgSize)
-		if len(msg.Payload) > 10*1024 {
+		// Type 52 is bounded at 10KB. Type 53 shares the validator's derived
+		// envelope bound so honest transition-mode aggregates are not dropped.
+		maxSize := 10 * 1024
+		if msg.Type == MsgTypeDASAggregateAttest {
+			maxSize = int(dasAggregateAttestMaxSize)
+		}
+		if len(msg.Payload) > maxSize {
 			logging.Global().Warn("handleDASProtocol: attestation too large",
-				map[string]any{"from": msg.From, "size": len(msg.Payload)})
+				map[string]any{"from": msg.From, "size": len(msg.Payload), "max": maxSize})
 			return nil
 		}
 		select {
@@ -5366,6 +5556,10 @@ func (h *Host) handleFindNode(msg *Message) {
 	h.sendToPeer(msg.From, neighborsMsg)
 }
 
+// maxNeighborsPerSubnet caps how many nodes from one /24 subnet are accepted
+// per Neighbors response (matches p2p/discover/udp.go's UDP cap).
+const maxNeighborsPerSubnet = 4
+
 func (h *Host) handleNeighbors(msg *Message) {
 	if h.discoverTable == nil {
 		return
@@ -5396,7 +5590,33 @@ func (h *Host) handleNeighbors(msg *Message) {
 	if len(nodes) > maxNodesPerMessage {
 		nodes = nodes[:maxNodesPerMessage]
 	}
+	// Sibling-control parity with the UDP NEIGHBORS handler
+	// (p2p/discover/udp.go): cap accepted nodes per /24 subnet per response.
+	subnetCounts := make(map[string]int, len(nodes))
 	for _, n := range nodes {
+		// Sibling-control parity with the UDP NEIGHBORS handler
+		// (p2p/discover/udp.go): pre-filter each advertised node with
+		// ValidateNodeID BEFORE touching the table. Table.addNodeInternal
+		// charges DecreaseReputation(n.ID(), 10) when ValidateNodeID fails,
+		// so feeding it attacker-fabricated (ID, unroutable-IP) pairs lets a
+		// connected peer poison the discovery reputation of arbitrary honest
+		// node IDs and block their table admission until the reputation
+		// decay cycle restores them. Dropping invalid nodes here keeps the
+		// misattributed penalty out of the table entirely.
+		if err := discover.ValidateNodeID(n); err != nil {
+			hostLog.Debug("handleNeighbors: dropping invalid node from Neighbors response",
+				map[string]any{"err": err.Error()})
+			continue
+		}
+		if ip := n.IP(); ip != nil {
+			subnet := subnetKeyFromIP(ip.String())
+			if subnetCounts[subnet] >= maxNeighborsPerSubnet {
+				hostLog.Debug("handleNeighbors: subnet cap reached, dropping node",
+					map[string]any{"subnet": subnet})
+				continue
+			}
+			subnetCounts[subnet]++
+		}
 		peerID := h.enodeIDToPeerID(n.ID())
 		if h.config.WhitelistOnly && !h.IsTrustedPeer(peerID) {
 			continue
@@ -5414,6 +5634,7 @@ func (h *Host) sendToPeer(peerID PeerID, data []byte) {
 	}
 	select {
 	case peer.sendCh <- data:
+		peer.chargeLargeBytes(data)
 	default:
 	}
 }
@@ -6101,8 +6322,15 @@ func (h *Host) SubscribeDASRequests() <-chan PeerMessage {
 	return h.dasReqCh
 }
 
+// dasPendingRequest binds a pending DAS response channel to the peer that
+// was asked for the sample.
+type dasPendingRequest struct {
+	ch           chan PeerMessage
+	expectedPeer PeerID
+}
+
 // RegisterDASResponseChannel registers a pending channel for a DAS sample
-// response with the given RequestID.
+// response with the given RequestID and expected responder.
 // P1-12 (RPC-H1, 2026-07-19): Replaces the deprecated shared
 // SubscribeDASResponses() channel. SendSampleRequest calls this before
 // sending the request so that handleDASProtocol can route the response
@@ -6117,10 +6345,10 @@ func (h *Host) SubscribeDASRequests() <-chan PeerMessage {
 // given uint64 space), the existing channel is overwritten — the prior
 // caller will simply time out and unregister. This is acceptable for
 // an error path that should never occur in practice.
-func (h *Host) RegisterDASResponseChannel(requestID uint64) chan PeerMessage {
+func (h *Host) RegisterDASResponseChannel(requestID uint64, expectedPeer PeerID) chan PeerMessage {
 	ch := make(chan PeerMessage, 1)
 	h.dasPendingMu.Lock()
-	h.dasPending[requestID] = ch
+	h.dasPending[requestID] = dasPendingRequest{ch: ch, expectedPeer: expectedPeer}
 	h.dasPendingMu.Unlock()
 	return ch
 }
@@ -6422,6 +6650,7 @@ func (h *Host) BroadcastRaw(ctx context.Context, data []byte) error {
 		}
 		select {
 		case peer.sendCh <- data:
+			peer.chargeLargeBytes(data)
 		default:
 			// Channel full, skip
 		}
@@ -7036,6 +7265,7 @@ func (h *Host) SendBlockToPeer(peerID PeerID, data []byte) error {
 
 	select {
 	case peer.sendCh <- msg:
+		peer.chargeLargeBytes(msg)
 		return nil
 	default:
 		return fmt.Errorf("send channel full for peer %s", peerID)
@@ -7059,6 +7289,7 @@ func (h *Host) SendBatchToPeer(peerID PeerID, data []byte) error {
 
 	select {
 	case peer.sendCh <- msg:
+		peer.chargeLargeBytes(msg)
 		return nil
 	default:
 		return fmt.Errorf("send channel full for peer %s", peerID)
@@ -7118,6 +7349,7 @@ func (h *Host) SendRaw(peerID PeerID, data []byte) error {
 				}
 				select {
 				case peer.sendCh <- data:
+					peer.chargeLargeBytes(data)
 				default:
 				}
 			}(peerID, data)
@@ -7127,6 +7359,7 @@ func (h *Host) SendRaw(peerID PeerID, data []byte) error {
 
 	select {
 	case peer.sendCh <- data:
+		peer.chargeLargeBytes(data)
 		return nil
 	default:
 		return fmt.Errorf("send channel full for peer %s", peerID)
@@ -7165,6 +7398,7 @@ func (h *Host) broadcast(msgType uint8, data []byte) error {
 					time.Sleep(delay)
 					select {
 					case p.sendCh <- m:
+						p.chargeLargeBytes(m)
 					default:
 					}
 				}(peer, msgCopy)
@@ -7174,6 +7408,7 @@ func (h *Host) broadcast(msgType uint8, data []byte) error {
 		}
 		select {
 		case peer.sendCh <- msg:
+			peer.chargeLargeBytes(msg)
 			sent++
 		default:
 			skipped++

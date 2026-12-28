@@ -67,8 +67,6 @@ const (
 	// GHSA-xwvp-f45j-9xvq (H-11): MultisigV2 performs permanent storage
 	// writes and a full Dilithium3 verification. Price both instead of a flat
 	// underpriced tariff.
-	multisigV2StorageWriteGas = 20000
-	multisigV2VerifyGas       = 80000
 )
 
 // MultisigV2Precompiled is the V2 0x67 contract. It implements
@@ -100,12 +98,38 @@ func (c *MultisigV2Precompiled) IsStateful() bool { return true }
 
 var _ StatefulPrecompiledContract = (*MultisigV2Precompiled)(nil)
 
-// RequiredGas reports the gas schedule for a given calldata prefix. Mirrors
-// the legacy semantics: the first byte selects the action; <4 bytes is a
-// query and only charged the cheap query cost.
+// multisigV2SlotWriteGas prices each storage slot written by the registry/
+// proposal handlers, matching the QVM SSTORE set cost so persistent state bloat
+// is paid for (AUDIT run-09).
+const multisigV2SlotWriteGas uint64 = 20000
+
+// multisigV2DilithiumVerifyGas prices the Dilithium3 signature verification
+// performed by approveProposalV2, matching the dedicated dilithiumVerify
+// precompile (AUDIT run-15).
+const multisigV2DilithiumVerifyGas uint64 = 500000
+
+// RequiredGas reports the gas schedule for a given calldata prefix. The first
+// byte selects the action; <4 bytes is a query and only charged the cheap query
+// cost. registerWallet/createProposal add per-slot charges proportional to the
+// storage writes their handlers perform (2+signerCount wallet slots and
+// 10+ceil(dataLen/32) proposal slots).
 func (c *MultisigV2Precompiled) RequiredGas(input []byte) uint64 {
 	if len(input) < 4 {
 		return MultisigV2GasQuery
+	}
+	if !MultisigV2GasPricingEnabled() {
+		switch input[0] {
+		case MultisigV2FuncRegisterWallet:
+			return MultisigV2GasRegister
+		case MultisigV2FuncCreateProposal:
+			return MultisigV2GasCreate
+		case MultisigV2FuncApproveProposal:
+			return MultisigV2GasApprove
+		case MultisigV2FuncExecuteProposal:
+			return MultisigV2GasExecute
+		default:
+			return MultisigV2GasQuery
+		}
 	}
 	switch input[0] {
 	case MultisigV2FuncRegisterWallet:
@@ -118,7 +142,7 @@ func (c *MultisigV2Precompiled) RequiredGas(input []byte) uint64 {
 			}
 			signers = uint64(n)
 		}
-		return uint64(MultisigV2GasRegister) + (signers+3)*multisigV2StorageWriteGas
+		return uint64(MultisigV2GasRegister) + (signers+3)*multisigV2SlotWriteGas
 	case MultisigV2FuncCreateProposal:
 		// Ten fixed metadata writes plus one 32-byte slot per callData chunk.
 		chunks := uint64(0)
@@ -129,13 +153,13 @@ func (c *MultisigV2Precompiled) RequiredGas(input []byte) uint64 {
 			}
 			chunks = (uint64(dataLen) + 31) / 32
 		}
-		return uint64(MultisigV2GasCreate) + (10+chunks)*multisigV2StorageWriteGas
+		return uint64(MultisigV2GasCreate) + (10+chunks)*multisigV2SlotWriteGas
 	case MultisigV2FuncApproveProposal:
 		// Bitmap + status writes plus a full Dilithium3 verification.
-		return uint64(MultisigV2GasApprove) + 2*multisigV2StorageWriteGas + multisigV2VerifyGas
+		return uint64(MultisigV2GasApprove) + 2*multisigV2SlotWriteGas + multisigV2DilithiumVerifyGas
 	case MultisigV2FuncExecuteProposal:
 		// One status write (external call gas is charged by the caller frame).
-		return uint64(MultisigV2GasExecute) + multisigV2StorageWriteGas
+		return uint64(MultisigV2GasExecute) + multisigV2SlotWriteGas
 	default:
 		return MultisigV2GasQuery
 	}

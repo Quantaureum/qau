@@ -77,8 +77,9 @@ type realDistributedDKGRunner struct {
 	s2 PolyVec
 
 	// Messages received in Round1.
-	commitments map[int][]byte
-	pubContribs map[int][]byte
+	commitments     map[int][]byte
+	pubContribs     map[int][]byte
+	pubContribEvals map[int][][]byte
 
 	// Shares received in Round2 addressed to this participant (summed at Final, then Zeroize'd).
 	s1Shares map[int]PolyVec
@@ -95,14 +96,15 @@ type realDistributedDKGRunner struct {
 // session begins; the runner validates every message against sessionID.
 func NewRealDistributedDKGRunner(sessionID []byte, rho [32]byte) DistributedDKGRunner {
 	return &realDistributedDKGRunner{
-		sessionID:   append([]byte(nil), sessionID...),
-		rho:         rho,
-		state:       dkgStateIdle,
-		commitments: make(map[int][]byte),
-		pubContribs: make(map[int][]byte),
-		s1Shares:    make(map[int]PolyVec),
-		s2Shares:    make(map[int]PolyVec),
-		t0Shares:    make(map[int]PolyVec),
+		sessionID:       append([]byte(nil), sessionID...),
+		rho:             rho,
+		state:           dkgStateIdle,
+		commitments:     make(map[int][]byte),
+		pubContribs:     make(map[int][]byte),
+		pubContribEvals: make(map[int][][]byte),
+		s1Shares:        make(map[int]PolyVec),
+		s2Shares:        make(map[int]PolyVec),
+		t0Shares:        make(map[int]PolyVec),
 	}
 }
 
@@ -258,6 +260,17 @@ func (r *realDistributedDKGRunner) InitiateRound1(participantID, threshold, tota
 		return nil, fmt.Errorf("dkg: feldman commitment set: %w", err)
 	}
 
+	// Binding: publish t_i(x) = A·P_i(x) + Q_i(x) for every participant point
+	// so PubContribution (= t_i(0)) is verifiable against the shares later
+	// derived from the committed splitting polynomials.
+	evals, err := contributionEvaluations(aMat, store, threshold, totalParticipants)
+	if err != nil {
+		zeroizePolyVec(s1)
+		zeroizePolyVec(s2)
+		zeroizeFeldmanStore(store)
+		return nil, err
+	}
+
 	r.pid = participantID
 	r.threshold = threshold
 	r.total = totalParticipants
@@ -268,9 +281,10 @@ func (r *realDistributedDKGRunner) InitiateRound1(participantID, threshold, tota
 	r.state = dkgStateRound1
 
 	return &Round1CommitmentMessage{
-		ParticipantID:   participantID,
-		Commitment:      commitSet,
-		PubContribution: pubContrib,
+		ParticipantID:              participantID,
+		Commitment:                 commitSet,
+		PubContribution:            pubContrib,
+		PubContributionEvaluations: evals,
 	}, nil
 }
 
@@ -290,6 +304,113 @@ func (r *realDistributedDKGRunner) checkCommitmentWellFormed(msg *Round1Commitme
 	}
 	if _, err := VecFromBytes(msg.PubContribution, Dilithium3K); err != nil {
 		return fmt.Errorf("dkg: PubContribution undecodable: %w", err)
+	}
+	if err := verifyContributionBinding(msg.PubContribution, msg.PubContributionEvaluations, r.total, r.threshold); err != nil {
+		return err
+	}
+	return nil
+}
+
+// contributionAtPoint computes A·s1Share + s2Share in R_q.
+func contributionAtPoint(aMat [][]Poly, s1Share, s2Share PolyVec) PolyVec {
+	out := ComputeW(aMat, s1Share)
+	for i := range out {
+		if i < len(s2Share) {
+			out[i].Add(&out[i], &s2Share[i])
+		}
+	}
+	for i := range out {
+		out[i].Reduce()
+	}
+	return out
+}
+
+// contributionEvaluations computes t_i(x) = A·P_i(x) + Q_i(x) for
+// x = 1..total from the splitting polynomials in store.
+func contributionEvaluations(aMat [][]Poly, store *feldmanBlindStore, threshold, total int) ([][]byte, error) {
+	s1Shares, err := feldmanSplitPolyVec(store.s1Polys, Dilithium3L, threshold, total)
+	if err != nil {
+		return nil, fmt.Errorf("dkg: split s1 for contribution evaluations: %w", err)
+	}
+	s2Shares, err := feldmanSplitPolyVec(store.s2Polys, Dilithium3K, threshold, total)
+	if err != nil {
+		return nil, fmt.Errorf("dkg: split s2 for contribution evaluations: %w", err)
+	}
+	evals := make([][]byte, total)
+	for x := 1; x <= total; x++ {
+		s1x := reduceFullShareToQ(s1Shares[x])
+		s2x := reduceFullShareToQ(s2Shares[x])
+		tx := contributionAtPoint(aMat, s1x, s2x)
+		evals[x-1] = VecToBytes(tx)
+		zeroizePolyVec(s1x)
+		zeroizePolyVec(s2x)
+		zeroizePolyVec(tx)
+		zeroizeFullPolyVec(s1Shares[x])
+		zeroizeFullPolyVec(s2Shares[x])
+	}
+	return evals, nil
+}
+
+// interpolationWeights returns the Lagrange coefficients at x for the
+// polynomial through the points 0..d-1 over Z_q.
+func interpolationWeights(d, x int) []int64 {
+	weights := make([]int64, d)
+	xm := int64(x) % Q
+	for j := 0; j < d; j++ {
+		num := int64(1)
+		den := int64(1)
+		for m := 0; m < d; m++ {
+			if m == j {
+				continue
+			}
+			num = (num * ((xm - int64(m) + Q) % Q)) % Q
+			den = (den * ((int64(j) - int64(m) + Q) % Q)) % Q
+		}
+		weights[j] = (num * modInverse(den, Q)) % Q
+	}
+	return weights
+}
+
+// verifyContributionBinding binds PubContribution (= t_i(0)) to the
+// published evaluations t_i(1..total): all points must lie on one polynomial
+// of degree < threshold, so the constant term cannot be substituted
+// independently of the evaluations that recipients check against their shares.
+func verifyContributionBinding(pubContrib []byte, evals [][]byte, total, threshold int) error {
+	if threshold < 2 || threshold > total {
+		return ErrDKGInvalidThreshold
+	}
+	if len(evals) != total {
+		return fmt.Errorf("dkg: PubContributionEvaluations count %d, want %d", len(evals), total)
+	}
+	pts := make([]PolyVec, total+1)
+	c0, err := VecFromBytes(pubContrib, Dilithium3K)
+	if err != nil {
+		return fmt.Errorf("dkg: PubContribution undecodable: %w", err)
+	}
+	pts[0] = c0
+	for x := 1; x <= total; x++ {
+		if len(evals[x-1]) != Dilithium3K*N*3 {
+			return fmt.Errorf("dkg: PubContributionEvaluations[%d] length %d, want %d", x-1, len(evals[x-1]), Dilithium3K*N*3)
+		}
+		v, derr := VecFromBytes(evals[x-1], Dilithium3K)
+		if derr != nil {
+			return fmt.Errorf("dkg: PubContributionEvaluations[%d] undecodable: %w", x-1, derr)
+		}
+		pts[x] = v
+	}
+	for x := threshold; x <= total; x++ {
+		weights := interpolationWeights(threshold, x)
+		for p := 0; p < Dilithium3K; p++ {
+			for c := 0; c < N; c++ {
+				var sum int64
+				for j := 0; j < threshold; j++ {
+					sum = (sum + int64(pts[j][p][c])*weights[j]) % Q
+				}
+				if int32(sum) != pts[x][p][c] {
+					return fmt.Errorf("dkg: PubContributionEvaluations inconsistent with PubContribution at x=%d", x)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -311,6 +432,11 @@ func (r *realDistributedDKGRunner) SubmitCommitment(msg *Round1CommitmentMessage
 	}
 	r.commitments[msg.ParticipantID] = append([]byte(nil), msg.Commitment...)
 	r.pubContribs[msg.ParticipantID] = append([]byte(nil), msg.PubContribution...)
+	evals := make([][]byte, len(msg.PubContributionEvaluations))
+	for i, ev := range msg.PubContributionEvaluations {
+		evals[i] = append([]byte(nil), ev...)
+	}
+	r.pubContribEvals[msg.ParticipantID] = evals
 	return nil
 }
 
@@ -509,6 +635,24 @@ func (r *realDistributedDKGRunner) SubmitShare(msg *Round1OpenMessage) error {
 	myT0 := make(PolyVec, Dilithium3K)
 	copy(myT0, expT0[r.pid])
 	zeroizePolyVec(expT0[r.pid])
+
+	// Binding check: our VSS-verified shares must reproduce the sender's
+	// published evaluation t_i(pid), which (together with the consistency
+	// check in checkCommitmentWellFormed) binds PubContribution = t_i(0).
+	senderEvals, ok := r.pubContribEvals[sender]
+	if !ok || len(senderEvals) != r.total {
+		return fmt.Errorf("%w: missing contribution evaluations for pid=%d", ErrDKGShareMismatch, sender)
+	}
+	aMat, aerr := ComputeA(r.rho[:], Dilithium3K, Dilithium3L)
+	if aerr != nil {
+		return fmt.Errorf("dkg: ComputeA: %w", aerr)
+	}
+	tAtPid := contributionAtPoint(aMat, myS1, myS2)
+	if !bytes.Equal(senderEvals[r.pid-1], VecToBytes(tAtPid)) {
+		zeroizePolyVec(tAtPid)
+		return fmt.Errorf("%w: sender pid=%d contribution evaluation mismatch at x=%d", ErrDKGShareMismatch, sender, r.pid)
+	}
+	zeroizePolyVec(tAtPid)
 
 	r.s1Shares[sender] = myS1
 	r.s2Shares[sender] = myS2

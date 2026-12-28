@@ -526,6 +526,23 @@ func (alm *AssetLockManager) LockAsset(ctx context.Context, lock *AssetLock) err
 	}
 
 	lock.Status = LockStatusPending
+	// AUDIT (2026-12-24, run-08): the HTTP API decodes the request body
+	// directly into AssetLock, so clear every server-managed lifecycle and
+	// evidence field. Only the server may populate them; a caller-planted
+	// BurnProof would otherwise satisfy the BRIDGE-H06 refund gate.
+	lock.LockTxHash = ""
+	lock.MintTxHash = ""
+	lock.BurnTxHash = ""
+	lock.UnlockTxHash = ""
+	lock.LockedAt = 0
+	lock.MintedAt = 0
+	lock.BurnedAt = 0
+	lock.UnlockedAt = 0
+	lock.FailedAt = 0
+	lock.FailedReason = ""
+	lock.RefundedAt = 0
+	lock.RefundTxHash = ""
+	lock.BurnProof = nil
 	// QNT-08: lock.CreatedAt is supplied (and signed) by the caller; the
 	// server must not overwrite it or the OwnerAuth signature would no
 	// longer match the stored lock.
@@ -1963,12 +1980,18 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	// of only receipt-status + contract-whitelist match. Each field is
 	// reproduced from BurnProof's struct so the request mirrors exactly
 	// what the caller of RefundFailedLockWithBurnProof attested to.
+	// Bind the burn to the lock being refunded: the verified on-chain
+	// beneficiary must be the lock's owner (the refund target), and the
+	// adapter receives the lock's token/owner context. All values are derived
+	// from the lock, NOT from the caller-supplied proof.
+	var burnBeneficiary types.Address
 	var refundToken types.Address
 	var refundOwner types.Address
 	alm.mu.RLock()
-	if l, ok := alm.locks[lockID]; ok && l != nil {
-		refundToken = l.TokenAddress
-		refundOwner = l.Owner
+	if boundLock, ok := alm.locks[lockID]; ok && boundLock != nil {
+		burnBeneficiary = boundLock.Owner
+		refundToken = boundLock.TokenAddress
+		refundOwner = boundLock.Owner
 	}
 	alm.mu.RUnlock()
 	burnReq := &BurnVerificationRequest{
@@ -1978,7 +2001,7 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 		ValidatorAddr: proof.ValidatorAddr,
 		FundingEpoch:  proof.FundingEpoch,
 		Signature:     proof.Signature,
-		Beneficiary:   proof.Beneficiary,
+		Beneficiary:   burnBeneficiary,
 		LockID:        lockID,
 		Token:         refundToken,
 		Owner:         refundOwner,
@@ -2045,6 +2068,13 @@ func (alm *AssetLockManager) RefundFailedLockWithBurnProof(ctx context.Context, 
 	if lock.Amount == nil || proof.Amount.Cmp(lock.Amount) != 0 {
 		alm.mu.Unlock()
 		return fmt.Errorf("burn proof amount mismatch: proof=%s, lock.Amount=%s (BRIDGE-H06)", proof.Amount.String(), lock.Amount.String())
+	}
+	// The burned asset must have been the wrapped asset this lock minted: the
+	// adapter verified the burn beneficiary captured before the write lock
+	// was taken, so re-check it against the lock as it stands now.
+	if lock.Owner != burnReq.Beneficiary {
+		alm.mu.Unlock()
+		return fmt.Errorf("burn beneficiary %x does not match lock owner %x: burn proof is not bound to this lock (GHSA-25c4)", burnReq.Beneficiary[:8], lock.Owner[:8])
 	}
 	// Idempotent retry: if a burn proof is already attached, the new
 	// proof must match it EXACTLY. Any difference is rejected to prevent
