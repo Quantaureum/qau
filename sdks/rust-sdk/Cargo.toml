@@ -25,7 +25,7 @@ hex = "0.4"
 bip39 = "2"
 tiny-keccak = { version = "2", features = ["keccak"] }
 bytes = "1.11.1"
-hmac = "0.12"
+hmac = "0.13"
 getrandom = "0.4"
 
 [dev-dependencies]
