@@ -1498,16 +1498,13 @@ func (api *MultisigAPI) ApproveProposal(ctx context.Context, params json.RawMess
 		// engine. Fail-closed: if the precompile bridge is not wired, the
 		// proposal stays Approved and the operator must execute via an
 		// explicit qau_executeMultisigProposal (or on-chain tx).
-		if execErr := api.executeProposalViaPrecompile(proposal, signerAddr, proposalHash); execErr != nil {
-			slog.Warn("auto-execute via V2 precompile failed (kept Approved, execute explicitly)",
-				"proposalHash", proposalHash.String(), "error", execErr)
-			api.multisigStore.RollbackExecution(proposalHash)
-		} else {
-			updatedProposal = api.multisigStore.GetProposal(proposalHash)
-			if updatedProposal == nil {
-				updatedProposal = proposal
-			}
-		}
+		// executeProposalViaPrecompile currently always fails closed: RPC
+		// execution cannot mutate consensus state outside a block. Keep the
+		// proposal Approved and require an explicit on-chain transaction.
+		execErr := api.executeProposalViaPrecompile(proposal, signerAddr, proposalHash)
+		slog.Warn("auto-execute via V2 precompile failed (kept Approved, execute explicitly)",
+			"proposalHash", proposalHash.String(), "error", execErr)
+		api.multisigStore.RollbackExecution(proposalHash)
 	}
 
 	return api.proposalToMap(updatedProposal), nil
@@ -1685,21 +1682,9 @@ func (api *MultisigAPI) ExecuteProposal(ctx context.Context, params json.RawMess
 	// -layer rollback (plus its CRITICAL-log-both-fail path) allowed the
 	// local ledger to drift. Fail-closed: without the precompile bridge
 	// wired, execution is refused outright instead of mutating local state.
-	if err := api.executeProposalViaPrecompile(proposal, proposal.WalletAddr, proposalHash); err != nil {
-		api.multisigStore.RollbackExecution(proposalHash)
-		return nil, NewErrorWithData(ErrCodeInternal, "multisig execution via V2 precompile failed", err.Error())
-	}
-
-	if err := api.multisigStore.MarkExecuted(proposalHash); err != nil {
-		return nil, NewErrorWithData(ErrCodeInternal, "failed to mark executed", err.Error())
-	}
-
-	updatedProposal := api.multisigStore.GetProposal(proposalHash)
-	if updatedProposal == nil {
-		return nil, NewError(ErrCodeInternal, "proposal disappeared after execution")
-	}
-
-	return api.proposalToMap(updatedProposal), nil
+	execErr = api.executeProposalViaPrecompile(proposal, proposal.WalletAddr, proposalHash)
+	api.multisigStore.RollbackExecution(proposalHash)
+	return nil, NewErrorWithData(ErrCodeInternal, "multisig execution via V2 precompile failed", execErr.Error())
 }
 
 // buildExecuteProposalInputV2 builds the calldata for the V2 (0x67)
