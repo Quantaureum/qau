@@ -4240,6 +4240,32 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 					})
 					continue
 				}
+				// R29: the retry dispatch path must record the durable
+				// execution claim too, so a crash after the target-chain call
+				// cannot make a restart re-execute a delivered message.
+				if claimer, ok := q.store.(interface{ MarkExecutionClaimed(string) error }); ok {
+					if err := claimer.MarkExecutionClaimed(msg.ID); err != nil {
+						q.mu.Lock()
+						if internalMsg, ok := q.messages[msg.ID]; ok && internalMsg.Status == MessageStatusExecuting {
+							internalMsg.Status = MessageStatusVerified
+							delete(q.messagesByStatus[MessageStatusExecuting], msg.ID)
+							q.ensureStatusMap(MessageStatusVerified)[msg.ID] = true
+						}
+						msg.Status = MessageStatusVerified
+						q.mu.Unlock()
+						if rbErr := q.store.UpdateMessageStatus(q.ctx, msg.ID, MessageStatusExecuting, MessageStatusVerified); rbErr != nil {
+							q.logger.Warn("failed to revert EXECUTING after claim persist failure", map[string]any{
+								"message_id": msg.ID, "error": rbErr.Error(),
+							})
+						}
+						msgMu.Unlock()
+						<-sem
+						q.logger.Error("VERIFIED message retry skipped: failed to persist execution claim (fail-closed)", map[string]any{
+							"message_id": msg.ID, "error": err.Error(),
+						})
+						continue
+					}
+				}
 			}
 
 			msgMu.Unlock()
