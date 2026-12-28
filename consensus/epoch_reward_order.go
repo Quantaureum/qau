@@ -214,6 +214,10 @@ func CanonicalizeCensusIndices(epoch uint64, live []*Validator, atts []*Attestat
 			continue
 		}
 		cp := *att
+		if !cp.HasSigningIndex {
+			cp.SigningIndex = att.ValidatorIndex
+			cp.HasSigningIndex = true
+		}
 		cp.ValidatorIndex = idx
 		translated = append(translated, &cp)
 	}

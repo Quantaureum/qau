@@ -564,6 +564,11 @@ func (q *QPOS) GetAttestationsForEpoch(epoch uint64) []*Attestation {
 // slot so every node reproduces identical proposer rewards without touching
 // node-local VRF/shuffle state. Proposer slots are sorted for deterministic
 // serialization (map iteration order is random).
+// censusV2Magic marks a census that carries the pre-canonicalization signing
+// index per attestation. Cannot collide with a proposer count (bounded by
+// SlotsPerEpoch) or the 0xFFFFFFFF malformed-input test marker.
+const censusV2Magic uint32 = 0x51554E41
+
 func SerializeAttestationCensus(atts []*Attestation, proposers map[uint64]int) []byte {
 	// Preserve nil-on-empty semantics: an epoch with no attestations carries
 	// no census (and no rewarded slots → empty proposer table). Callers treat
@@ -580,6 +585,18 @@ func SerializeAttestationCensus(atts []*Attestation, proposers map[uint64]int) [
 	sort.Slice(propSlots, func(i, j int) bool { return propSlots[i] < propSlots[j] })
 
 	var buf []byte
+	v2 := false
+	for _, att := range atts {
+		if att.HasSigningIndex {
+			v2 = true
+			break
+		}
+	}
+	if v2 {
+		magic := make([]byte, 4)
+		binary.BigEndian.PutUint32(magic, censusV2Magic)
+		buf = append(buf, magic...)
+	}
 	pcBytes := make([]byte, 4)
 	binary.BigEndian.PutUint32(pcBytes, uint32(len(propSlots))) // #nosec G115 -- bounded by epoch slot count
 	buf = append(buf, pcBytes...)
@@ -620,6 +637,11 @@ func SerializeAttestationCensus(atts []*Attestation, proposers map[uint64]int) [
 		idxBytes := make([]byte, 4)
 		binary.BigEndian.PutUint32(idxBytes, uint32(att.ValidatorIndex)) // #nosec G115 -- ValidatorIndex bounded by protocol
 		buf = append(buf, idxBytes...)
+		if v2 {
+			sigIdxBytes := make([]byte, 4)
+			binary.BigEndian.PutUint32(sigIdxBytes, uint32(att.SigningIndex)) // #nosec G115 -- bounded index
+			buf = append(buf, sigIdxBytes...)
+		}
 
 		// Signature length (2 bytes) + signature
 		sigLenBytes := make([]byte, 2)
@@ -645,6 +667,13 @@ func DeserializeAttestationCensus(data []byte) ([]*Attestation, map[uint64]int, 
 	// is malformed.
 	if len(data) < 8 {
 		return nil, nil, fmt.Errorf("attestation census too short: %d bytes", len(data))
+	}
+	isV2 := binary.BigEndian.Uint32(data[:4]) == censusV2Magic
+	if isV2 {
+		if len(data) < 12 {
+			return nil, nil, fmt.Errorf("attestation census v2 too short: %d bytes", len(data))
+		}
+		data = data[4:]
 	}
 
 	// --- Proposer table ---
@@ -707,6 +736,18 @@ func DeserializeAttestationCensus(data []byte) ([]*Attestation, map[uint64]int, 
 		}
 		att.ValidatorIndex = int(rawIdx)
 		offset += 60
+		if isV2 {
+			if offset+4 > len(data) {
+				return nil, nil, fmt.Errorf("attestation census: attestation %d signing index truncated", i)
+			}
+			rawSigIdx := binary.BigEndian.Uint32(data[offset : offset+4])
+			if rawSigIdx > 0x7FFFFFFF {
+				return nil, nil, fmt.Errorf("attestation census: signing index %d exceeds max int32", rawSigIdx)
+			}
+			att.SigningIndex = int(rawSigIdx)
+			att.HasSigningIndex = true
+			offset += 4
+		}
 
 		if offset+2 > len(data) {
 			return nil, nil, fmt.Errorf("attestation census: attestation %d signature length truncated", i)
@@ -1020,7 +1061,7 @@ func (q *QPOS) buildCensusVerificationLocked(epoch uint64, canonicalValidators [
 					BeaconBlockRoot: att.BeaconBlockRoot,
 					Source:          AttestationCheckpoint{Epoch: att.Source.Epoch, Root: sourceRoot},
 					Target:          AttestationCheckpoint{Epoch: att.Target.Epoch, Root: targetRoot},
-					ValidatorIndex:  att.ValidatorIndex,
+					ValidatorIndex:  signingIndex(att),
 					Signature:       att.Signature,
 					KeyVersion:      kv,
 				}
@@ -1035,6 +1076,15 @@ func (q *QPOS) buildCensusVerificationLocked(epoch uint64, canonicalValidators [
 	}
 
 	return entryErrs, jobs
+}
+
+// signingIndex returns the index the attestation signature was computed over
+// (the pre-canonicalization live index when present).
+func signingIndex(att *Attestation) int {
+	if att.HasSigningIndex {
+		return att.SigningIndex
+	}
+	return att.ValidatorIndex
 }
 
 // verifyCensusProposerTableLocked structurally validates the committed
