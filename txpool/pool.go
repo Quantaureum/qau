@@ -1295,12 +1295,15 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 
 	h := &txSelectionMaxHeap{}
 	heap.Init(h)
+	// R30: seed only each sender's lowest-nonce tx. Pushing every group entry
+	// here (and re-pushing group[groupIndex+1] after each selection) duplicated
+	// entries and degenerated selection to quadratic heap work on a full pool.
 	for sender, group := range bySender {
-		for j := 0; j < len(group); j++ {
+		if len(group) > 0 {
 			heap.Push(h, txSelection{
 				sender:     sender,
-				tx:         group[j],
-				groupIndex: j,
+				tx:         group[0],
+				groupIndex: 0,
 			})
 		}
 	}
