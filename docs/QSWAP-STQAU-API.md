@@ -35,8 +35,7 @@ pair:   0x06422e352bb1a3b4f2848e3c5414be35ea110eca
 router: 0xf9cb130ea4acec340f464ca3225370c681f1e1f3
 ```
 
-The extension's `lib/qswap/contracts.ts` carries the same snapshot; deploy
-manifests are under `.local-only/ops/` (operator-local).
+The extension's `lib/qswap/contracts.ts` carries the same snapshot.
 
 ---
 
