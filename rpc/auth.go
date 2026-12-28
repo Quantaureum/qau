@@ -2015,6 +2015,12 @@ func getClientIP(r *http.Request) string {
 	return host
 }
 
+// ResolveClientIPWithTrust exposes the hardened X-Forwarded-For resolver so
+// sibling packages (GraphQL) share the same proxy-chain attribution rules.
+func ResolveClientIPWithTrust(r *http.Request, trustedProxies []string) string {
+	return getClientIPWithTrust(r, trustedProxies)
+}
+
 // getClientIPWithTrust extracts client IP, optionally trusting proxy headers
 // trustedProxies: list of trusted proxy IPs that can set X-Forwarded-For
 func getClientIPWithTrust(r *http.Request, trustedProxies []string) string {

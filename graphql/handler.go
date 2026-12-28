@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/quantaureum/qau/rpc"
 )
 
 // Handler errors.
@@ -194,25 +196,9 @@ func (rl *rateLimiter) allow(key string) bool {
 // walking right-to-left is the client. X-Real-IP is only accepted when it
 // parses as an IP.
 func clientIPWithTrust(r *http.Request, trustedProxies []string) string {
-	host := directPeerHost(r.RemoteAddr)
-	if len(trustedProxies) == 0 || !isTrustedProxy(host, trustedProxies) {
-		return host
-	}
-	chain := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	for i := len(chain) - 1; i >= 0; i-- {
-		entry := strings.TrimSpace(chain[i])
-		if net.ParseIP(entry) == nil {
-			continue // malformed / attacker garbage
-		}
-		if isTrustedProxy(entry, trustedProxies) {
-			continue // proxy hop, keep walking left
-		}
-		return entry
-	}
-	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xrip) != nil {
-		return xrip
-	}
-	return host
+	// R30: share the hardened resolver (every XFF header line, broad-CIDR
+	// entries rejected) instead of the first-line-only walk.
+	return rpc.ResolveClientIPWithTrust(r, trustedProxies)
 }
 
 // directPeerHost returns the host portion of an http.Request RemoteAddr,
