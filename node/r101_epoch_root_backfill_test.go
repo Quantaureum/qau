@@ -167,12 +167,12 @@ func TestR101_BackfillOldestEpochCoversStalledCheckpoint(t *testing.T) {
 		expectedOldest       uint64
 	}{
 		{
-			name:                 "healthy checkpoint uses small normal window",
+			name:                 "healthy checkpoint backfills retention window",
 			currentEpoch:         100,
 			justifiedEpoch:       90,
 			finalizedEpoch:       89,
 			checkpointRootsKnown: true,
-			expectedOldest:       96,
+			expectedOldest:       0,
 		},
 		{
 			name:                 "deep stalled checkpoint extends depth",
@@ -196,7 +196,7 @@ func TestR101_BackfillOldestEpochCoversStalledCheckpoint(t *testing.T) {
 			justifiedEpoch:       1465,
 			finalizedEpoch:       1464,
 			checkpointRootsKnown: true,
-			expectedOldest:       3585,
+			expectedOldest:       3589 - consensus.EpochRootRetentionEpochs,
 		},
 		{
 			name:                 "near-head checkpoint keeps healthy window",
@@ -204,7 +204,7 @@ func TestR101_BackfillOldestEpochCoversStalledCheckpoint(t *testing.T) {
 			justifiedEpoch:       3998,
 			finalizedEpoch:       3997,
 			checkpointRootsKnown: true,
-			expectedOldest:       3996,
+			expectedOldest:       4000 - consensus.EpochRootRetentionEpochs,
 		},
 		{
 			name:                 "genesis checkpoints do not expand scan",
@@ -212,7 +212,7 @@ func TestR101_BackfillOldestEpochCoversStalledCheckpoint(t *testing.T) {
 			justifiedEpoch:       0,
 			finalizedEpoch:       0,
 			checkpointRootsKnown: true,
-			expectedOldest:       3996,
+			expectedOldest:       4000 - consensus.EpochRootRetentionEpochs,
 		},
 	}
 

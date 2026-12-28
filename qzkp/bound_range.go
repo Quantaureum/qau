@@ -66,10 +66,12 @@ func (c *boundRangeCircuit) Define(api frontend.API) error {
 		api.AssertIsBoolean(bits[i])
 	}
 
-	// (redundant) sum reconstruction + AssertIsEqual — see L6-046 note above
+	// (redundant) sum reconstruction + AssertIsEqual — see L6-046 note above.
+	// GHSA-xwvp-f45j-9xvq (H-16): build 2^i with big.Int so bit lengths >= 63
+	// cannot overflow a host int.
 	var sum frontend.Variable = 0
 	for i := 0; i < c.bitLen; i++ {
-		power := 1 << uint(i)
+		power := new(big.Int).Lsh(big.NewInt(1), uint(i))
 		sum = api.Add(sum, api.Mul(bits[i], power))
 	}
 	api.AssertIsEqual(sum, c.Value)

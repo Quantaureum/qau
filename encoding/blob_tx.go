@@ -217,7 +217,7 @@ func fakeExponential(factor uint64, numerator, denominator uint64) *big.Int {
 	for i := 1; numeratorAccum.Sign() > 0 && i <= maxIterations; i++ {
 		numeratorAccum.Mul(numeratorAccum, new(big.Int).SetUint64(numerator))
 		numeratorAccum.Div(numeratorAccum, new(big.Int).SetUint64(denominator))
-		numeratorAccum.Div(numeratorAccum, big.NewInt(int64(i+1)))
+		numeratorAccum.Div(numeratorAccum, big.NewInt(int64(i)))
 
 		if numeratorAccum.Sign() == 0 {
 			break

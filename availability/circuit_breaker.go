@@ -229,6 +229,7 @@ func (cb *CircuitBreaker) Reset() {
 
 // ForceOpen forces the circuit breaker to open state
 func (cb *CircuitBreaker) ForceOpen() {
+	cb.lastFailure.Store(time.Now().UnixNano())
 	cb.transitionTo(CircuitOpen)
 }
 

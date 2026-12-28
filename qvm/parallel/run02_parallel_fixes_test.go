@@ -299,8 +299,8 @@ func TestRun02_Fix3_ValidateResults_SelfReadNoSpuriousConflict(t *testing.T) {
 	addrB := types.Address{0xB0}
 	addrC := types.Address{0xC0}
 	addrD := types.Address{0xD0}
-	balKey := types.Hash{}      // zero key = balance marker
-	stoKey := types.Hash{0x05}  // storage slot
+	balKey := stateResourceKey{kind: resourceBalance}
+	stoKey := storageResourceKey(types.Hash{0x05})
 	selfVal := types.Hash{0xAA} // value the self-read must observe
 
 	newPQ := func(r0, r1 *ContractExecutionResult) *ParallelQVM {
@@ -319,10 +319,10 @@ func TestRun02_Fix3_ValidateResults_SelfReadNoSpuriousConflict(t *testing.T) {
 			Success:      true,
 			Incarnation:  0,
 			StateChanges: NewStateChanges(),
-			ReadSet: map[types.Address]map[types.Hash]Version{
+			ReadSet: map[types.Address]map[stateResourceKey]Version{
 				addrA: {balKey: {TxIndex: -1, Incarnation: 0, Value: big.NewInt(1000)}},
 			},
-			WriteSet: map[types.Address]map[types.Hash]any{
+			WriteSet: map[types.Address]map[stateResourceKey]any{
 				addrA: {balKey: big.NewInt(900)},
 				addrB: {balKey: big.NewInt(100)},
 			},
@@ -336,10 +336,10 @@ func TestRun02_Fix3_ValidateResults_SelfReadNoSpuriousConflict(t *testing.T) {
 			Incarnation:  0,
 			StateChanges: NewStateChanges(),
 			// SSTORE-then-SLOAD pattern: read of a key tx 1 wrote itself.
-			ReadSet: map[types.Address]map[types.Hash]Version{
+			ReadSet: map[types.Address]map[stateResourceKey]Version{
 				addrC: {stoKey: {TxIndex: 1, Incarnation: 0, Value: selfVal}},
 			},
-			WriteSet: map[types.Address]map[types.Hash]any{
+			WriteSet: map[types.Address]map[stateResourceKey]any{
 				addrC: {stoKey: selfVal},
 			},
 		}
@@ -356,10 +356,10 @@ func TestRun02_Fix3_ValidateResults_SelfReadNoSpuriousConflict(t *testing.T) {
 			Incarnation:  0,
 			StateChanges: NewStateChanges(),
 			// Read addrB from base, but tx 0 finally writes addrB.
-			ReadSet: map[types.Address]map[types.Hash]Version{
+			ReadSet: map[types.Address]map[stateResourceKey]Version{
 				addrB: {balKey: {TxIndex: -1, Incarnation: 0}},
 			},
-			WriteSet: map[types.Address]map[types.Hash]any{
+			WriteSet: map[types.Address]map[stateResourceKey]any{
 				addrC: {stoKey: selfVal},
 			},
 		}
@@ -376,10 +376,10 @@ func TestRun02_Fix3_ValidateResults_SelfReadNoSpuriousConflict(t *testing.T) {
 			Incarnation:  0,
 			StateChanges: NewStateChanges(),
 			// Recorded as a self-read but tx 1 never writes addrD.
-			ReadSet: map[types.Address]map[types.Hash]Version{
+			ReadSet: map[types.Address]map[stateResourceKey]Version{
 				addrD: {stoKey: {TxIndex: 1, Incarnation: 0, Value: selfVal}},
 			},
-			WriteSet: map[types.Address]map[types.Hash]any{
+			WriteSet: map[types.Address]map[stateResourceKey]any{
 				addrC: {stoKey: selfVal},
 			},
 		}

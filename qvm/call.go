@@ -48,7 +48,7 @@ type CallResult struct {
 // the static bool as CallKind let a nested CALL report the outer caller (e.g.
 // a victim EOA) to caller-gated V2 precompiles. Each opcode now passes the
 // callee-side caller/origin/value and call kind explicitly.
-func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input []byte, callGas uint64, outOffset, outSize uint64, static bool, caller, origin Address, value *big.Int, kind precompiled.CallKind) (executed bool, success bool, err error) {
+func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input []byte, callGas, parentGas uint64, outOffset, outSize uint64, static bool, caller, origin Address, value *big.Int, kind precompiled.CallKind) (executed bool, success bool, err error) {
 	if env.precompiled == nil {
 		return false, false, nil
 	}
@@ -63,10 +63,10 @@ func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input [
 	if static {
 		if pc := env.precompiled.Get(addrTypes); pc != nil {
 			if sp, ok := pc.(precompiled.StatefulPrecompiledContract); ok && sp.IsStateful() {
-				// Refund the already-consumed callGas (caller consumed
-				// it before executePrecompiled; we must return it so
-				// the parent doesn't lose gas for a rejected call).
-				env.gas.Return(callGas)
+				// Refund the parent-charged gas (caller consumed parentGas
+				// before executePrecompiled; return it so the parent doesn't
+				// lose gas for a rejected call).
+				env.gas.Return(parentGas)
 				env.returnData = nil
 				return true, false, env.stack.PushUint64(0)
 			}
@@ -128,8 +128,8 @@ func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input [
 		// On failure, the unused portion (callGas - gasUsed) must be returned.
 		// For OOG, gasUsed == callGas so refund is 0 (all gas consumed, EVM-correct).
 		// For invalid input, gasUsed == requiredGas so refund is callGas - requiredGas.
-		if gasUsed < callGas {
-			env.gas.Return(callGas - gasUsed)
+		if gasUsed < parentGas {
+			env.gas.Return(parentGas - gasUsed)
 		}
 		env.returnData = nil
 		return true, false, env.stack.PushUint64(0)
@@ -139,8 +139,8 @@ func (i *Interpreter) executePrecompiled(env *Environment, addr Address, input [
 	// already consumed callGas from env.gas before calling executePrecompiled.
 	// Consuming gasUsed again would double-charge: net = callGas + gasUsed - (callGas - gasUsed) = 2*gasUsed.
 	// Just return the unused portion of callGas.
-	if gasUsed < callGas {
-		env.gas.Return(callGas - gasUsed)
+	if gasUsed < parentGas {
+		env.gas.Return(parentGas - gasUsed)
 	}
 
 	// Store return data
@@ -274,15 +274,31 @@ func (i *Interpreter) opCall(env *Environment) error {
 			return err
 		}
 	}
-	// Convert to values
-	gas := gasWord.ToUint64()
+	// Convert to values. Operands that must index memory or specify gas are
+	// checked for 256->64-bit overflow instead of being silently truncated.
+	gas, err := gasWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 	var addr Address
 	copy(addr[:], addrWord[12:])
 	value := valueWord.ToBigInt()
-	inOffset := inOffsetWord.ToUint64()
-	inSize := inSizeWord.ToUint64()
-	outOffset := outOffsetWord.ToUint64()
-	outSize := outSizeWord.ToUint64()
+	inOffset, err := inOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	inSize, err := inSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outOffset, err := outOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outSize, err := outSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 
 	// Check write protection for value transfer
 	if env.ctx.ReadOnly && value.Sign() > 0 {
@@ -387,13 +403,14 @@ func (i *Interpreter) opCall(env *Environment) error {
 		isNewAccount,
 		isCold,
 	)
+	parentGas, _ := splitCallGas(callGas, hasValue)
 
 	// FIX: Verify callCost does not exceed available gas before consuming.
 	// CalculateCallGas may return math.MaxUint64 on overflow, which would cause
 	// Consume() to fail with a confusing "out of gas" message. Fail explicitly
 	// here for clarity and defense-in-depth.
 	if callCost > availableAfterFixed {
-		return env.stack.PushUint64(0)
+		return ErrOutOfGas
 	}
 
 	if err := env.gas.Consume(callCost); err != nil {
@@ -447,6 +464,9 @@ func (i *Interpreter) opCall(env *Environment) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr),
 		Input:         input,
 		Gas:           callGas,
@@ -551,7 +571,7 @@ func (i *Interpreter) opCall(env *Environment) error {
 
 	// audit-fix R3-F11: deduct callGas from parent BEFORE the sub-call.
 	// Without this, the child's gas was never charged to the parent.
-	if err := env.gas.Consume(callGas); err != nil {
+	if err := env.gas.Consume(parentGas); err != nil {
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		// SECURITY FIX (R3-P1-2): Roll back value transfer on OOG.
 		// The snapshot was taken before the value transfer (line 275),
@@ -569,7 +589,7 @@ func (i *Interpreter) opCall(env *Environment) error {
 	// propagates ReadOnly=true into this frame; forwarding it prevents
 	// stateful precompiles (e.g. multisig 0x66 ExecuteProposal) from
 	// mutating state under a static-call guarantee.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCall); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, parentGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Address, env.ctx.Origin, value, precompiled.CallKindCall); executed {
 		// R5-P3-2 FIX: Use the success return value instead of Peek-ing the
 		// stack to detect failure. If precompiled execution failed, roll back
 		// the value transfer (R4-P1-1).
@@ -601,7 +621,7 @@ func (i *Interpreter) opCall(env *Environment) error {
 	// pushed to the stack.
 
 	// audit-fix R3-F11: return unused gas from sub-call to parent.
-	returnCallGas(env, callGas, result)
+	returnCallGas(env, parentGas, result)
 
 	// Handle result
 	//
@@ -747,7 +767,7 @@ func rejectZeroAddrCall(env *Environment, gas, inOffset, inSize, outOffset, outS
 		false, // isCold = false (warm — see above rationale)
 	)
 	if callCost > env.gas.Remaining() {
-		return env.stack.PushUint64(0)
+		return ErrOutOfGas
 	}
 	if err := env.gas.Consume(callCost); err != nil {
 		return err
@@ -813,14 +833,30 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 			return err
 		}
 	}
-	// Convert to values
-	gas := gasWord.ToUint64()
+	// Convert to values. Operands that must index memory or specify gas are
+	// checked for 256->64-bit overflow instead of being silently truncated.
+	gas, err := gasWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 	var addr Address
 	copy(addr[:], addrWord[12:])
-	inOffset := inOffsetWord.ToUint64()
-	inSize := inSizeWord.ToUint64()
-	outOffset := outOffsetWord.ToUint64()
-	outSize := outSizeWord.ToUint64()
+	inOffset, err := inOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	inSize, err := inSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outOffset, err := outOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outSize, err := outSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 
 	// L10-020: Prevent calls to the zero address (0x0), a reserved address.
 	// AUDIT-FULL H-4 (2026-08-14): now gas-aware via the shared helper.
@@ -894,13 +930,14 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 		false, // not new account
 		isCold,
 	)
+	parentGas := callGas
 
 	// AUDIT-FULL QV-06 (2026-08-14): Verify callCost does not exceed available
 	// gas before consuming, mirroring the  fix in opCall. CalculateCallGas
 	// may return math.MaxUint64 on overflow; without this check Consume() would
 	// fail with a confusing "out of gas" instead of a clean revert-style failure.
 	if callCost > availableAfterFixed {
-		return env.stack.PushUint64(0)
+		return ErrOutOfGas
 	}
 
 	if err := env.gas.Consume(callCost); err != nil {
@@ -948,6 +985,9 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
 		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
 		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr),
 		Input:         input,
 		Gas:           callGas,
@@ -991,7 +1031,7 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 	}()
 
 	// audit-fix R3-F11: deduct callGas from parent BEFORE the sub-call.
-	if err := env.gas.Consume(callGas); err != nil {
+	if err := env.gas.Consume(parentGas); err != nil {
 		// Gas consume failed - defer will restore activeAddresses
 		return env.stack.PushUint64(0)
 	}
@@ -1016,7 +1056,7 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 		// R4-08: see the opCall journaling guard.
 		return env.stack.PushUint64(0)
 	}
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, true, env.ctx.Address, env.ctx.Origin, nil, precompiled.CallKindStaticCall); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, parentGas, outOffset, outSize, true, env.ctx.Address, env.ctx.Origin, nil, precompiled.CallKindStaticCall); executed {
 		if !success {
 			env.stateDB.RevertToSnapshot(staticSnapshot)
 		} else {
@@ -1038,7 +1078,7 @@ func (i *Interpreter) opStaticCall(env *Environment) error {
 	// No explicit PopActiveAddress needed - defer restores to savedActiveLen
 
 	// audit-fix R3-F11: return unused gas from sub-call to parent.
-	returnCallGas(env, callGas, result)
+	returnCallGas(env, parentGas, result)
 
 	// R4-08 (2026-10-21 audit): STATICCALL never rewinds state on a failed
 	// sub-call (the static guarantee is supposed to make writes impossible), so
@@ -1137,14 +1177,30 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 			return err
 		}
 	}
-	// Convert to values
-	gas := gasWord.ToUint64()
+	// Convert to values. Operands that must index memory or specify gas are
+	// checked for 256->64-bit overflow instead of being silently truncated.
+	gas, err := gasWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 	var addr Address
 	copy(addr[:], addrWord[12:])
-	inOffset := inOffsetWord.ToUint64()
-	inSize := inSizeWord.ToUint64()
-	outOffset := outOffsetWord.ToUint64()
-	outSize := outSizeWord.ToUint64()
+	inOffset, err := inOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	inSize, err := inSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outOffset, err := outOffsetWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
+	outSize, err := outSizeWord.ToUint64Checked()
+	if err != nil {
+		return err
+	}
 
 	// L10-020: Prevent calls to the zero address (0x0), a reserved address.
 	// AUDIT-FULL H-4 (2026-08-14): now gas-aware via the shared helper.
@@ -1218,6 +1274,7 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 		false,
 		isCold,
 	)
+	parentGas := callGas
 
 	if err := env.gas.Consume(callCost); err != nil {
 		return err
@@ -1261,9 +1318,12 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 		Coinbase:      env.ctx.Coinbase,
 		GasLimit:      env.ctx.GasLimit,
 		ChainID:       env.ctx.ChainID,
-		BaseFee:       env.ctx.BaseFee,           // QVM- propagate BASEFEE opcode value
-		BlobBaseFee:   env.ctx.BlobBaseFee,       // QVM- propagate BLOBBASEFEE opcode value
-		PrevRandao:    env.ctx.PrevRandao,        // QVM- propagate PREVRANDAO opcode value
+		BaseFee:       env.ctx.BaseFee,     // QVM- propagate BASEFEE opcode value
+		BlobBaseFee:   env.ctx.BlobBaseFee, // QVM- propagate BLOBBASEFEE opcode value
+		PrevRandao:    env.ctx.PrevRandao,  // QVM- propagate PREVRANDAO opcode value
+		BlockHashes:   env.ctx.BlockHashes,
+		BlobHashes:    env.ctx.BlobHashes,
+		AbortCh:       env.ctx.AbortCh,
 		Code:          env.stateDB.GetCode(addr), // Use target's code
 		Input:         input,
 		Gas:           callGas,
@@ -1313,7 +1373,7 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 	}
 
 	// audit-fix R3-F11: deduct callGas from parent BEFORE the sub-call.
-	if err := env.gas.Consume(callGas); err != nil {
+	if err := env.gas.Consume(parentGas); err != nil {
 		env.activeAddresses = env.activeAddresses[:savedActiveLen]
 		return env.stack.PushUint64(0)
 	}
@@ -1341,7 +1401,7 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 	// read-only flag instead of a hardcoded false. DELEGATECALL inside a
 	// STATICCALL chain still runs under the static guarantee (ReadOnly
 	// propagates via ctx), so stateful precompiles must stay rejected.
-	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Caller, env.ctx.Origin, env.ctx.Value, precompiled.CallKindDelegateCall); executed {
+	if executed, success, err := i.executePrecompiled(env, addr, input, callGas, parentGas, outOffset, outSize, env.ctx.ReadOnly, env.ctx.Caller, env.ctx.Origin, env.ctx.Value, precompiled.CallKindDelegateCall); executed {
 		if !success || err != nil {
 			// Precompiled failed — roll back any state changes it made.
 			env.stateDB.RevertToSnapshot(snapshot)
@@ -1363,7 +1423,7 @@ func (i *Interpreter) opDelegateCall(env *Environment) error {
 	}
 
 	// audit-fix R3-F11: return unused gas from sub-call to parent.
-	returnCallGas(env, callGas, result)
+	returnCallGas(env, parentGas, result)
 
 	// Handle result
 	if result.Err != nil && !result.Reverted {

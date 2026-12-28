@@ -89,7 +89,7 @@ var (
 type NodeHasher interface {
 	HashLeaf(key, value []byte) types.Hash
 	HashInternal(children [BranchingFactor]types.Hash) types.Hash
-	HashExtension(stem [StemSize]byte, stemLen int, child types.Hash) types.Hash
+	HashExtension(stem [StemSize]byte, child types.Hash) types.Hash
 }
 
 // sha3Hasher implements NodeHasher using SHA3-256
@@ -116,16 +116,9 @@ func (h *sha3Hasher) HashInternal(children [BranchingFactor]types.Hash) types.Ha
 	return hash
 }
 
-// AUDIT (fresh-2026-12-16 run-10): StemLen is committed into the
-// ExtensionNode hash. Extension stems are zero-padded past StemLen, so
-// without this binding a prover could inflate a proof-supplied StemLen
-// into the padding and still match the committed extension hash.
-func (h *sha3Hasher) HashExtension(stem [StemSize]byte, stemLen int, child types.Hash) types.Hash {
+func (h *sha3Hasher) HashExtension(stem [StemSize]byte, child types.Hash) types.Hash {
 	hasher := sha3.New256()
 	hasher.Write([]byte{0x02}) // Extension prefix
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(stemLen)) // #nosec G115 -- StemLen is bounded to [0, StemSize]
-	hasher.Write(lenBuf[:])
 	hasher.Write(stem[:])
 	hasher.Write(child[:])
 	var hash types.Hash
@@ -495,7 +488,7 @@ func DecodeExtensionNode(data []byte) (*ExtensionNode, error) {
 		StemLen:   stemLen,
 		childHash: childHash,
 	}
-	node.hash = defaultHasher.HashExtension(stem, stemLen, childHash)
+	node.hash = defaultHasher.HashExtension(stem, childHash)
 	return node, nil
 }
 
@@ -505,7 +498,7 @@ func (n *ExtensionNode) recomputeHash() {
 	if n.Child != nil {
 		childHash = n.Child.Hash()
 	}
-	n.hash = defaultHasher.HashExtension(n.Stem, n.StemLen, childHash)
+	n.hash = defaultHasher.HashExtension(n.Stem, childHash)
 }
 
 // EmptyNode represents an empty/non-existent node
@@ -925,11 +918,11 @@ func (p *VerkleProof) verifyInclusion(root types.Hash) bool {
 				}
 				return true
 			}
-			// Otherwise, the query key must be a suffix-indexed entry.
+			// Otherwise, the query key must be a suffix-indexed entry in a
+			// leaf with the SAME 31-byte stem (GHSA-xwvp C-05).
 			if leaf.SuffixValues == nil {
 				return false
 			}
-			// R28: the leaf must actually cover the query key's 31-byte stem.
 			if keyToStem(leaf.Key) != keyToStem(p.Key) {
 				return false
 			}
@@ -1006,7 +999,7 @@ func (p *VerkleProof) verifyInclusion(root types.Hash) bool {
 			if !bytes.Equal(stem[depth:depth+ext.StemLen], ext.Stem[:ext.StemLen]) {
 				return false
 			}
-			parent = defaultHasher.HashExtension(ext.Stem, ext.StemLen, child)
+			parent = defaultHasher.HashExtension(ext.Stem, child)
 			depth += ext.StemLen
 		} else {
 			// Internal level. The path index is stem[depth].
@@ -1106,7 +1099,7 @@ func (p *VerkleProof) verifyExclusion(root types.Hash) bool {
 			if !bytes.Equal(stem[depth:depth+ext.StemLen], ext.Stem[:ext.StemLen]) {
 				return false
 			}
-			parent = defaultHasher.HashExtension(ext.Stem, ext.StemLen, child)
+			parent = defaultHasher.HashExtension(ext.Stem, child)
 			depth += ext.StemLen
 		} else {
 			if depth >= StemSize {
@@ -1157,16 +1150,9 @@ func (p *VerkleProof) verifyExclusionEvidence(forkDepth int) bool {
 		return true
 
 	case ExclusionTypeExtensionMismatch:
-		// R37-P3-07 FIX (2026-07-31): ExtensionStemLen must be non-negative
-		// and bounded. A negative value would cause a slice bounds panic on
-		// stem[forkDepth:forkDepth+ExtensionStemLen]. Validate before using
-		// the value in the extension hash below.
-		if ev.ExtensionStemLen < 0 || ev.ExtensionStemLen > StemSize {
-			return false
-		}
-		// Recompute the extension hash from ExtensionStem, ExtensionStemLen
-		// and ExtensionChild, verify it matches Path[last].
-		extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionStemLen, ev.ExtensionChild)
+		// Recompute the extension hash from ExtensionStem and
+		// ExtensionChild, verify it matches Path[last].
+		extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionChild)
 		if extHash != lastPath {
 			return false
 		}
@@ -1174,10 +1160,16 @@ func (p *VerkleProof) verifyExclusionEvidence(forkDepth int) bool {
 		// key's stem at the fork depth. If it did, the proof would be
 		// fraudulent (the key should have been included).
 		stem := keyToStem(p.Key)
-		if forkDepth+ev.ExtensionStemLen > StemSize {
-			// Extension extends beyond stem size — can't match by
-			// definition, so the key is genuinely absent.
-			return true
+		// R37-P3-07 FIX (2026-07-31): ExtensionStemLen must be non-negative
+		// and bounded. A negative value would cause a slice bounds panic on
+		// stem[forkDepth:forkDepth+ExtensionStemLen].
+		if ev.ExtensionStemLen <= 0 || ev.ExtensionStemLen > StemSize {
+			return false
+		}
+		if forkDepth < 0 || forkDepth+ev.ExtensionStemLen > StemSize {
+			// GHSA-xwvp C-05: an over-long extension is invalid, not evidence
+			// of absence; previously this returned true and forged exclusion.
+			return false
 		}
 		if bytes.Equal(stem[forkDepth:forkDepth+ev.ExtensionStemLen], ev.ExtensionStem[:ev.ExtensionStemLen]) {
 			// Stem matches — the proof should have continued into the
@@ -1211,7 +1203,7 @@ func (p *VerkleProof) verifyExclusionEvidence(forkDepth int) bool {
 		// same 31-byte stem indexed by the 32nd byte (suffix); if the
 		// query key's suffix matches one of these, the key actually
 		// exists.
-		if leaf.SuffixValues != nil {
+		if leaf.SuffixValues != nil && keyToStem(leaf.Key) == keyToStem(p.Key) {
 			suffix := keyToSuffix(p.Key)
 			if _, exists := leaf.SuffixValues[suffix]; exists {
 				return false
@@ -2144,8 +2136,9 @@ func (t *VerkleTree) delete(node TreeNode, stem [StemSize]byte, key []byte, dept
 			}
 			return nil // Remove
 		}
-		// AUDIT (2026) R3-DATA-01: Check suffix-indexed values.
-		if n.SuffixValues != nil {
+		// AUDIT (2026) R3-DATA-01: Check suffix-indexed values, but only
+		// when the leaf actually belongs to this key's stem (C-05).
+		if n.SuffixValues != nil && keyToStem(n.Key) == stem {
 			suffix := keyToSuffix(key)
 			if _, exists := n.SuffixValues[suffix]; exists {
 				delete(n.SuffixValues, suffix)

@@ -49,8 +49,10 @@ COPY --from=builder /qaud /usr/local/bin/qaud
 COPY --from=builder /qauctl /usr/local/bin/qauctl
 COPY --from=builder /qau-faucet /usr/local/bin/qau-faucet
 
-# Copy default configs
-COPY --from=builder /build/configs/ /app/configs/
+# Copy only the production/testnet configs; never bake auth-disabled
+# local Codespaces/dev configs into the runtime image.
+COPY --from=builder /build/configs/config.testnet.json /app/configs/config.testnet.json
+COPY --from=builder /build/configs/config.mainnet.json /app/configs/config.mainnet.json
 
 # Create data directory
 RUN mkdir -p /app/data && chown -R qau:qau /app

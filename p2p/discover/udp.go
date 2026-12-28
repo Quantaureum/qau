@@ -508,9 +508,17 @@ func (t *UDPTransport) handlePong(from *net.UDPAddr, payload []byte) {
 
 	t.pendingMu.Lock()
 	req, exists := t.pending[reqID]
-	if exists {
-		delete(t.pending, reqID)
+	if !exists {
+		t.pendingMu.Unlock()
+		return
 	}
+	// GHSA-xwvp-f45j-9xvq (H-08): verify the source address BEFORE
+	// consuming the pending request or invoking its callback.
+	if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
+		t.pendingMu.Unlock()
+		return
+	}
+	delete(t.pending, reqID)
 	t.pendingMu.Unlock()
 
 	// AUDIT N-19 (ported from node 8245a07): when wire authentication is
@@ -526,32 +534,24 @@ func (t *UDPTransport) handlePong(from *net.UDPAddr, payload []byte) {
 		echo = t.stripPongCookie(payload[4:])
 	}
 
-	if exists && req.callback != nil {
+	// R32-P1-08 FIX (2026-07-28): Verify the PONG's RecipientID matches our
+	// local node ID before invoking any callback. The PONG echoes back the
+	// PING sender's node ID (our localNode.ID()). If this doesn't match our
+	// local node ID, the PONG was meant for a different node (replay /
+	// cross-node attack) and must be rejected.
+	nodeID := t.extractNodeID(echo)
+	if t.localNode != nil && !nodeID.IsEmpty() && nodeID != t.localNode.ID() {
+		udpLog.Warn("handlePong: PONG RecipientID mismatch — rejecting (possible replay)",
+			map[string]any{"from": from.String()})
+		return
+	}
+	if req.callback != nil {
 		safeCallback(req.callback, echo, nil)
 	}
 
 	// SECURITY FIX H-4: Only update node activity if the pong corresponds
-	// to a pending ping request from the expected address. This prevents an
-	// attacker from forging pong packets to keep fake nodes "alive" in the
-	// routing table.
-	if t.table != nil && exists {
-		if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
-			// Pong from unexpected address — reject to prevent activity spoofing.
-			return
-		}
-		// R32-P1-08 FIX (2026-07-28): Verify the PONG's RecipientID matches
-		// our local node ID. The PONG echoes back the PING sender's node ID
-		// (our localNode.ID()). If this doesn't match our local node ID, the
-		// PONG was meant for a different node (replay/cross-node attack) and
-		// must be rejected. Without this check, an attacker who captures a
-		// PONG meant for node A could replay it to node B to falsely mark
-		// a remote node as "active" in B's routing table.
-		nodeID := t.extractNodeID(echo)
-		if t.localNode != nil && !nodeID.IsEmpty() && nodeID != t.localNode.ID() {
-			udpLog.Warn("handlePong: PONG RecipientID mismatch — rejecting (possible replay)",
-				map[string]any{"from": from.String()})
-			return
-		}
+	// to a pending ping request from the expected address.
+	if t.table != nil {
 		if !nodeID.IsEmpty() {
 			t.table.UpdateNodeActivity(nodeID)
 		}
@@ -952,9 +952,17 @@ func (t *UDPTransport) handleNeighbors(from *net.UDPAddr, payload []byte) {
 
 	t.pendingMu.Lock()
 	req, exists := t.pending[reqID]
-	if exists {
-		delete(t.pending, reqID)
+	if !exists {
+		t.pendingMu.Unlock()
+		return
 	}
+	// GHSA-xwvp-f45j-9xvq (H-08): verify the source address BEFORE
+	// consuming the pending request or invoking its callback.
+	if req.expectedAddr != nil && !sameUDPAddr(req.expectedAddr, from) {
+		t.pendingMu.Unlock()
+		return
+	}
+	delete(t.pending, reqID)
 	t.pendingMu.Unlock()
 
 	nodes := decodeUDPNeighbors(payload[4:])
@@ -1287,7 +1295,10 @@ func decodeUDPNeighbors(data []byte) []*enode.Node {
 	}
 	nodes := make([]*enode.Node, 0, count)
 	offset := 2
-	for i := uint16(0); i < count && offset+38 <= len(data); i++ {
+	for i := uint16(0); i < count; i++ {
+		if len(data)-offset < 38 {
+			break
+		}
 		var id enode.ID
 		copy(id[:], data[offset:offset+32])
 		ip := net.IPv4(data[offset+32], data[offset+33], data[offset+34], data[offset+35])

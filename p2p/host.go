@@ -2934,7 +2934,7 @@ func (h *Host) handleConnection(conn net.Conn, dir Direction) error {
 		return fmt.Errorf("peer is blacklisted")
 	}
 
-	if h.config.WhitelistOnly && !h.trustedPeers[peerID] {
+	if h.config.WhitelistOnly && !h.IsTrustedPeer(peerID) {
 		removePlaceholder()
 		conn.Close() // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
 		logging.Global().Warn("Rejected non-whitelisted peer", map[string]any{
@@ -5617,7 +5617,7 @@ func (h *Host) handleNeighbors(msg *Message) {
 			subnetCounts[subnet]++
 		}
 		peerID := h.enodeIDToPeerID(n.ID())
-		if h.config.WhitelistOnly && !h.trustedPeers[peerID] {
+		if h.config.WhitelistOnly && !h.IsTrustedPeer(peerID) {
 			continue
 		}
 		h.discoverTable.AddNode(n)

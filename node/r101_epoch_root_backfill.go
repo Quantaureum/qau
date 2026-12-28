@@ -27,9 +27,10 @@ import (
 
 const (
 	// r101BackfillHealthyEpochDepth is the normal completed-epoch window when
-	// the live checkpoint roots are already known. Keeping this small avoids
-	// repeatedly walking thousands of historical blocks on healthy nodes.
-	r101BackfillHealthyEpochDepth = 4
+	// the live checkpoint roots are already known. It matches QPOS's retained
+	// source-root window so a restarted node can verify votes whose Source.Epoch
+	// is an older peer checkpoint (divergent-justified recovery).
+	r101BackfillHealthyEpochDepth = consensus.EpochRootRetentionEpochs
 	// r101BackfillEpochDepth is the emergency window when a checkpoint root is
 	// missing. r101BackfillOldestEpoch extends it to the persisted checkpoint
 	// when that checkpoint is older, so a long finality stall is recoverable.

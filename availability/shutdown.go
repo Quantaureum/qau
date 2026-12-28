@@ -133,8 +133,10 @@ func (h *ShutdownHandler) Start() {
 func (h *ShutdownHandler) listenForSignals() {
 	select {
 	case sig := <-h.signalCh:
-		// Log the signal for debugging
-		os.Stderr.WriteString("Received signal: " + sig.String() + "\n") // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
+		// Log the signal for debugging (closed channels yield a nil signal).
+		if sig != nil {
+			os.Stderr.WriteString("Received signal: " + sig.String() + "\n") // #nosec G104 -- error intentionally ignored: non-critical operation //nolint:errcheck
+		}
 		h.Shutdown()
 	case <-h.shutdownCh:
 		// Shutdown was initiated programmatically

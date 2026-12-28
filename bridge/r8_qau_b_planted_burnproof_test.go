@@ -56,6 +56,8 @@ func TestRun08LockAssetDropsCallerPlantedBurnProof(t *testing.T) {
 	// legacy refund path must still fail closed with BRIDGE-H06.
 	alm.mu.Lock()
 	live := alm.locks[stored.ID]
+	live.LockedAt = time.Now().Unix()
+	live.LockTxHash = "real-lock-tx"
 	live.MintedAt = time.Now().Unix()
 	live.MintTxHash = "real-mint"
 	live.FailedReason = "Minted: timeout"

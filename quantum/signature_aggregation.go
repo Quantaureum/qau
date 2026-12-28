@@ -297,6 +297,11 @@ func (qsa *QuantumSignatureAggregator) VerifyAggregation(agg *AggregatedSignatur
 		return false
 	}
 
+	// GHSA-xwvp-f45j-9xvq (H-16): reject zero/negative thresholds and empty
+	// aggregates; 0/0 must never satisfy a quorum check.
+	if agg.Threshold <= 0 || agg.Count <= 0 || agg.Threshold < qsa.minSignatures {
+		return false
+	}
 	if agg.Count < agg.Threshold {
 		return false
 	}
@@ -422,6 +427,16 @@ func (tss *ThresholdSignatureScheme) AddShare(index int, share []byte, verificat
 	if index < 0 || index >= tss.totalShares {
 		return fmt.Errorf("invalid share index: %d", index)
 	}
+	if tss.threshold <= 0 {
+		return fmt.Errorf("invalid threshold: %d", tss.threshold)
+	}
+	// GHSA-xwvp-f45j-9xvq (H-16): reject duplicate verification keys so the
+	// same signer cannot occupy multiple threshold shares.
+	for existingIdx, existingVK := range tss.verificationKeys {
+		if existingIdx != index && bytes.Equal(existingVK, verificationKey) {
+			return fmt.Errorf("duplicate verification key already used by share %d", existingIdx)
+		}
+	}
 
 	// CRITICAL: Zeroize old share before replacing to prevent memory leakage
 	if existing, ok := tss.shares[index]; ok {
@@ -459,6 +474,9 @@ func (tss *ThresholdSignatureScheme) CombineShares(message []byte) ([]byte, erro
 	tss.mu.RLock()
 	defer tss.mu.RUnlock()
 
+	if tss.threshold <= 0 || tss.totalShares <= 0 {
+		return nil, fmt.Errorf("invalid threshold scheme configuration")
+	}
 	if len(tss.shares) < tss.threshold {
 		return nil, fmt.Errorf("insufficient shares: %d < %d", len(tss.shares), tss.threshold)
 	}

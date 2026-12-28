@@ -336,6 +336,9 @@ func packNum(value any, size int, signed bool) ([]byte, error) {
 	var bi *big.Int
 	switch v := value.(type) {
 	case *big.Int:
+		if v == nil {
+			return nil, errors.New("cannot pack nil *big.Int")
+		}
 		bi = v
 	case int64:
 		bi = big.NewInt(v)
@@ -361,20 +364,52 @@ func packNum(value any, size int, signed bool) ([]byte, error) {
 		return nil, fmt.Errorf("cannot pack %T as number", value)
 	}
 
-	// Pad to 32 bytes
+	if size <= 0 || size > 256 {
+		return nil, fmt.Errorf("invalid numeric size %d", size)
+	}
+	// GHSA-xwvp-f45j-9xvq: reject out-of-range values before slicing the
+	// 32-byte word buffer with a negative offset.
 	result := make([]byte, 32)
-	if signed && bi.Sign() < 0 {
-		// Two's complement for negative numbers
-		// Fill with 0xFF
-		for i := range result {
-			result[i] = 0xFF
+	if signed {
+		if bi.Sign() < 0 {
+			min := new(big.Int).Lsh(big.NewInt(-1), uint(size-1))
+			if bi.Cmp(min) < 0 {
+				return nil, fmt.Errorf("value %s out of range for int%d", bi.String(), size)
+			}
+			// Two's complement for negative numbers: add 2^size.
+			modulus := new(big.Int).Lsh(big.NewInt(1), uint(size))
+			twosComp := new(big.Int).Add(bi, modulus)
+			bytes := twosComp.Bytes()
+			if len(bytes) > 32 {
+				return nil, fmt.Errorf("value %s out of range for int%d", bi.String(), size)
+			}
+			for i := range result {
+				result[i] = 0xFF
+			}
+			copy(result[32-len(bytes):], bytes)
+		} else {
+			max := new(big.Int).Lsh(big.NewInt(1), uint(size-1))
+			max.Sub(max, big.NewInt(1))
+			if bi.Cmp(max) > 0 {
+				return nil, fmt.Errorf("value %s out of range for int%d", bi.String(), size)
+			}
+			bytes := bi.Bytes()
+			if len(bytes) > 32 {
+				return nil, fmt.Errorf("value %s out of range for int%d", bi.String(), size)
+			}
+			copy(result[32-len(bytes):], bytes)
 		}
-		// For negative numbers, we need to handle two's complement
-		twosComp := new(big.Int).Add(bi, new(big.Int).Lsh(big.NewInt(1), uint(size))) // #nosec G115 -- safe conversion: value range verified or bit-shift extraction
-		bytes := twosComp.Bytes()
-		copy(result[32-len(bytes):], bytes)
 	} else {
+		if bi.Sign() < 0 {
+			return nil, fmt.Errorf("negative value %s cannot be packed as uint%d", bi.String(), size)
+		}
+		if bi.BitLen() > size {
+			return nil, fmt.Errorf("value %s out of range for uint%d", bi.String(), size)
+		}
 		bytes := bi.Bytes()
+		if len(bytes) > 32 {
+			return nil, fmt.Errorf("value %s out of range for uint%d", bi.String(), size)
+		}
 		copy(result[32-len(bytes):], bytes)
 	}
 	return result, nil

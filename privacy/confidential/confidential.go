@@ -70,7 +70,7 @@ type ConfidentialAmount struct {
 	Commitment      []byte
 	EncryptedAmount []byte
 	RangeProof      *qzkp.RangeProof
-	Blinding        []byte
+	Blinding        []byte `json:"-"`
 	EphemeralPubKey []byte
 }
 
@@ -80,7 +80,7 @@ type ConfidentialTransaction struct {
 	Outputs       []*ConfidentialAmount
 	Fee           *big.Int
 	FeeCommitment []byte
-	FeeBlinding   []byte
+	FeeBlinding   []byte `json:"-"`
 	// FeeRangeProof binds tx.FeeCommitment to a range-checked fee amount
 	// (audit 2026-12-15). Without it the fee commitment was the only
 	// Pedersen commitment with no range proof, so an attacker could choose
@@ -513,6 +513,25 @@ func (cm *ConfidentialManager) VerifyBalanceProof(proof *qzkp.SchnorrProof, inpu
 	return cm.protocol.VerifyKnowledgeOfPreimage(proof, publicHash)
 }
 
+func computeConfidentialTxHash(inputs, outputs []*ConfidentialAmount, fee *big.Int, feeCommitment []byte) types.Hash {
+	txHashData := make([]byte, 0)
+	for _, inp := range inputs {
+		if inp != nil {
+			txHashData = append(txHashData, inp.Commitment...)
+		}
+	}
+	for _, out := range outputs {
+		if out != nil {
+			txHashData = append(txHashData, out.Commitment...)
+		}
+	}
+	if fee != nil {
+		txHashData = append(txHashData, fee.Bytes()...)
+	}
+	txHashData = append(txHashData, feeCommitment...)
+	return sha256.Sum256(txHashData)
+}
+
 func (cm *ConfidentialManager) CreateConfidentialTx(inputAmounts []*big.Int, outputAmounts []*big.Int, outputPubKeys [][]byte, senderPubKey []byte, fee *big.Int) (*ConfidentialTransaction, error) {
 	pg, err := NewPedersenGenerator()
 	if err != nil {
@@ -659,16 +678,7 @@ func (cm *ConfidentialManager) CreateConfidentialTx(inputAmounts []*big.Int, out
 		return nil, fmt.Errorf("failed to generate Pedersen balance proof: %w", err)
 	}
 
-	txHashData := make([]byte, 0)
-	for _, inp := range inputs {
-		txHashData = append(txHashData, inp.Commitment...)
-	}
-	for _, out := range outputs {
-		txHashData = append(txHashData, out.Commitment...)
-	}
-	txHashData = append(txHashData, fee.Bytes()...)
-	txHashData = append(txHashData, feeCommitment...)
-	txHash := sha256.Sum256(txHashData)
+	txHash := computeConfidentialTxHash(inputs, outputs, fee, feeCommitment)
 
 	var nullifierProof *NullifierProof
 	if len(outputs) > 0 {
@@ -695,6 +705,15 @@ func (cm *ConfidentialManager) CreateConfidentialTx(inputAmounts []*big.Int, out
 func (cm *ConfidentialManager) VerifyConfidentialTx(tx *ConfidentialTransaction) error {
 	if tx == nil {
 		return ErrInvalidCommitment
+	}
+	if tx.Fee == nil || tx.Fee.Sign() < 0 {
+		return ErrInvalidCommitment
+	}
+	if len(tx.FeeCommitment) == 0 {
+		return ErrInvalidCommitment
+	}
+	if computeConfidentialTxHash(tx.Inputs, tx.Outputs, tx.Fee, tx.FeeCommitment) != tx.TxHash {
+		return fmt.Errorf("%w: transaction hash does not match contents", ErrInvalidCommitment)
 	}
 
 	// QZKP-001 FIX: Verify range proofs for INPUTS as well.
@@ -744,6 +763,9 @@ func (cm *ConfidentialManager) VerifyConfidentialTx(tx *ConfidentialTransaction)
 		return fmt.Errorf("balance proof verification failed: %w", err)
 	}
 
+	if len(tx.Outputs) > 0 && tx.NullifierProof == nil {
+		return fmt.Errorf("%w: confidential transaction with outputs requires a nullifier proof", ErrInvalidNullifierProof)
+	}
 	if tx.NullifierProof != nil {
 		if err := cm.VerifyNullifierProof(tx.NullifierProof); err != nil {
 			return fmt.Errorf("nullifier proof verification failed: %w", err)
@@ -948,6 +970,9 @@ func (cm *ConfidentialManager) VerifyNullifierProof(proof *NullifierProof) error
 	if len(proof.DomainSeparator) == 0 {
 		return fmt.Errorf("%w: missing domain separator", ErrInvalidNullifierProof)
 	}
+	if string(proof.DomainSeparator) != DomainNullifierV1 {
+		return fmt.Errorf("%w: invalid domain separator", ErrInvalidNullifierProof)
+	}
 
 	// CRITICAL FIX: Verify the actual ZK proof - was completely bypassed before
 	if proof.Proof == nil {
@@ -1052,8 +1077,16 @@ func GenerateNullifierMembershipProof(nullifier types.Hash, merkleRoot types.Has
 // VerifyNullifierMembershipProof verifies a Merkle proof of nullifier membership.
 // The verifier recomputes the Merkle root from the nullifier and proof path,
 // then compares against the claimed root using constant-time comparison.
-func VerifyNullifierMembershipProof(proof *NullifierMembershipProof) bool {
+func VerifyNullifierMembershipProof(proof *NullifierMembershipProof, expectedRoot ...types.Hash) bool {
 	if proof == nil || proof.Nullifier == (types.Hash{}) {
+		return false
+	}
+	// GHSA-xwvp-f45j-9xvq (C-15): verification must be against a caller-supplied
+	// authoritative root, never the root carried inside the untrusted proof.
+	if len(expectedRoot) != 1 {
+		return false
+	}
+	if constTimeCompare(proof.MerkleRoot[:], expectedRoot[0][:]) != 1 {
 		return false
 	}
 	// audit-fix CRITICAL-2: validate proof structure before recomputing.
@@ -1081,7 +1114,7 @@ func VerifyNullifierMembershipProof(proof *NullifierMembershipProof) bool {
 		}
 	}
 	// Constant-time comparison to prevent timing-based branch detection
-	return constTimeCompare(currentHash[:], proof.MerkleRoot[:]) == 1
+	return constTimeCompare(currentHash[:], expectedRoot[0][:]) == 1
 }
 
 // constTimeCompare performs constant-time comparison of two byte slices.

@@ -26,8 +26,8 @@ func TestRun08ReadSetKeepsEarlierCrossTxRead(t *testing.T) {
 			Index:        index,
 			Success:      true,
 			StateChanges: NewStateChanges(),
-			ReadSet:      make(map[types.Address]map[types.Hash]Version),
-			WriteSet:     make(map[types.Address]map[types.Hash]any),
+			ReadSet:      make(map[types.Address]map[stateResourceKey]Version),
+			WriteSet:     make(map[types.Address]map[stateResourceKey]any),
 		}
 	}
 	newWrapper := func(index int, result *ContractExecutionResult, mv *MVMemory) *isolatedStateWrapper {
@@ -61,7 +61,7 @@ func TestRun08ReadSetKeepsEarlierCrossTxRead(t *testing.T) {
 	}
 
 	// The earlier v1 dependency must not be overwritten by the second read.
-	dep := r1.ReadSet[addr][key]
+	dep := r1.ReadSet[addr][storageResourceKey(key)]
 	if dep.TxIndex != 0 {
 		t.Fatalf("readSet tx index = %d, want 0 (lower in-flight writer)", dep.TxIndex)
 	}

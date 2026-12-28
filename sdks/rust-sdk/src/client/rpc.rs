@@ -147,10 +147,12 @@ impl RpcError {
                     length_bytes[31],
                 ]) as usize;
 
-                // Read string data
-                if bytes.len() >= 68 + length {
-                    let string_data = &bytes[68..68 + length];
-                    return String::from_utf8(string_data.to_vec()).ok();
+                // Read string data (checked_add prevents overflow panic)
+                if let Some(end) = 68usize.checked_add(length) {
+                    if bytes.len() >= end {
+                        let string_data = &bytes[68..end];
+                        return String::from_utf8(string_data.to_vec()).ok();
+                    }
                 }
             }
         }

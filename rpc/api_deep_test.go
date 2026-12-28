@@ -372,6 +372,7 @@ func TestAuthManager_ValidateAdminRequest_WithKey(t *testing.T) {
 	cfg.EnableHMAC = false
 	cfg.APIKeys = make(map[string]*APIKeyInfo)
 	cfg.APIKeyHeader = "X-API-Key"
+	cfg.GlobalIPWhitelist = []string{"192.0.2.0/24"} // httptest.NewRequest source
 	am := NewAuthManager(cfg)
 	defer am.Stop()
 

@@ -47,8 +47,8 @@ func TestCreateProposalNormalizesProposerAndDeposit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal changes: %v", err)
 	}
-	authParams := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s",
-		proposerHex, uint8(economics.ProposalTypeParameter), title, description,
+	authParams := economics.CanonicalAuthParams(
+		proposerHex, fmt.Sprintf("%d", uint8(economics.ProposalTypeParameter)), title, description,
 		deposit.String(), totalVotePower, string(changesJSON))
 	message := []byte(fmt.Sprintf("QAU-%s|%d|%s|%s|%s|%s",
 		economics.GovernanceProposalSignatureMethod, chainID, proposerHex, nonce, deadline, authParams))
@@ -131,7 +131,9 @@ func TestCastVoteNormalizesVoter(t *testing.T) {
 	// authParams must be built from the CANONICAL voter form — the same
 	// representation the RPC layer records on-chain — matching the R3-05
 	// normalization applied to CreateProposal and FinalizeProposal.
-	authParams := fmt.Sprintf("%d|%s|%d|%s", proposal.ID, voterHex, uint8(economics.VoteOptionYes), votePower)
+	authParams := economics.CanonicalAuthParams(
+		fmt.Sprintf("%d", proposal.ID), voterHex,
+		fmt.Sprintf("%d", uint8(economics.VoteOptionYes)), votePower)
 	message := []byte(fmt.Sprintf("QAU-%s|%d|%s|%s|%s|%s",
 		"qau_castVote", chainID, voterHex, nonce, deadline, authParams))
 	signature, err := kp.Private.Sign(message)

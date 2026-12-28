@@ -131,8 +131,9 @@ func TestSetSlotBlockRoot_Prune(t *testing.T) {
 	t.Logf("after pruning: %d entries remain", count)
 }
 
-// TestSetEpochBlockRoot_Prune verifies CORE B-2 fix: epochBlockRoots is pruned
-// when it exceeds 10 entries, removing entries older than finalizedEpoch - 1.
+// TestSetEpochBlockRoot_Prune verifies epochBlockRoots stays bounded while
+// retaining EpochRootRetentionEpochs of recent source roots for CONS-003
+// validation of lagging peers.
 func TestSetEpochBlockRoot_Prune(t *testing.T) {
 	vs := makeSlotPruneTestValidatorSet(5)
 	qpos, err := NewQPOS(vs)
@@ -140,14 +141,14 @@ func TestSetEpochBlockRoot_Prune(t *testing.T) {
 		t.Fatalf("NewQPOS failed: %v", err)
 	}
 
-	// Set finalizedEpoch to 20 so pruneCutoff = 19
 	qpos.mu.Lock()
-	qpos.finalizedEpoch = 20
+	qpos.finalizedEpoch = 300
+	qpos.justifiedEpoch = 300
 	qpos.mu.Unlock()
 
-	// Insert entries for epochs 10..25 (16 entries > 10 threshold).
-	// Epochs 10..18 should be pruned (< 19 cutoff); epochs 19..25 survive.
-	for e := uint64(10); e <= 25; e++ {
+	// Writing epoch 320 retains [64..320] (the 256-epoch window) and prunes
+	// roots older than 64.
+	for e := uint64(10); e <= 320; e++ {
 		var h types.Hash
 		h[0] = byte(e)
 		qpos.SetEpochBlockRoot(e, h)
@@ -156,14 +157,17 @@ func TestSetEpochBlockRoot_Prune(t *testing.T) {
 	qpos.mu.RLock()
 	count := len(qpos.epochBlockRoots)
 	for e := range qpos.epochBlockRoots {
-		if e < 19 {
-			t.Errorf("epoch %d should have been pruned (cutoff=19)", e)
+		if e < 320-EpochRootRetentionEpochs && e != 300 && e != 299 {
+			t.Errorf("epoch %d should have been pruned (retention floor=%d)", e, 320-EpochRootRetentionEpochs)
 		}
 	}
 	qpos.mu.RUnlock()
 
 	if count == 0 {
 		t.Error("expected some entries to survive pruning, got 0")
+	}
+	if !qpos.HasEpochRoot(320 - EpochRootRetentionEpochs) {
+		t.Errorf("epoch %d (at retention floor) must survive", 320-EpochRootRetentionEpochs)
 	}
 	t.Logf("after pruning: %d entries remain", count)
 }
@@ -544,38 +548,42 @@ func equalSlices(a, b []int) bool {
 // ============================================================================
 
 // TestR4CORE03_PruneOnFinalityStall_EpochBlockRoots verifies that
-// epochBlockRoots is pruned based on currentEpoch when finality stalls.
+// epochBlockRoots stays bounded during a finality stall by keeping the recent
+// retention window plus the protected justified/finalized checkpoints.
 func TestR4CORE03_PruneOnFinalityStall_EpochBlockRoots(t *testing.T) {
 	qpos, _ := setupQPOSWithKeys(1)
 
-	// Simulate finality stalling at epoch 2, but chain continues to epoch 10.
+	const tipEpoch = uint64(700)
 	qpos.mu.Lock()
 	qpos.finalizedEpoch = 2
-	qpos.currentEpoch = 10
-	// Insert entries for epochs 0-9 (10 entries, exceeds threshold of 10).
-	for e := uint64(0); e < 10; e++ {
+	qpos.justifiedEpoch = 2
+	for e := uint64(0); e < tipEpoch; e++ {
 		qpos.epochBlockRoots[e] = types.Hash{byte(e + 1)}
 	}
 	qpos.mu.Unlock()
 
-	// SetEpochBlockRoot for epoch 10 triggers pruning.
-	qpos.SetEpochBlockRoot(10, types.Hash{0xaa})
+	qpos.SetEpochBlockRoot(tipEpoch, types.Hash{0xaa})
 
+	floor := tipEpoch - EpochRootRetentionEpochs
 	qpos.mu.RLock()
 	defer qpos.mu.RUnlock()
-	// Entries older than currentEpoch-3=7 should be pruned.
-	for e := uint64(0); e < 7; e++ {
-		if _, exists := qpos.epochBlockRoots[e]; exists {
-			t.Errorf("epoch %d should have been pruned (currentEpoch=10, cutoff=7)", e)
+	if _, exists := qpos.epochBlockRoots[0]; exists {
+		t.Errorf("epoch 0 should have been pruned (retention floor=%d)", floor)
+	}
+	for _, protected := range []uint64{1, 2} {
+		if _, exists := qpos.epochBlockRoots[protected]; !exists {
+			t.Errorf("protected checkpoint epoch %d must survive pruning", protected)
 		}
 	}
-	// Entries 7-10 should remain.
-	for e := uint64(7); e <= 10; e++ {
+	if _, exists := qpos.epochBlockRoots[floor-1]; exists {
+		t.Errorf("epoch %d below retention floor should have been pruned", floor-1)
+	}
+	for e := floor; e <= tipEpoch; e++ {
 		if _, exists := qpos.epochBlockRoots[e]; !exists {
-			t.Errorf("epoch %d should still exist", e)
+			t.Errorf("epoch %d inside retention window must survive", e)
 		}
 	}
-	t.Logf("=== R4-CORE-03: epochBlockRoots pruned on finality stall (remaining=%d) ===", len(qpos.epochBlockRoots))
+	t.Logf("=== R4-CORE-03: epochBlockRoots bounded on finality stall (remaining=%d) ===", len(qpos.epochBlockRoots))
 }
 
 // TestR4CORE03_PruneOnFinalityStall_SlotBlockRoots verifies that

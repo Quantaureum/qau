@@ -497,93 +497,51 @@ func (pe *ParallelExecutor) validateTransaction(txIdx int) {
 
 	// Check each read against current multi-version memory.
 	//
-	// FIX(run-02) two validation policies:
-	//
-	//  1. Self-reads (read.Version.TxIndex == txIdx, recorded by
-	//     mvStateWrapper when a read is satisfied by the transaction's own
-	//     pending write) validate trivially: the tx's own write is fixed
-	//     within an incarnation and can never be invalidated by another
-	//     transaction's abort. Skipping them also avoids a spurious mismatch
-	//     when a lower-index transaction wrote the same key (the MVMemory
-	//     re-read at validation time resolves to that lower writer, not to
-	//     the self-write the read actually saw).
-	//
-	//  2. found==false is fail-closed for reads recorded against another
-	//     transaction's write (Version.TxIndex >= 0): if that version is no
-	//     longer in MVMemory, the writer's incarnation was aborted/deleted,
-	//     so this dependent's result is derived from a value the final serial
-	//     order never produces — abort and re-execute. Base-state reads
-	//     (Version.TxIndex == -1) stay valid when found==false: base state
-	//     never changes during a batch.
+	// Two validation policies are enforced together:
+	//  1. Self-reads (read.Version.TxIndex == txIdx) validate trivially: the
+	//     tx's own write is fixed within an incarnation and can never be
+	//     invalidated by another transaction's abort.
+	//  2. Speculative reads whose writer version is missing (found == false)
+	//     are phantom reads and fail validation; known versions must match
+	//     TxIndex, Incarnation, and the recorded value.
 	for _, read := range readSet {
-		// Policy 1: self-reads are trivially valid.
 		if read.Version.TxIndex == txIdx {
 			continue
 		}
 
+		var (
+			currentVersion Version
+			found          bool
+			knownKey       = true
+		)
 		// R40-H4 FIX: Check both TxIndex AND Incarnation.
-		// Previously only TxIndex was compared. When a transaction is retried
-		// (higher incarnation), its writes get a new incarnation number.
-		// Without checking incarnation, a read from a previous (aborted)
-		// execution could validate against a write from a different incarnation,
-		// producing state inconsistent with serial execution and causing
-		// consensus forks.
 		switch key := read.Key.(type) {
 		case balanceKey:
-			_, currentVersion, found := pe.mvMemory.ReadBalance(key.addr, txIdx)
-			if !found && read.Version.TxIndex >= 0 {
-				valid = false // Policy 2: writer's version vanished (aborted).
-				break
-			}
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation ||
-				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
-				valid = false
-				break
-			}
+			_, currentVersion, found = pe.mvMemory.ReadBalance(key.addr, txIdx)
 		case nonceKey:
-			_, currentVersion, found := pe.mvMemory.ReadNonce(key.addr, txIdx)
-			if !found && read.Version.TxIndex >= 0 {
-				valid = false // Policy 2: writer's version vanished (aborted).
-				break
-			}
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation ||
-				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
-				valid = false
-				break
-			}
+			_, currentVersion, found = pe.mvMemory.ReadNonce(key.addr, txIdx)
 		case storageKeyWrapper:
-			_, currentVersion, found := pe.mvMemory.ReadStorage(key.addr, key.key, txIdx)
-			if !found && read.Version.TxIndex >= 0 {
-				valid = false // Policy 2: writer's version vanished (aborted).
-				break
-			}
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation ||
-				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
-				valid = false
-				break
-			}
+			_, currentVersion, found = pe.mvMemory.ReadStorage(key.addr, key.key, txIdx)
 		case codeKey:
 			// CRIT-2 (R8 2026-07-19) FIX: Add codeKey validation so that
 			// CREATE / CREATE2 / SELFDESTRUCT code mutations participate in
-			// read-write conflict detection. Without this case, a transaction
-			// that reads contract code (GetCode) would not be invalidated when
-			// an earlier transaction in the same block redeploys or destroys
-			// that contract — leading to non-deterministic execution across
-			// validators and potential consensus forks.
-			_, currentVersion, found := pe.mvMemory.ReadCode(key.addr, txIdx)
-			if !found && read.Version.TxIndex >= 0 {
-				valid = false // Policy 2: writer's version vanished (aborted).
-				break
-			}
-			if found && (currentVersion.TxIndex != read.Version.TxIndex ||
-				currentVersion.Incarnation != read.Version.Incarnation ||
-				!versionValuesEqual(read.Version.Value, currentVersion.Value)) {
+			// read-write conflict detection.
+			_, currentVersion, found = pe.mvMemory.ReadCode(key.addr, txIdx)
+		default:
+			knownKey = false
+		}
+
+		if !knownKey {
+			valid = false
+		} else if !found {
+			// Speculative version was aborted/deleted after this read: phantom.
+			if read.Version.TxIndex >= 0 {
 				valid = false
-				break
 			}
+		} else if currentVersion.TxIndex != read.Version.TxIndex ||
+			currentVersion.Incarnation != read.Version.Incarnation ||
+			!versionValuesEqual(read.Version.Value, currentVersion.Value) {
+			valid = false
 		}
 
 		if !valid {

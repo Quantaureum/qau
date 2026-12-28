@@ -17,15 +17,15 @@ func TestRun05QauB_RevertKeepsResultSetsAttached(t *testing.T) {
 	base := newMinimalMockState()
 	addr := types.Address{0x71}
 	caller := types.Address{0x72}
-	kept := types.Hash{0x01}
-	reverted := types.Hash{0x02}
+	kept := storageResourceKey(types.Hash{0x01})
+	reverted := storageResourceKey(types.Hash{0x02})
 	mv := NewMVMemory()
 
 	result := &ContractExecutionResult{
 		Index:        0,
 		StateChanges: NewStateChanges(),
-		ReadSet:      make(map[types.Address]map[types.Hash]Version),
-		WriteSet:     make(map[types.Address]map[types.Hash]any),
+		ReadSet:      make(map[types.Address]map[stateResourceKey]Version),
+		WriteSet:     make(map[types.Address]map[stateResourceKey]any),
 	}
 	w := &isolatedStateWrapper{
 		baseState:   base,
@@ -38,20 +38,20 @@ func TestRun05QauB_RevertKeepsResultSetsAttached(t *testing.T) {
 		writeSet:    result.WriteSet,
 	}
 
-	w.SetState(addr, kept, types.Hash{0xA1})
+	w.SetState(addr, kept.slot, types.Hash{0xA1})
 	snap := w.Snapshot()
-	w.SetState(addr, reverted, types.Hash{0xB2})
+	w.SetState(addr, reverted.slot, types.Hash{0xB2})
 	w.RevertToSnapshot(snap)
 
 	if _, ok := result.WriteSet[addr][reverted]; ok {
 		t.Fatalf("reverted write still present in result.WriteSet")
 	}
 
-	w.SetState(addr, reverted, types.Hash{0xC3})
+	w.SetState(addr, reverted.slot, types.Hash{0xC3})
 	if got, ok := result.WriteSet[addr][reverted]; !ok || got != (types.Hash{0xC3}) {
 		t.Fatalf("post-revert write escaped result.WriteSet: value=%v present=%v", got, ok)
 	}
-	_ = w.GetState(addr, kept)
+	_ = w.GetState(addr, kept.slot)
 	if _, ok := result.ReadSet[addr][kept]; !ok {
 		t.Fatalf("post-revert read escaped result.ReadSet")
 	}

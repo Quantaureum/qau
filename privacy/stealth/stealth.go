@@ -4,21 +4,21 @@ package stealth
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
+	"math/big"
 	"sync"
 
 	"github.com/cloudflare/circl/kem/kyber/kyber768"
 	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/types"
-	"golang.org/x/crypto/hkdf"
 )
 
 const maxAnnouncements = 10000
 
-const stealthKeyPoolSize = 256
+const stealthKeyPoolSize = 32
 
 type StealthManager struct {
 	mu            sync.RWMutex
@@ -71,10 +71,23 @@ func GenerateStealthKeys() (*StealthMetaAddress, *crypto.PrivateKey, *crypto.Pri
 	kemPrivBytes := make([]byte, kyber768.PrivateKeySize)
 	kemPriv.Pack(kemPrivBytes)
 
+	spendPrivBytes := spendKeyPair.Private.Bytes()
+	poolPubKeys := make([][]byte, stealthKeyPoolSize)
+	for i := 0; i < stealthKeyPoolSize; i++ {
+		kp, derr := deriveStealthPoolKeyPair(spendPrivBytes, uint32(i))
+		if derr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("derive stealth pool key %d: %w", i, derr)
+		}
+		poolPubKeys[i] = kp.Public.Bytes()
+		_ = kp.Private.Zeroize()
+	}
+	zeroBytes(spendPrivBytes)
+
 	metaAddr := &StealthMetaAddress{
-		SpendPublicKey: spendKeyPair.Public.Bytes(),
-		ViewPublicKey:  viewKeyPair.Public.Bytes(),
-		KemPublicKey:   kemPubBytes,
+		SpendPublicKey:    spendKeyPair.Public.Bytes(),
+		ViewPublicKey:     viewKeyPair.Public.Bytes(),
+		KemPublicKey:      kemPubBytes,
+		StealthPublicKeys: poolPubKeys,
 	}
 
 	return metaAddr, spendKeyPair.Private, viewKeyPair.Private, kemPrivBytes, nil
@@ -84,8 +97,13 @@ func (sm *StealthManager) RegisterStealthAddress(ownerAddr types.Address, metaAd
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	if metaAddr == nil || len(metaAddr.SpendPublicKey) == 0 || len(metaAddr.ViewPublicKey) == 0 || len(metaAddr.KemPublicKey) == 0 {
+	if metaAddr == nil || len(metaAddr.SpendPublicKey) == 0 || len(metaAddr.ViewPublicKey) == 0 || len(metaAddr.KemPublicKey) == 0 || len(metaAddr.StealthPublicKeys) == 0 {
 		return ErrInvalidMetaAddress
+	}
+	for _, pk := range metaAddr.StealthPublicKeys {
+		if len(pk) != crypto.Dilithium3PublicKeySize {
+			return ErrInvalidMetaAddress
+		}
 	}
 
 	if _, exists := sm.registry[ownerAddr]; exists {
@@ -112,14 +130,18 @@ func (sm *StealthManager) LookupStealthMetaAddress(addr types.Address) (*Stealth
 	}
 
 	result := &StealthMetaAddress{
-		SpendPublicKey: make([]byte, len(meta.SpendPublicKey)),
-		ViewPublicKey:  make([]byte, len(meta.ViewPublicKey)),
-		KemPublicKey:   make([]byte, len(meta.KemPublicKey)),
-		RegisteredAt:   meta.RegisteredAt,
+		SpendPublicKey:    make([]byte, len(meta.SpendPublicKey)),
+		ViewPublicKey:     make([]byte, len(meta.ViewPublicKey)),
+		KemPublicKey:      make([]byte, len(meta.KemPublicKey)),
+		StealthPublicKeys: make([][]byte, len(meta.StealthPublicKeys)),
+		RegisteredAt:      meta.RegisteredAt,
 	}
 	copy(result.SpendPublicKey, meta.SpendPublicKey)
 	copy(result.ViewPublicKey, meta.ViewPublicKey)
 	copy(result.KemPublicKey, meta.KemPublicKey)
+	for i, pk := range meta.StealthPublicKeys {
+		result.StealthPublicKeys[i] = append([]byte(nil), pk...)
+	}
 
 	return result, nil
 }
@@ -137,11 +159,7 @@ func (sm *StealthManager) LookupStealthMetaAddress(addr types.Address) (*Stealth
 // CRITICAL FIX: Sender MUST sign the announcement to prove ownership of funds.
 // Without this, attackers could create announcements for addresses they don't own.
 func (sm *StealthManager) GenerateStealthAddress(metaAddr *StealthMetaAddress, senderSpendKey *crypto.PrivateKey) (*StealthAddress, *StealthAnnouncement, error) {
-	if metaAddr == nil {
-		return nil, nil, ErrInvalidMetaAddress
-	}
-
-	if len(metaAddr.KemPublicKey) == 0 {
+	if metaAddr == nil || len(metaAddr.KemPublicKey) == 0 || len(metaAddr.StealthPublicKeys) == 0 {
 		return nil, nil, ErrInvalidMetaAddress
 	}
 
@@ -149,38 +167,34 @@ func (sm *StealthManager) GenerateStealthAddress(metaAddr *StealthMetaAddress, s
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to encapsulate shared secret: %w", err)
 	}
+	defer zeroBytes(sharedSecret)
 
-	stealthIndex, err := deriveStealthIndex(sharedSecret)
+	index, err := randomPoolIndex(len(metaAddr.StealthPublicKeys))
 	if err != nil {
-		return nil, nil, fmt.Errorf("stealth index derivation failed: %w", err)
+		return nil, nil, fmt.Errorf("select stealth pool key: %w", err)
 	}
-
-	stealthKeyPair, err := deriveDeterministicKeyPair(sharedSecret, stealthIndex)
-	if err != nil {
-		for i := range sharedSecret {
-			sharedSecret[i] = 0
-		}
-		return nil, nil, fmt.Errorf("failed to derive stealth key pair: %w", err)
+	stealthPubKey := append([]byte(nil), metaAddr.StealthPublicKeys[index]...)
+	if len(stealthPubKey) != crypto.Dilithium3PublicKeySize {
+		return nil, nil, ErrInvalidMetaAddress
 	}
-
-	stealthPubKey := stealthKeyPair.Public.Bytes()
+	if _, err := crypto.PublicKeyFromBytes(stealthPubKey); err != nil {
+		return nil, nil, fmt.Errorf("invalid stealth pool public key: %w", err)
+	}
 	addrHash := sha256.Sum256(stealthPubKey)
+	binding := kemBinding(sharedSecret)
 
 	stealthAddr := &StealthAddress{
 		EphemeralPubKey: stealthPubKey,
 		AddressHash:     addrHash,
 	}
 
-	// CRITICAL FIX: Generate sender signature to prove ownership of funds
+	// Sender authorization over the announcement (kept for compatibility with
+	// the transaction signature model; not proof of spend-key ownership).
 	var senderPubKey, senderSig []byte
 	if senderSpendKey != nil {
 		senderPubKey = senderSpendKey.PublicKey().Bytes()
-		// Sign the stealth address hash to prove sender owns the funds
 		sig, err := senderSpendKey.Sign(addrHash[:])
 		if err != nil {
-			for i := range sharedSecret {
-				sharedSecret[i] = 0
-			}
 			return nil, nil, fmt.Errorf("failed to sign announcement: %w", err)
 		}
 		senderSig = sig
@@ -190,6 +204,8 @@ func (sm *StealthManager) GenerateStealthAddress(metaAddr *StealthMetaAddress, s
 		EphemeralPubKey: stealthPubKey,
 		StealthAddrHash: addrHash,
 		KemCiphertext:   kemCt,
+		KemBinding:      binding,
+		StealthKeyIndex: index,
 		SenderPubKey:    senderPubKey,
 		SenderSignature: senderSig,
 	}
@@ -204,11 +220,26 @@ func (sm *StealthManager) GenerateStealthAddress(metaAddr *StealthMetaAddress, s
 	sm.announcements = append(sm.announcements, announcement)
 	sm.mu.Unlock()
 
-	for i := range sharedSecret {
-		sharedSecret[i] = 0
-	}
-
 	return stealthAddr, announcement, nil
+}
+
+func randomPoolIndex(n int) (uint32, error) {
+	if n <= 0 || n > int(^uint32(0)) {
+		return 0, fmt.Errorf("invalid stealth pool size %d", n)
+	}
+	max := big.NewInt(int64(n))
+	v, err := rand.Int(rand.Reader, max)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(v.Uint64()), nil
+}
+
+func kemBinding(sharedSecret []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte("quantaureum-stealth-kem-binding-v1"))
+	h.Write(sharedSecret)
+	return h.Sum(nil)
 }
 
 // ScanAnnouncements scans all announcements for stealth addresses belonging to the receiver.
@@ -223,56 +254,50 @@ func (sm *StealthManager) ScanAnnouncements(kemPrivKey []byte, spendPubKey []byt
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 
+	// Locate the receiver pool entries matching the supplied spend public key.
+	allowed := make(map[string]bool)
+	for _, meta := range sm.registry {
+		if subtle.ConstantTimeCompare(meta.SpendPublicKey, spendPubKey) != 1 {
+			continue
+		}
+		for _, pk := range meta.StealthPublicKeys {
+			allowed[string(pk)] = true
+		}
+	}
 	results := make([]*StealthAddress, 0)
+	if len(allowed) == 0 {
+		return results, nil
+	}
 
 	for _, ann := range sm.announcements {
+		if ann == nil || !allowed[string(ann.EphemeralPubKey)] {
+			continue
+		}
+		// Verify the receiver's KEM private key decrypts the announcement
+		// binding; a wrong KEM key yields a different shared secret and is
+		// rejected without requiring the spend private key.
 		sharedSecret, err := decapsulateSharedSecret(kemPrivKey, ann.KemCiphertext)
 		if err != nil {
 			continue
 		}
-
-		stealthIndex, derr := deriveStealthIndex(sharedSecret)
-		if derr != nil {
+		matchesKEM := len(ann.KemBinding) == sha256.Size &&
+			subtle.ConstantTimeCompare(kemBinding(sharedSecret), ann.KemBinding) == 1
+		zeroBytes(sharedSecret)
+		if !matchesKEM {
 			continue
 		}
-
-		stealthKeyPair, err := deriveDeterministicKeyPair(sharedSecret, stealthIndex)
-		if err != nil {
-			for i := range sharedSecret {
-				sharedSecret[i] = 0
-			}
-			continue
-		}
-
-		derivedPubKey := stealthKeyPair.Public.Bytes()
-		derivedHash := sha256.Sum256(derivedPubKey)
-
-		for i := range sharedSecret {
-			sharedSecret[i] = 0
-		}
-
+		derivedHash := sha256.Sum256(ann.EphemeralPubKey)
 		if derivedHash != ann.StealthAddrHash {
 			continue
 		}
-
-		// A matching announcement MUST carry a sender signature; verify it.
-		// PRIV-STEALTH-01 FIX (deep-audit 2026-07-12): a matching announcement
-		// that is missing SenderPubKey/SenderSignature is skipped (continue), not
-		// treated as a fatal scan error. The old `return err` let anyone who
-		// encapsulated to the victim's KEM key inject a single unsigned matching
-		// announcement and thereby prevent the victim from detecting ANY of their
-		// incoming stealth outputs (DoS). This mirrors the signature-verification
-		// failure path just below, which already continues.
 		if ann.SenderPubKey == nil || ann.SenderSignature == nil {
 			continue
 		}
 		if err := sm.verifySenderSignature(ann, spendPubKey); err != nil {
-			// Signature verification failed - could be fraud attempt
 			continue
 		}
-
 		results = append(results, &StealthAddress{
-			EphemeralPubKey: ann.EphemeralPubKey,
+			EphemeralPubKey: append([]byte(nil), ann.EphemeralPubKey...),
 			AddressHash:     ann.StealthAddrHash,
 		})
 	}
@@ -340,32 +365,29 @@ func (sm *StealthManager) RecoverPrivateKey(announcement *StealthAnnouncement, k
 	if announcement == nil {
 		return nil, ErrRecoveryFailed
 	}
-
+	if len(spendPrivKey) != crypto.Dilithium3PrivateKeySize {
+		return nil, ErrRecoveryFailed
+	}
 	sharedSecret, err := decapsulateSharedSecret(kemPrivKey, announcement.KemCiphertext)
 	if err != nil {
 		return nil, ErrRecoveryFailed
 	}
-
-	stealthIndex, err := deriveStealthIndex(sharedSecret)
-	if err != nil {
-		return nil, fmt.Errorf("stealth index derivation failed: %w", err)
-	}
-
-	stealthKeyPair, err := deriveDeterministicKeyPair(sharedSecret, stealthIndex)
-	if err != nil {
-		for i := range sharedSecret {
-			sharedSecret[i] = 0
-		}
+	matchesKEM := len(announcement.KemBinding) == sha256.Size &&
+		subtle.ConstantTimeCompare(kemBinding(sharedSecret), announcement.KemBinding) == 1
+	zeroBytes(sharedSecret)
+	if !matchesKEM {
 		return nil, ErrRecoveryFailed
 	}
-
-	privKeyBytes := stealthKeyPair.Private.Bytes()
-
-	for i := range sharedSecret {
-		sharedSecret[i] = 0
+	kp, err := deriveStealthPoolKeyPair(spendPrivKey, announcement.StealthKeyIndex)
+	if err != nil {
+		return nil, ErrRecoveryFailed
 	}
-
-	return privKeyBytes, nil
+	defer func() { _ = kp.Private.Zeroize() }()
+	derivedHash := sha256.Sum256(kp.Public.Bytes())
+	if subtle.ConstantTimeCompare(derivedHash[:], announcement.StealthAddrHash[:]) != 1 {
+		return nil, ErrRecoveryFailed
+	}
+	return kp.Private.Bytes(), nil
 }
 
 func (sm *StealthManager) AnnouncementCount() int {
@@ -407,42 +429,29 @@ func decapsulateSharedSecret(kemPrivKeyBytes []byte, ciphertext []byte) ([]byte,
 	return ss, nil
 }
 
-// deriveStealthIndex derives a deterministic 32-bit index from the shared secret.
-// This index is used to select or generate a specific key pair via hierarchical
-// deterministic derivation (index is mixed into the key seed at deriveDeterministicKeyPair).
-// Full 32-bit entropy eliminates the ~2^24 collision surface that existed when the
-// index was reduced modulo 256.
-// R11-PRIV-006 FIX: Return error on HKDF failure instead of silently
-// returning index 0, which could cause key pair collisions.
-func deriveStealthIndex(sharedSecret []byte) (uint32, error) {
-	reader := hkdf.New(sha256.New, sharedSecret, nil, []byte("quantaureum-stealth-index-v2"))
-	indexBytes := make([]byte, 4)
-	if _, err := io.ReadFull(reader, indexBytes); err != nil {
-		return 0, fmt.Errorf("deriveStealthIndex: HKDF read failed: %w", err)
+// deriveStealthPoolKeyPair deterministically derives the receiver's one-time
+// stealth keypair from the spend private key and pool index. The spend private
+// key is the secret trapdoor: senders only receive the public key list, so a
+// sender cannot derive the private key for a stealth address it paid.
+func deriveStealthPoolKeyPair(spendPrivKey []byte, index uint32) (*crypto.KeyPair, error) {
+	if len(spendPrivKey) == 0 {
+		return nil, fmt.Errorf("stealth: empty spend private key")
 	}
-	return binary.BigEndian.Uint32(indexBytes), nil
+	h := sha256.New()
+	h.Write([]byte("quantaureum-stealth-pool-key-v1"))
+	h.Write(spendPrivKey)
+	var idx [4]byte
+	binary.BigEndian.PutUint32(idx[:], index)
+	h.Write(idx[:])
+	seed := h.Sum(nil)
+	defer zeroBytes(seed)
+	return crypto.GenerateKeyPairFromSeed(seed)
 }
 
-// deriveDeterministicKeyPair generates a Dilithium3 key pair deterministically
-// from the shared secret and index. Both sender and receiver will derive
-// the same key pair given the same shared secret.
-//
-// This replaces the previous XOR-based approach which was broken for Dilithium3
-// because XOR destroys the mathematical relationship between public and private keys.
-// Instead, we use the shared secret as entropy to seed a deterministic key generation.
-func deriveDeterministicKeyPair(sharedSecret []byte, index uint32) (*crypto.KeyPair, error) {
-	reader := hkdf.New(sha256.New, sharedSecret, nil, []byte("quantaureum-stealth-keypair-v2"))
-
-	seed := make([]byte, 96)
-	if _, err := io.ReadFull(reader, seed); err != nil {
-		return nil, fmt.Errorf("stealth: failed to derive key seed: %w", err)
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
 	}
-
-	indexBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(indexBytes, index)
-	seed = append(seed, indexBytes...)
-
-	return crypto.GenerateKeyPairFromSeed(seed)
 }
 
 func generateRandomBytes(size int) ([]byte, error) {

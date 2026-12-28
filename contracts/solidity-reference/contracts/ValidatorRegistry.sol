@@ -60,6 +60,9 @@ contract ValidatorRegistry {
     /// @notice Maps validator address → withdrawal request timestamp.
     mapping(address => uint256) public withdrawalRequestTimes;
 
+    /// @notice Pull-payment reward balances (avoids push-transfer DoS).
+    mapping(address => uint256) public pendingRewards;
+
     // =============================================================================
     // Structs
     // =============================================================================
@@ -92,6 +95,7 @@ contract ValidatorRegistry {
         address indexed validator,
         uint256 rewardAmount
     );
+    event RewardClaimed(address indexed validator, uint256 rewardAmount);
     event StakeDeposited(address indexed validator, uint256 amount);
     event WithdrawalRequested(address indexed validator, uint256 amount, uint64 delay);
     event WithdrawalExecuted(address indexed validator, uint256 amount);
@@ -202,21 +206,25 @@ contract ValidatorRegistry {
             "ValidatorRegistry: unbonding period not elapsed"
         );
 
+        ValidatorInfo storage info = validators[validator];
+        // A prior slash may have reduced stake below the requested amount.
+        // Pay the remaining stake instead of reverting forever and locking it.
+        uint256 payout = amount > info.stake ? info.stake : amount;
+        require(payout > 0, "ValidatorRegistry: nothing to withdraw");
+
         pendingWithdrawals[validator] = 0;
         withdrawalRequestTimes[validator] = 0;
+        info.stake -= payout;
 
-        ValidatorInfo storage info = validators[validator];
-        require(info.stake >= amount, "ValidatorRegistry: stake underflow");
-
-        info.stake -= amount;
-
-        // If stake drops below minimum, deactivate validator
+        // If stake drops below minimum, deactivate validator. Any remaining
+        // stake stays withdrawable via unregisterValidator.
         if (info.stake < MIN_STAKE) {
             info.isActive = false;
         }
 
-        payable(validator).transfer(amount);
-        emit WithdrawalExecuted(validator, amount);
+        (bool ok, ) = payable(validator).call{value: payout}("");
+        require(ok, "ValidatorRegistry: withdrawal transfer failed");
+        emit WithdrawalExecuted(validator, payout);
     }
 
     /// @notice Unregisters a validator and returns their stake.
@@ -226,12 +234,13 @@ contract ValidatorRegistry {
         onlyGovernance
         reentrancyGuard
     {
-        require(validators[validator].isActive, "ValidatorRegistry: not active");
+        ValidatorInfo storage info = validators[validator];
+        require(info.isActive || info.stake > 0, "ValidatorRegistry: not registered");
         require(pendingWithdrawals[validator] == 0, "ValidatorRegistry: pending withdrawal");
 
-        uint256 stake = validators[validator].stake;
-        validators[validator].isActive = false;
-        validators[validator].stake = 0;
+        uint256 stake = info.stake;
+        info.isActive = false;
+        info.stake = 0;
 
         // Remove from validator list
         uint256 listLen = validatorList.length;
@@ -243,7 +252,10 @@ contract ValidatorRegistry {
             }
         }
 
-        payable(validator).transfer(stake);
+        if (stake > 0) {
+            (bool ok, ) = payable(validator).call{value: stake}("");
+            require(ok, "ValidatorRegistry: unregister transfer failed");
+        }
         emit ValidatorUnregistered(validator, stake);
     }
 
@@ -307,9 +319,19 @@ contract ValidatorRegistry {
             if (share == 0) continue;
 
             validators[v].totalRewardsEarned += share;
-            payable(v).transfer(share);
+            pendingRewards[v] += share;
             emit RewardDistributed(v, share);
         }
+    }
+
+    /// @notice Claims accumulated rewards via pull payment (avoids push DoS).
+    function claimRewards() external reentrancyGuard {
+        uint256 amount = pendingRewards[msg.sender];
+        require(amount > 0, "ValidatorRegistry: no rewards");
+        pendingRewards[msg.sender] = 0;
+        (bool ok, ) = payable(msg.sender).call{value: amount}("");
+        require(ok, "ValidatorRegistry: reward transfer failed");
+        emit RewardClaimed(msg.sender, amount);
     }
 
     // =============================================================================
@@ -415,6 +437,15 @@ contract ValidatorRegistry {
         info.stake -= amount;
         info.totalSlashCount += 1;
         rewardPool += amount;
+
+        // Keep a pending withdrawal executable after a slash: cap it to the
+        // remaining stake instead of leaving it permanently above stake.
+        if (pendingWithdrawals[validator] > info.stake) {
+            pendingWithdrawals[validator] = info.stake;
+            if (info.stake == 0) {
+                withdrawalRequestTimes[validator] = 0;
+            }
+        }
 
         if (isMajor) {
             info.isActive = false;

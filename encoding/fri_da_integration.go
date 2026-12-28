@@ -239,10 +239,28 @@ func FRIDAVerifyCell(cell Cell, commitment *FRIDACommitment, proof *FRIDACellPro
 	if len(commitment.FinalValues) == 0 {
 		return false
 	}
-	if commitment.CodeRate <= 0 {
+	if commitment.CodeRate < 2 {
 		return false
 	}
-	if commitment.FinalLayerSize <= 0 {
+	if commitment.FinalLayerSize < 2 || commitment.FinalLayerSize < commitment.CodeRate {
+		return false
+	}
+	// GHSA-xwvp-f45j-9xvq (C-14): NumQueries=1 leaves only the forced cellIndex
+	// query and zero random FRI queries; require at least one random query.
+	if commitment.NumQueries < 2 {
+		return false
+	}
+	if commitment.NumLayers >= 31 {
+		return false
+	}
+	expectedFinalSize := commitment.DomainSize >> uint(commitment.NumLayers)
+	if expectedFinalSize != commitment.FinalLayerSize {
+		return false
+	}
+	if len(commitment.LayerRoots) != commitment.NumLayers+1 {
+		return false
+	}
+	if len(commitment.FinalValues) != expectedFinalSize {
 		return false
 	}
 	// R39-P1-07 (2026-08-02) FIX: require a STRICTLY POSITIVE NumQueries.

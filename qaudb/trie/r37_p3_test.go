@@ -25,7 +25,7 @@ func TestR37_P3_07_VerifyExclusionEvidence_StemLenBounds(t *testing.T) {
 		ExtensionChild:   types.Hash{0x09},
 	}
 	ev.ExtensionStem[0] = 0x02
-	extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionStemLen, ev.ExtensionChild)
+	extHash := defaultHasher.HashExtension(ev.ExtensionStem, ev.ExtensionChild)
 
 	proof := &VerkleProof{
 		Key:               key,

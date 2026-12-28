@@ -150,13 +150,10 @@ func r38P1RunCreate(t *testing.T, interp *Interpreter, env *Environment, isCreat
 }
 
 // WordToAddress converts a Word pushed by AddressToWord back into an Address.
-// QVM's AddressToWord (operations_missing.go:1767) is LEFT-aligned:
-// `copy(word[:], addr[:])` places the 20-byte address at word[0:20] and leaves
-// word[20:32] zero. This differs from the EVM convention (right-aligned at
-// word[12:32]); we mirror QVM's own layout to round-trip the address faithfully.
+// EVM address words are right-aligned in the low 20 bytes (word[12:32]).
 func WordToAddress(w Word) Address {
 	var a Address
-	copy(a[:], w[0:20])
+	copy(a[:], w[12:32])
 	return a
 }
 

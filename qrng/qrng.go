@@ -146,6 +146,14 @@ func NewEntropyPool(config QRNGConfig) (*EntropyPool, error) {
 	if config.ReseedCount <= 0 {
 		return nil, errors.New("qrng: ReseedCount must be positive")
 	}
+	if config.MinEntropy <= 0 {
+		return nil, errors.New("qrng: MinEntropy must be positive")
+	}
+	switch config.Source {
+	case SourceCryptoRand, SourceQuantumSim, SourceHybrid:
+	default:
+		return nil, fmt.Errorf("qrng: unknown entropy source %d", config.Source)
+	}
 
 	ep := &EntropyPool{
 		pool:   make([]byte, config.PoolSize),

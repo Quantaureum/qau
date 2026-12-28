@@ -357,6 +357,13 @@ func (s *HeaderSyncer) VerifyHeaderChain(headers []*encoding.BlockHeader) error 
 		return nil
 	}
 
+	// Verify the first header as well (previously headers[0] skipped
+	// signature verification entirely).
+	if s.syncCommitteeVerifier != nil {
+		if err := s.syncCommitteeVerifier.VerifyBlockHeader(headers[0]); err != nil {
+			return fmt.Errorf("sync committee verification failed at height %d: %w", headers[0].Height, err)
+		}
+	}
 	for i := 1; i < len(headers); i++ {
 		prev := headers[i-1]
 		curr := headers[i]

@@ -16,6 +16,7 @@ func TestRun07QauC_SelfReadDoesNotHidePriorReadDependency(t *testing.T) {
 	base := newMinimalMockState()
 	addr := types.Address{0x91}
 	key := types.Hash{0x07}
+	resKey := storageResourceKey(key)
 	baseVal := types.Hash{0x11}
 	lowerWrite := types.Hash{0x33}
 	selfVal := types.Hash{0x22}
@@ -26,8 +27,8 @@ func TestRun07QauC_SelfReadDoesNotHidePriorReadDependency(t *testing.T) {
 			Index:        index,
 			Success:      true,
 			StateChanges: NewStateChanges(),
-			ReadSet:      make(map[types.Address]map[types.Hash]Version),
-			WriteSet:     make(map[types.Address]map[types.Hash]any),
+			ReadSet:      make(map[types.Address]map[stateResourceKey]Version),
+			WriteSet:     make(map[types.Address]map[stateResourceKey]any),
 		}
 	}
 	newWrapper := func(index int, result *ContractExecutionResult, mv *MVMemory) *isolatedStateWrapper {
@@ -58,7 +59,7 @@ func TestRun07QauC_SelfReadDoesNotHidePriorReadDependency(t *testing.T) {
 		t.Fatalf("tx1 self-read = %x, want %x", got, selfVal)
 	}
 
-	if dep := r1.ReadSet[addr][key]; dep.TxIndex != -1 {
+	if dep := r1.ReadSet[addr][resKey]; dep.TxIndex != -1 {
 		t.Fatalf("self-read overwrote earlier base-state dependency: TxIndex = %d, want -1", dep.TxIndex)
 	}
 

@@ -66,8 +66,8 @@ func TestCreateProposalRPCIgnoresClientTotalVotePower(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal changes: %v", err)
 	}
-	authParams := fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s",
-		proposerHex, uint8(economics.ProposalTypeParameter), title, description,
+	authParams := economics.CanonicalAuthParams(
+		proposerHex, fmt.Sprintf("%d", uint8(economics.ProposalTypeParameter)), title, description,
 		deposit.String(), totalVotePower, string(changesJSON))
 	message := []byte(fmt.Sprintf("QAU-%s|%d|%s|%s|%s|%s",
 		economics.GovernanceProposalSignatureMethod, chainID, proposerHex, nonce, deadline, authParams))

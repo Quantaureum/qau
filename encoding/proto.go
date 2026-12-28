@@ -158,6 +158,13 @@ type BlockHeader struct {
 	// value that is identical across all nodes regardless of local sync/restart/
 	// reorg history — eliminating the chain-fork root cause. Genesis = zero hash.
 	VRFAccumulator types.Hash
+
+	// PermanentSlashEvidence carries canonically encoded double-sign/double-vote
+	// evidence committed by the proposer. Validators verify it and apply the
+	// deterministic permanent-slash state transition (locking the account's
+	// unstake ledger) inside the block transition. Opaque to encoding; the
+	// consensus package owns the canonical format.
+	PermanentSlashEvidence []byte
 }
 
 // Transaction represents a transaction
@@ -287,7 +294,8 @@ func (h *BlockHeader) Equal(other *BlockHeader) bool {
 		bytesEqual(h.ExecutiveSealers, other.ExecutiveSealers) &&
 		h.FinalityType == other.FinalityType &&
 		bytesEqual(h.QTDGroupKey, other.QTDGroupKey) &&
-		bytesEqual(h.QTDGroupKeyProof, other.QTDGroupKeyProof)
+		bytesEqual(h.QTDGroupKeyProof, other.QTDGroupKeyProof) &&
+		bytesEqual(h.PermanentSlashEvidence, other.PermanentSlashEvidence)
 }
 
 // Equal returns true if two Transactions are equal

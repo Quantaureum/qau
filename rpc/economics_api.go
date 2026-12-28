@@ -376,7 +376,7 @@ func (api *EconomicsAPI) ClaimDeFiIncentives(ctx context.Context, params json.Ra
 		return nil, &Error{Code: -32602, Message: "invalid claimant address: " + err.Error()}
 	}
 
-	authParams := req.ProgramID + req.Claimant
+	authParams := economics.CanonicalAuthParams(req.ProgramID, claimant.ToHexAddress())
 	if err := api.verifyEconomicsSignature("qau_claimDeFiIncentives", claimant, req.Nonce, authParams, req.Signature, req.PublicKey); err != nil {
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + err.Error()}
 	}
@@ -431,7 +431,7 @@ func (api *EconomicsAPI) LiquidStake(ctx context.Context, params json.RawMessage
 		return nil, &Error{Code: -32602, Message: "invalid amount"}
 	}
 
-	authParams := req.PoolID + req.Delegator + req.Amount
+	authParams := economics.CanonicalAuthParams(req.PoolID, delegator.ToHexAddress(), amount.String())
 	if err := api.verifyEconomicsSignature("qau_liquidStake", delegator, req.Nonce, authParams, req.Signature, req.PublicKey); err != nil {
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + err.Error()}
 	}
@@ -492,7 +492,7 @@ func (api *EconomicsAPI) LiquidUnstake(ctx context.Context, params json.RawMessa
 		return nil, &Error{Code: -32602, Message: "invalid liquid amount"}
 	}
 
-	authParams := req.PoolID + req.Delegator + req.LiquidAmount
+	authParams := economics.CanonicalAuthParams(req.PoolID, delegator.ToHexAddress(), liquidAmount.String())
 	if err := api.verifyEconomicsSignature("qau_liquidUnstake", delegator, req.Nonce, authParams, req.Signature, req.PublicKey); err != nil {
 		return nil, &Error{Code: -32603, Message: "signature verification required: " + err.Error()}
 	}

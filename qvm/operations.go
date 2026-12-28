@@ -757,13 +757,14 @@ func (i *Interpreter) opReturn(env *Environment) error {
 		}
 	}
 
-	// Get return data
+	// Get return data (frame output; never reuse the last sub-call buffer).
+	env.output = nil
 	if size > 0 {
 		data, err := env.memory.Get(offset, size)
 		if err != nil {
 			return err
 		}
-		env.returnData = data
+		env.output = data
 	}
 
 	env.stopped = true
@@ -792,13 +793,14 @@ func (i *Interpreter) opRevert(env *Environment) error {
 		}
 	}
 
-	// Get return data
+	// Get revert data (frame output; clear when size is zero).
+	env.output = nil
 	if size > 0 {
 		data, err := env.memory.Get(offset, size)
 		if err != nil {
 			return err
 		}
-		env.returnData = data
+		env.output = data
 	}
 
 	env.stopped = true

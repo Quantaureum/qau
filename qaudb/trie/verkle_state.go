@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"sync"
 
 	"github.com/quantaureum/qau/types"
@@ -463,24 +464,22 @@ func (db *VerkleStateDB) importLocked(data map[string][]byte) error {
 	db.codeDB = make(map[types.Hash][]byte)
 
 	for k, v := range data {
-		if len(k) < 8 {
-			continue
-		}
-		prefix := k[:8]
-		switch prefix {
-		case "account:":
-			hashKey := k[8:]
+		switch {
+		case strings.HasPrefix(k, "account:"):
+			hashKey := k[len("account:"):]
 			db.tree.dbMu.Lock()
 			db.tree.db[hashKey] = v
 			db.tree.dbMu.Unlock()
-		case "storage:":
-			rest := k[8:]
-			sepIdx := bytes.IndexByte([]byte(rest), ':')
-			if sepIdx < 0 {
+		case strings.HasPrefix(k, "storage:"):
+			rest := k[len("storage:"):]
+			// GHSA-xwvp-f45j-9xvq: addrKey is a raw 20-byte address and the
+			// tree key is a raw 32-byte hash, so both may contain ':'. Parse
+			// by fixed widths instead of splitting on the first colon.
+			if len(rest) != len(types.Address{})+1+len(types.Hash{}) || rest[len(types.Address{})] != ':' {
 				continue
 			}
-			addrKey := rest[:sepIdx]
-			hashKey := rest[sepIdx+1:]
+			addrKey := rest[:len(types.Address{})]
+			hashKey := rest[len(types.Address{})+1:]
 
 			storageTree, ok := db.storage[addrKey]
 			if !ok {
@@ -490,8 +489,8 @@ func (db *VerkleStateDB) importLocked(data map[string][]byte) error {
 			storageTree.dbMu.Lock()
 			storageTree.db[hashKey] = v
 			storageTree.dbMu.Unlock()
-		case "code:":
-			hashKey := k[5:]
+		case strings.HasPrefix(k, "code:"):
+			hashKey := k[len("code:"):]
 			// R37-P3-10 FIX (2026-07-31): hashKey must be exactly
 			// types.HashLength bytes. A truncated key would silently pad
 			// with zeros, mapping to an arbitrary (wrong) codeHash and

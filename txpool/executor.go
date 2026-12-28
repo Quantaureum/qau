@@ -515,6 +515,16 @@ func (e *TxExecutor) Execute(tx *encoding.Transaction, state StateDB, blockCtx *
 	//     break EIP-1559 semantics; the current split (pool lower-bound vs
 	//     executor actual-fee) is intentional and matches go-ethereum's
 	//     EffectiveGasTipValue / EffectiveGasPrice convention.
+	// Reject negative fee fields even on execution paths that bypass the
+	// txpool (e.g., block replay / direct execution).
+	if (tx.GasPrice != nil && tx.GasPrice.Sign() < 0) ||
+		(tx.MaxFeePerGas != nil && tx.MaxFeePerGas.Sign() < 0) ||
+		(tx.MaxPriorityFeePerGas != nil && tx.MaxPriorityFeePerGas.Sign() < 0) ||
+		(tx.MaxFeePerBlobGas != nil && tx.MaxFeePerBlobGas.Sign() < 0) {
+		receipt.Error = "negative fee fields are not allowed"
+		receipt.GasUsed = 0
+		return receipt
+	}
 	effectiveGasPrice := tx.GasPrice
 	// I22-010 FIX: effectiveGasPrice can be nil if both tx.GasPrice and
 	// blockCtx.BaseFee are nil (e.g., a legacy tx with no gas price set).
@@ -856,10 +866,14 @@ func (e *TxExecutor) executeWithdrawUnstake(tx *encoding.Transaction, state Stat
 		return 0, fmt.Errorf("withdraw unavailable before unstake ledger activation height %d (block %d)",
 			e.unstakeLedgerActivationHeight, blockCtx.BlockNumber)
 	}
-	// R123-GHSA-m3h2: a permanently slashed validator's contract-backed
-	// principal is not withdrawable. The slashing path reduces only the
-	// in-memory validator stake; without this gate the unstake ledger would
-	// still pay out the full principal after the unbonding period.
+	// GHSA-xwvp C-03: permanent-slash status is read from consensus StateDB
+	// storage written by the block-level slash transition, so every node and
+	// historical replay agree deterministically.
+	if IsPermanentlySlashedInState(state, tx.From) {
+		return 0, errors.New("withdraw rejected: account is permanently slashed; slashed principal is not withdrawable")
+	}
+	// Legacy node-local lookup retained only for callers/tests that predate
+	// the on-chain marker; production wiring no longer installs it.
 	if e.unstakeLedgerPermanentSlashLookup != nil && e.unstakeLedgerPermanentSlashLookup(tx.From, blockCtx.BlockNumber) {
 		return 0, errors.New("withdraw rejected: account is permanently slashed; slashed principal is not withdrawable")
 	}
@@ -1284,6 +1298,9 @@ func (e *TxExecutor) effectiveGasPrice(baseFee, maxFeePerGas, maxPriorityFeePerG
 		return nil
 	}
 	if maxFeePerGas.Cmp(baseFee) < 0 {
+		return nil
+	}
+	if maxPriorityFeePerGas != nil && maxPriorityFeePerGas.Sign() < 0 {
 		return nil
 	}
 	tip := maxPriorityFeePerGas

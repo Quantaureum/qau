@@ -65,8 +65,8 @@ func TestRun03B4_SelfDestructClearsThroughTrackedWrapper(t *testing.T) {
 
 	// tx 0 self-destructs the contract through the adapter under test.
 	changes0 := NewStateChanges()
-	rs0 := make(map[types.Address]map[types.Hash]Version)
-	ws0 := make(map[types.Address]map[types.Hash]any)
+	rs0 := make(map[types.Address]map[stateResourceKey]Version)
+	ws0 := make(map[types.Address]map[stateResourceKey]any)
 	w0 := &isolatedStateWrapper{
 		baseState: base,
 		changes:   changes0,
@@ -79,16 +79,16 @@ func TestRun03B4_SelfDestructClearsThroughTrackedWrapper(t *testing.T) {
 	copy(cAddr[:], contract[:])
 	(&qvmStateAdapter{wrapper: w0}).SelfDestruct(cAddr)
 
-	codeKey := types.Hash{0x02}
+	codeKey := stateResourceKey{kind: resourceCode}
 	if _, wrote := ws0[contract][codeKey]; !wrote {
 		t.Fatalf("selfdestruct did not record a tracked code write; writeSet=%+v", ws0)
 	}
 
 	// tx 1 read the contract's code from base state before destruction landed.
-	rs1 := map[types.Address]map[types.Hash]Version{
+	rs1 := map[types.Address]map[stateResourceKey]Version{
 		contract: {codeKey: {TxIndex: -1, Incarnation: 0, Value: []byte{0x60, 0x00}}},
 	}
-	ws1 := map[types.Address]map[types.Hash]any{}
+	ws1 := map[types.Address]map[stateResourceKey]any{}
 
 	cfg := DefaultParallelQVMConfig()
 	cfg.ChainID = 1

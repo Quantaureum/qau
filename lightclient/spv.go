@@ -159,13 +159,17 @@ func generateTxMerkleProof(txs []*encoding.Transaction, index int) ([]types.Hash
 	for len(hashes) > 1 {
 		// Determine sibling index
 		siblingIndex := index ^ 1
-		if siblingIndex < len(hashes) {
-			proof = append(proof, hashes[siblingIndex])
-			if index%2 == 0 {
-				positions = append(positions, 0) // sibling is on the right
-			} else {
-				positions = append(positions, 1) // sibling is on the left
-			}
+		if siblingIndex >= len(hashes) {
+			// Odd level: the block builder duplicates the last node into its
+			// own sibling; include that self-sibling in the proof so the
+			// verifier can reach the same root (GHSA-xwvp H-17).
+			siblingIndex = index
+		}
+		proof = append(proof, hashes[siblingIndex])
+		if index%2 == 0 {
+			positions = append(positions, 0) // sibling is on the right
+		} else {
+			positions = append(positions, 1) // sibling is on the left
 		}
 
 		// Move to next level
@@ -211,6 +215,12 @@ func computeMerkleRootFromProof(txHash types.Hash, txIndex uint32, proof []types
 	// valid Merkle proof for a uint32 index has at most 32 levels.
 	if len(positions) > 32 {
 		return types.Hash{}, fmt.Errorf("merkle proof depth %d exceeds maximum of 32 for uint32 index", len(positions))
+	}
+
+	// GHSA-xwvp H-17: the index must not carry bits beyond the proof depth;
+	// otherwise the same proof can be claimed for different leaf indices.
+	if len(positions) < 32 && (txIndex>>uint(len(positions))) != 0 {
+		return types.Hash{}, fmt.Errorf("txIndex %d exceeds proof depth %d", txIndex, len(positions))
 	}
 
 	// AUDIT (2026) BRDG-07: Apply leaf domain separator to the tx hash

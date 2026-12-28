@@ -248,8 +248,8 @@ func TestQNT05_PartialExitsThenFullExit(t *testing.T) {
 	}
 	checkQNT05Invariants(t, lsm, pool.ID, "after partial exit #2")
 
-	// Full exit of the remaining 250 shares -> floor(250*1.95)=487,
-	// principal 250 -> 0 exactly.
+	// Full exit of the remaining 250 shares redeems the exact remaining live
+	// backing: floor(250 * 488 / 250) = 488 (no trapped dust).
 	remaining := qnt05Shares(t, lsm, delegator, pool.ID)
 	if remaining.Cmp(big.NewInt(250)) != 0 {
 		t.Fatalf("expected 250 remaining shares, got %s", remaining)
@@ -258,23 +258,23 @@ func TestQNT05_PartialExitsThenFullExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full exit after partial exits rejected: %v", err)
 	}
-	if want := big.NewInt(487); got3.Cmp(want) != 0 {
-		t.Errorf("full exit: expected payout 487, got %s", got3)
+	if want := big.NewInt(488); got3.Cmp(want) != 0 {
+		t.Errorf("full exit: expected payout 488, got %s", got3)
 	}
 	if ps := lsm.GetDelegatorStake(pool.ID, delegator); ps.Sign() != 0 {
 		t.Errorf("expected principal exactly 0 after full exit, got %s", ps)
 	}
 
-	// Total payouts (780+682+487=1949) + residual pool dust (1 from floor
-	// rounding) must equal the compounded backing (1950).
+	// Total payouts (780+682+488=1950) + residual pool backing (0) must equal
+	// the compounded backing (1950).
 	totalPaid := new(big.Int).Add(got1, got2)
 	totalPaid.Add(totalPaid, got3)
 	p, err := lsm.GetPool(pool.ID)
 	if err != nil {
 		t.Fatalf("GetPool failed: %v", err)
 	}
-	if p.TotalStaked.Cmp(big.NewInt(1)) != 0 {
-		t.Errorf("expected residual pool dust 1, got %s", p.TotalStaked)
+	if p.TotalStaked.Sign() != 0 {
+		t.Errorf("expected residual pool backing 0, got %s", p.TotalStaked)
 	}
 	backing := new(big.Int).Add(totalPaid, p.TotalStaked)
 	if backing.Cmp(big.NewInt(1950)) != 0 {
@@ -468,10 +468,6 @@ func TestQNT05_LifecycleInvariants(t *testing.T) {
 		if shares.Sign() == 0 {
 			continue
 		}
-		rate, err := lsm.GetExchangeRate(pool.ID)
-		if err != nil {
-			t.Fatalf("GetExchangeRate failed: %v", err)
-		}
 		var amt *big.Int
 		if d == d1 && visits[d] == 1 {
 			// First visit: partial exit of half the shares.
@@ -480,8 +476,12 @@ func TestQNT05_LifecycleInvariants(t *testing.T) {
 			// Final visit for this delegator: full exit.
 			amt = shares
 		}
-		want := new(big.Int).Mul(amt, rate)
-		want.Div(want, qnt05E18)
+		poolBefore, err := lsm.GetPool(pool.ID)
+		if err != nil {
+			t.Fatalf("GetPool failed: %v", err)
+		}
+		want := new(big.Int).Mul(amt, poolBefore.TotalStaked)
+		want.Div(want, poolBefore.TotalLiquidSupply)
 		got, err := lsm.UnstakeLiquid(pool.ID, d, amt)
 		if err != nil {
 			t.Fatalf("GHSA-8jw7 REGRESSION: exit for %x rejected: %v", d, err)

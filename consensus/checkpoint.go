@@ -187,8 +187,20 @@ func (c *Checkpoint) Verify(validatorMgr *ValidatorManager, minSignatures ...int
 	seen := make(map[types.Address]bool, len(c.Signatures))
 
 	for _, sig := range c.Signatures {
+		if sig == nil {
+			continue // ignore nil entries instead of panicking
+		}
 		if seen[sig.ValidatorAddr] {
 			continue // already counted this validator; do not double-count
+		}
+		// GHSA-xwvp-f45j-9xvq (H-02): only active, non-permanently-slashed
+		// validators may count toward checkpoint quorum and stake weight.
+		vInfo, vErr := validatorMgr.GetValidator(sig.ValidatorAddr)
+		if vErr != nil || vInfo == nil || !vInfo.Active || vInfo.PermanentlySlashed {
+			continue
+		}
+		if len(sig.Signature) == 0 {
+			return fmt.Errorf("%w: empty signature", ErrCheckpointInvalid)
 		}
 		pubKey, err := validatorMgr.GetPublicKey(sig.ValidatorAddr)
 		if err != nil {
@@ -216,11 +228,9 @@ func (c *Checkpoint) Verify(validatorMgr *ValidatorManager, minSignatures ...int
 		}
 		seen[sig.ValidatorAddr] = true
 		verifiedCount++
-		// CS-04: accumulate the AUTHORITATIVE stake from the validator manager
-		// (do NOT trust sig.Stake for an externally-supplied checkpoint). If the
-		// validator lookup fails, contribute zero stake; this keeps the weight
-		// gate strict — unknown validators cannot help reach 2/3.
-		if vInfo, vErr := validatorMgr.GetValidator(sig.ValidatorAddr); vErr == nil && vInfo != nil && vInfo.Stake != nil && vInfo.Stake.Sign() > 0 {
+		// CS-04: accumulate authoritative stake from the already-validated
+		// active validator record.
+		if vInfo.Stake != nil && vInfo.Stake.Sign() > 0 {
 			verifiedStake.Add(verifiedStake, vInfo.Stake)
 		}
 	}

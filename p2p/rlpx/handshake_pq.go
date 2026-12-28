@@ -144,6 +144,9 @@ const (
 	// extension attacks.
 	handshakeInitiatorDomainTag = "QUANTAUREUM_P2P_HANDSHAKE_INIT_V1\x00"
 	handshakeResponderDomainTag = "QUANTAUREUM_P2P_HANDSHAKE_RESP_V1\x00"
+	// GHSA-xwvp Medium: responder signatures bind the initiator's full auth
+	// message transcript under a distinct V2 domain tag.
+	handshakeResponderTranscriptDomainTag = "QUANTAUREUM_P2P_HANDSHAKE_RESP_V2\x00"
 )
 
 // verifyResponderPoW verifies that the responder has performed sufficient PoW.
@@ -985,7 +988,7 @@ func (c *Conn) InitiatorHandshake(localPrivKey *crypto.PrivateKey, remoteNode *e
 		return fmt.Errorf("%w: failed to get remote public key: %v", ErrHandshakeFailed, err)
 	}
 
-	if err := verifyAuthResponseSignature(authResp, remotePubKey); err != nil {
+	if err := verifyAuthResponseSignature(authResp, remotePubKey, authMsg); err != nil {
 		return fmt.Errorf("%w: signature verification failed: %v", ErrHandshakeFailed, err)
 	}
 
@@ -1207,23 +1210,9 @@ func (c *Conn) ResponderHandshakeWithStore(localPrivKey *crypto.PrivateKey, node
 		ResponderID:     c.localID,
 	}
 
-	// Sign the auth response (sign: domainTag || version || ciphertext || nonce || timestamp || powNonce || responderID)
-	// CRYPTO-R18-CRIT-01 (2026-07-24): Added domain separation tag prefix.
-	// P2P-P1-01 FIX (R31, 2026-07-27): PowNonce is now covered by the signature
-	// to prevent stripping/replacement attacks. An attacker who removes or
-	// modifies the PowNonce field would invalidate the signature.
-	var timestampBytes [8]byte
-	binary.BigEndian.PutUint64(timestampBytes[:], authResp.Timestamp)
-	var powNonceBytes [8]byte
-	binary.BigEndian.PutUint64(powNonceBytes[:], authResp.PowNonce)
-	signData := make([]byte, 0, len(handshakeResponderDomainTag)+1+len(authResp.KyberCiphertext)+len(authResp.Nonce)+8+8+32)
-	signData = append(signData, handshakeResponderDomainTag...)
-	signData = append(signData, authResp.Version)
-	signData = append(signData, authResp.KyberCiphertext...)
-	signData = append(signData, authResp.Nonce...)
-	signData = append(signData, timestampBytes[:]...)
-	signData = append(signData, powNonceBytes[:]...) // P2P-P1-01 FIX: sign PowNonce
-	signData = append(signData, authResp.ResponderID[:]...)
+	// Sign the auth response over the V2 domain tag, the initiator's complete
+	// auth transcript, and the response fields (GHSA-xwvp Medium).
+	signData := buildAuthResponseSignData(authResp, authMsg)
 
 	signature, err := crypto.Sign(localPrivKey, signData)
 	if err != nil {
@@ -1341,6 +1330,38 @@ func verifyAuthMessageSignature(authMsg *AuthMessagePQ, pubKey *crypto.PublicKey
 	return nil
 }
 
+// buildAuthResponseSignData serializes the responder signature payload. When
+// initiatorMsg is non-nil the initiator's complete auth transcript is bound
+// (GHSA-xwvp Medium); nil preserves the legacy test-only payload shape.
+func buildAuthResponseSignData(authResp *AuthResponsePQ, initiatorMsg *AuthMessagePQ) []byte {
+	var timestampBytes [8]byte
+	binary.BigEndian.PutUint64(timestampBytes[:], authResp.Timestamp)
+	var powNonceBytes [8]byte
+	binary.BigEndian.PutUint64(powNonceBytes[:], authResp.PowNonce)
+
+	domain := handshakeResponderDomainTag
+	var initiatorBytes []byte
+	if initiatorMsg != nil {
+		domain = handshakeResponderTranscriptDomainTag
+		initiatorBytes = encodeAuthMessagePQ(initiatorMsg)
+	}
+	buf := make([]byte, 0, len(domain)+4+len(initiatorBytes)+1+len(authResp.KyberCiphertext)+len(authResp.Nonce)+8+8+32)
+	buf = append(buf, domain...)
+	if initiatorMsg != nil {
+		var initLen [4]byte
+		binary.BigEndian.PutUint32(initLen[:], uint32(len(initiatorBytes)))
+		buf = append(buf, initLen[:]...)
+		buf = append(buf, initiatorBytes...)
+	}
+	buf = append(buf, authResp.Version)
+	buf = append(buf, authResp.KyberCiphertext...)
+	buf = append(buf, authResp.Nonce...)
+	buf = append(buf, timestampBytes[:]...)
+	buf = append(buf, powNonceBytes[:]...)
+	buf = append(buf, authResp.ResponderID[:]...)
+	return buf
+}
+
 // verifyAuthResponseSignature verifies the Dilithium3 signature on an auth response
 //
 // P2P-P1-01 FIX (R31, 2026-07-27): The signed message now includes PowNonce
@@ -1348,42 +1369,14 @@ func verifyAuthMessageSignature(authMsg *AuthMessagePQ, pubKey *crypto.PublicKey
 // ResponderHandshakeWithStore. This binds the PoW nonce to the responder's
 // signature so an attacker cannot strip or replace it without invalidating
 // the signature.
-func verifyAuthResponseSignature(authResp *AuthResponsePQ, pubKey *crypto.PublicKey) error {
-	// Construct the message that was signed
-	// CRYPTO-R18-CRIT-01 (2026-07-24): Message format now includes domain tag prefix:
-	// domainTag || version || kyber_ciphertext || nonce || timestamp || powNonce || responder_id
-	var timestampBytes [8]byte
-	binary.BigEndian.PutUint64(timestampBytes[:], authResp.Timestamp)
-	var powNonceBytes [8]byte
-	binary.BigEndian.PutUint64(powNonceBytes[:], authResp.PowNonce)
-	msgSize := len(handshakeResponderDomainTag) + 1 + len(authResp.KyberCiphertext) + len(authResp.Nonce) + 8 + 8 + len(authResp.ResponderID)
-	message := make([]byte, msgSize)
-	offset := 0
-
-	copy(message[offset:], handshakeResponderDomainTag)
-	offset += len(handshakeResponderDomainTag)
-
-	message[offset] = authResp.Version
-	offset++
-
-	copy(message[offset:], authResp.KyberCiphertext)
-	offset += len(authResp.KyberCiphertext)
-
-	copy(message[offset:], authResp.Nonce)
-	offset += len(authResp.Nonce)
-
-	copy(message[offset:], timestampBytes[:])
-	offset += 8
-
-	copy(message[offset:], powNonceBytes[:]) // P2P-P1-01 FIX: verify PowNonce
-	offset += 8
-
-	copy(message[offset:], authResp.ResponderID[:])
-
-	// Verify signature
+func verifyAuthResponseSignature(authResp *AuthResponsePQ, pubKey *crypto.PublicKey, initiatorMsg ...*AuthMessagePQ) error {
+	var initMsg *AuthMessagePQ
+	if len(initiatorMsg) > 0 {
+		initMsg = initiatorMsg[0]
+	}
+	message := buildAuthResponseSignData(authResp, initMsg)
 	if !pubKey.Verify(message, authResp.Signature) {
 		return ErrSignatureVerificationFailed
 	}
-
 	return nil
 }

@@ -50,7 +50,7 @@ type ServerConfig struct {
 // DefaultServerConfig returns default server configuration
 func DefaultServerConfig() *ServerConfig {
 	return &ServerConfig{
-		Addr:           ":9090",
+		Addr:           "127.0.0.1:9090",
 		Path:           "/metrics",
 		ReadTimeout:    10 * time.Second,
 		WriteTimeout:   10 * time.Second,
@@ -95,6 +95,14 @@ func (rl *metricsRateLimiter) allow(clientID string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	now := time.Now()
+	// Bound limiter memory: prune expired windows when the map grows large.
+	if len(rl.counters) > 4096 {
+		for k, c := range rl.counters {
+			if c.windowEnd.Before(now) {
+				delete(rl.counters, k)
+			}
+		}
+	}
 	counter, exists := rl.counters[clientID]
 	if !exists || counter.windowEnd.Before(now) {
 		rl.counters[clientID] = &rateLimitCounter{
@@ -108,6 +116,23 @@ func (rl *metricsRateLimiter) allow(clientID string) bool {
 	}
 	counter.count++
 	return true
+}
+
+func isTrustedMetricsProxy(ipStr string, trusted []string) bool {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return false
+	}
+	for _, t := range trusted {
+		if strings.Contains(t, "/") {
+			if _, network, err := net.ParseCIDR(t); err == nil && network.Contains(ip) {
+				return true
+			}
+		} else if parsed := net.ParseIP(t); parsed != nil && parsed.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // getClientIP extracts client IP from request
@@ -146,10 +171,18 @@ func (s *Server) getClientIP(r *http.Request) string {
 	// Only trust X-Forwarded-For if connection is from trusted proxy
 	if isTrustedProxy {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			// Take the first (client) IP in the list
+			// Walk right-to-left so a client-supplied leftmost entry cannot
+			// spoof the rate-limit identity when behind trusted proxies.
 			parts := strings.Split(xff, ",")
-			clientIP := strings.TrimSpace(parts[0])
-			if net.ParseIP(clientIP) != nil {
+			for i := len(parts) - 1; i >= 0; i-- {
+				clientIP := strings.TrimSpace(parts[i])
+				ip := net.ParseIP(clientIP)
+				if ip == nil {
+					continue
+				}
+				if isTrustedMetricsProxy(clientIP, s.config.TrustedProxies) {
+					continue
+				}
 				return clientIP
 			}
 		}

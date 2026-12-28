@@ -1382,7 +1382,19 @@ func serializeCompactStateProof(proof *StateProof) []byte {
 	for key, entry := range proof.StorageProofs {
 		buf.Write(key[:])
 		buf.Write(entry.Value[:])
+		proofBytes := marshalVerkleProof(entry.Proof)
+		var plen [4]byte
+		binary.BigEndian.PutUint32(plen[:], uint32(len(proofBytes))) // #nosec G115 -- proof length bounded
+		buf.Write(plen[:])
+		buf.Write(proofBytes)
 	}
+
+	// Account proof (previously discarded by the compact encoding).
+	accountProofBytes := marshalVerkleProof(proof.AccountProof)
+	var accountLen [4]byte
+	binary.BigEndian.PutUint32(accountLen[:], uint32(len(accountProofBytes))) // #nosec G115 -- proof length bounded
+	buf.Write(accountLen[:])
+	buf.Write(accountProofBytes)
 
 	return buf.Bytes()
 }

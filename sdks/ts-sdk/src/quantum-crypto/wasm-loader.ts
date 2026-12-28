@@ -90,35 +90,45 @@ function getDirName(): string {
 let loadingPromise: Promise<QuantumCryptoModule> | null = null;
 let cachedModule: QuantumCryptoModule | null = null;
 
-/**
- * In a browser context, expose (or accept) a global hook the host page can use
- * to point us at the deployed wasm URL (e.g. a CDN). If unset, the loader
- * resolves relative to the bundled JS file. The host can set
- * `window.__QUANTAUREUM_WASM_BASE__` BEFORE any SDK signing call to relocate
- * the wasm/wasm_exec.js pair.
- */
-function resolveAssetBase(): string {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const g = globalThis as any;
-  if (g && typeof g.__QUANTAUREUM_WASM_BASE__ === 'string') {
-    return g.__QUANTAUREUM_WASM_BASE__.replace(/\/$/, '');
+// Pinned SHA-256 digests of the bundled wasm assets. Browser builds verify
+// fetched bytes before instantiating wasm or evaluating wasm_exec.js, so a
+// compromised origin/CDN or mutable global hook cannot inject code.
+const DILITHIUM3_WASM_SHA256 =
+  '7860f12f4662a4f3775063513fb48f112d0f8238281f6088e8cea30ac1730ec2';
+const WASM_EXEC_SHA256 =
+  '522bb2ad22c77f55bc8be643256ed4d5ded8c276cacabde1f2a2d5d54270d1c2';
+
+async function verifySha256(
+  bytes: Uint8Array,
+  expectedHex: string,
+  label: string,
+): Promise<void> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error(`[Quantaureum] WebCrypto unavailable; cannot verify ${label}`);
   }
-  return '';
+  const digest = new Uint8Array(await subtle.digest('SHA-256', bytes));
+  let actualHex = '';
+  for (const b of digest) {
+    actualHex += b.toString(16).padStart(2, '0');
+  }
+  if (actualHex !== expectedHex.toLowerCase()) {
+    throw new Error(`[Quantaureum] integrity check failed for ${label}`);
+  }
 }
 
 async function readWasmBytes(): Promise<Uint8Array> {
   // Browser path: fetch the deployed wasm. The bundler copies the wasm to the
   // package output dir alongside the JS.
   if (typeof fetch === 'function' && typeof process === 'undefined') {
-    const base = resolveAssetBase();
-    const url = base
-      ? `${base}/dilithium3-circl.wasm`
-      : new URL('dilithium3-circl.wasm', import.meta.url).toString();
+    const url = new URL('dilithium3-circl.wasm', import.meta.url).toString();
     const resp = await fetch(url);
     if (!resp.ok) {
       throw new Error(`[Quantaureum] failed to fetch Dilithium3 wasm: ${resp.status} ${resp.statusText}`);
     }
-    return new Uint8Array(await resp.arrayBuffer());
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    await verifySha256(bytes, DILITHIUM3_WASM_SHA256, 'dilithium3-circl.wasm');
+    return bytes;
   }
   // Node path: read from disk, resolved relative to this module (the published
   // package ships the wasm file as a sibling asset).
@@ -139,15 +149,14 @@ async function ensureGoRuntime(): Promise<typeof globalThis> {
     return g;
   }
   if (typeof fetch === 'function' && typeof process === 'undefined') {
-    const base = resolveAssetBase();
-    const url = base
-      ? `${base}/wasm_exec.js`
-      : new URL('wasm_exec.js', import.meta.url).toString();
+    const url = new URL('wasm_exec.js', import.meta.url).toString();
     const resp = await fetch(url);
     if (!resp.ok) {
       throw new Error(`[Quantaureum] failed to fetch wasm_exec.js: ${resp.status}`);
     }
-    const source = await resp.text();
+    const execBytes = new Uint8Array(await resp.arrayBuffer());
+    await verifySha256(execBytes, WASM_EXEC_SHA256, 'wasm_exec.js');
+    const source = new TextDecoder().decode(execBytes);
     // eslint-disable-next-line no-new-func
     new Function(source).call(g);
     if (!g.Go) {

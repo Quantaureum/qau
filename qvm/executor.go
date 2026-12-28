@@ -559,7 +559,7 @@ func (e *Executor) executeWithJIT(ctx *ExecutionContext, stateDB StateDB) (resul
 			gasUsed = ctx.Gas
 		}
 		return &ExecutionResult{
-			ReturnData: env.returnData,
+			ReturnData: env.output,
 			GasUsed:    gasUsed,
 			GasRefund:  env.gas.RefundAmount(),
 			Logs:       env.logs,
@@ -569,7 +569,7 @@ func (e *Executor) executeWithJIT(ctx *ExecutionContext, stateDB StateDB) (resul
 	}
 
 	result = &ExecutionResult{
-		ReturnData: env.returnData,
+		ReturnData: env.output,
 		GasUsed:    env.gas.FinalUsed(),
 		GasRefund:  env.gas.RefundAmount(),
 		Logs:       env.logs,

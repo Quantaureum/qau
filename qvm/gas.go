@@ -755,6 +755,19 @@ func CalculateCallGas(gasTable *GasTable, availableGas, requestedGas uint64, has
 	return cost, requestedGas
 }
 
+// splitCallGas separates the gas charged to the parent from the gas made
+// available to the callee. GHSA-xwvp-f45j-9xvq (H-12): for value-bearing
+// CALLs the 2300 stipend is free gas for the callee and must not be deducted
+// from the parent's remaining gas.
+func splitCallGas(callGas uint64, hasValue bool) (parentGas, childGas uint64) {
+	childGas = callGas
+	parentGas = callGas
+	if hasValue && callGas >= GasCallStipend {
+		parentGas = callGas - GasCallStipend
+	}
+	return parentGas, childGas
+}
+
 // GasEstimator provides gas estimation functionality.
 // HIGH FIX: Added mutex for thread-safe concurrent access
 type GasEstimator struct {

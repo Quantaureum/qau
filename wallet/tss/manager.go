@@ -1051,9 +1051,13 @@ func (m *TSSManager) CompleteSignPrivate(sessionKey string, participantID int) (
 		return nil, fmt.Errorf("%w: session not found", ErrShareNotFound)
 	}
 
-	reveal, err := session.Round2Reveal(participantID)
-	if err != nil {
-		return nil, fmt.Errorf("round2 reveal failed: %w", err)
+	reveal, cached := session.Round2RevealForParticipant(participantID)
+	if !cached {
+		var err error
+		reveal, err = session.Round2Reveal(participantID)
+		if err != nil {
+			return nil, fmt.Errorf("round2 reveal failed: %w", err)
+		}
 	}
 
 	wLen := qtd.Dilithium3K * qtd.N * 3

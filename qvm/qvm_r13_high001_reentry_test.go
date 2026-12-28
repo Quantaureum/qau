@@ -83,28 +83,29 @@ func setupCallCodeReentryEnv(t *testing.T, initialCount int) (*Interpreter, *Env
 
 	// Non-EVMCompatible stack order (top to bottom):
 	//   outSize, outOffset, inSize, inOffset, value, addr, gas
-	if err := env.stack.PushUint64(0); err != nil { // outSize
-		t.Fatalf("push outSize: %v", err)
-	}
-	if err := env.stack.PushUint64(0); err != nil { // outOffset
-		t.Fatalf("push outOffset: %v", err)
-	}
-	if err := env.stack.PushUint64(0); err != nil { // inSize
-		t.Fatalf("push inSize: %v", err)
-	}
-	if err := env.stack.PushUint64(0); err != nil { // inOffset
-		t.Fatalf("push inOffset: %v", err)
-	}
-	if err := env.stack.PushBigInt(big.NewInt(0)); err != nil { // value = 0
-		t.Fatalf("push value: %v", err)
+	// Push bottom-to-top so the stack top matches the opcode's pop order.
+	if err := env.stack.PushUint64(500_000); err != nil { // gas (bottom)
+		t.Fatalf("push gas: %v", err)
 	}
 	addrWord := Word{}
 	copy(addrWord[12:], target[:])                   // right-align 20-byte address in 32-byte word
 	if err := env.stack.Push(addrWord); err != nil { // addr = target
 		t.Fatalf("push addr: %v", err)
 	}
-	if err := env.stack.PushUint64(500_000); err != nil { // gas
-		t.Fatalf("push gas: %v", err)
+	if err := env.stack.PushBigInt(big.NewInt(0)); err != nil { // value = 0
+		t.Fatalf("push value: %v", err)
+	}
+	if err := env.stack.PushUint64(0); err != nil { // inOffset
+		t.Fatalf("push inOffset: %v", err)
+	}
+	if err := env.stack.PushUint64(0); err != nil { // inSize
+		t.Fatalf("push inSize: %v", err)
+	}
+	if err := env.stack.PushUint64(0); err != nil { // outOffset
+		t.Fatalf("push outOffset: %v", err)
+	}
+	if err := env.stack.PushUint64(0); err != nil { // outSize (top)
+		t.Fatalf("push outSize: %v", err)
 	}
 
 	return interp, env, caller, target

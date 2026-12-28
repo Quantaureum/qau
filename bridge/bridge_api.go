@@ -153,12 +153,19 @@ func newBridgeAPIWithCleanupInterval(
 	if cleanupInterval <= 0 {
 		cleanupInterval = ipCleanupInterval
 	}
+	// GHSA-xwvp-f45j-9xvq (C-13): an empty API key must fail closed.
+	// Hashing "" produced a non-empty digest that bypassed the apiKeyHash == ""
+	// guard and made requests without X-API-Key match when the header was empty.
+	keyHash := ""
+	if apiKey != "" {
+		keyHash = sha256Hex(apiKey)
+	}
 	return &BridgeAPI{
 		bridge:           bridge,
 		relayer:          relayer,
 		assetLockManager: assetLockManager,
 		validatorNetwork: validatorNetwork,
-		apiKeyHash:       sha256Hex(apiKey),
+		apiKeyHash:       keyHash,
 		ipStates:         make(map[string]*ipRateState), // BRDG-
 		cleanupInterval:  cleanupInterval,
 		xffWarnLast:      make(map[string]time.Time),
@@ -497,6 +504,11 @@ func (api *BridgeAPI) authenticate(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		providedKey := r.Header.Get("X-API-Key")
+		if providedKey == "" {
+			api.recordAuthFailure(ip)
+			writeError(w, http.StatusUnauthorized, "unauthorized: invalid or missing API key")
+			return
+		}
 		providedHash := sha256Hex(providedKey)
 		if subtle.ConstantTimeCompare([]byte(api.apiKeyHash), []byte(providedHash)) != 1 {
 			api.recordAuthFailure(ip) // BRDG- track failures for ban decision

@@ -59,7 +59,13 @@ const (
 	// V1 seal observer anchor proof: the previous committee's handoff
 	// signature over the (epoch, key) pair, present on rotation anchors.
 	fieldHeaderQTDGroupKeyProof = 35
+	// GHSA-xwvp C-03: canonically encoded permanent-slash evidence committed
+	// in the block state transition (optional; omitted when empty).
+	fieldHeaderPermanentSlashEvidence = 36
 )
+
+// maxPermanentSlashEvidenceBytes bounds the header evidence payload.
+const maxPermanentSlashEvidenceBytes = 1 << 20
 
 // BlockHeaderSigningRoot returns the SHA3-256 hash of the header with every
 // signature and post-signing field cleared. This is the blockRoot bound into
@@ -240,6 +246,9 @@ func MarshalBlockHeader(h *BlockHeader) ([]byte, error) {
 	}
 	if len(h.QTDGroupKeyProof) > 0 {
 		buf.EncodeBytesField(fieldHeaderQTDGroupKeyProof, h.QTDGroupKeyProof)
+	}
+	if len(h.PermanentSlashEvidence) > 0 {
+		buf.EncodeBytesField(fieldHeaderPermanentSlashEvidence, h.PermanentSlashEvidence)
 	}
 
 	return buf.Bytes(), nil
@@ -668,6 +677,19 @@ func UnmarshalBlockHeader(data []byte) (*BlockHeader, error) {
 				return nil, fmt.Errorf("%w: %v", ErrMalformedMessage, err)
 			}
 			h.QTDGroupKeyProof = data
+
+		case fieldHeaderPermanentSlashEvidence:
+			if wireType != WireBytes {
+				return nil, fmt.Errorf("%w: invalid wire type for permanent_slash_evidence", ErrMalformedMessage)
+			}
+			data, err := buf.DecodeBytes()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrMalformedMessage, err)
+			}
+			if len(data) == 0 || len(data) > maxPermanentSlashEvidenceBytes {
+				return nil, fmt.Errorf("%w: invalid permanent_slash_evidence length %d", ErrMalformedMessage, len(data))
+			}
+			h.PermanentSlashEvidence = data
 
 		default:
 			// Skip unknown fields

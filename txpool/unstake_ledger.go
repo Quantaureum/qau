@@ -33,6 +33,9 @@ const (
 	unstakeLedgerFieldPrincipal     byte = 1
 	unstakeLedgerFieldPendingAmount byte = 2
 	unstakeLedgerFieldPendingUnlock byte = 3
+	// unstakeLedgerFieldPermanentSlash is the committed consensus-state marker
+	// set by a block-level permanent-slash transition (GHSA-xwvp C-03).
+	unstakeLedgerFieldPermanentSlash byte = 4
 )
 
 // unstakeLedgerDomain separates ledger slots from any other storage that may
@@ -58,6 +61,43 @@ func unstakeLedgerKey(field byte, account types.Address) types.Hash {
 	var key types.Hash
 	copy(key[:], h.Sum(nil))
 	return key
+}
+
+// IsPermanentlySlashedInState reports whether account carries the committed
+// consensus-state permanent-slash marker. Unlike the legacy node-local QPOS /
+// persisted-record lookup, this value lives inside the staking contract's
+// consensus storage and therefore contributes to the state root.
+func IsPermanentlySlashedInState(state StateDB, account types.Address) bool {
+	if state == nil || account == (types.Address{}) {
+		return false
+	}
+	raw := state.GetState(economics.StakingContractAddress, unstakeLedgerKey(unstakeLedgerFieldPermanentSlash, account))
+	return raw != (types.Hash{})
+}
+
+// SetPermanentSlashMarker writes the consensus-state permanent-slash marker.
+// Callers must apply this as part of the block state transition.
+func SetPermanentSlashMarker(state StateDB, account types.Address) {
+	if state == nil || account == (types.Address{}) {
+		return
+	}
+	var one types.Hash
+	one[31] = 1
+	state.SetState(economics.StakingContractAddress, unstakeLedgerKey(unstakeLedgerFieldPermanentSlash, account), one)
+}
+
+// ApplyPermanentSlash commits the deterministic permanent-slash state
+// transition for account: sets the marker and zeroes the account's
+// withdrawable principal, pending request, and unlock height so a slashed
+// validator can never claim the contract-backed stake.
+func ApplyPermanentSlash(state StateDB, account types.Address) {
+	if state == nil || account == (types.Address{}) {
+		return
+	}
+	SetPermanentSlashMarker(state, account)
+	writeUnstakeLedgerAmount(state, account, unstakeLedgerFieldPrincipal, new(big.Int))
+	writeUnstakeLedgerAmount(state, account, unstakeLedgerFieldPendingAmount, new(big.Int))
+	writeUnstakeLedgerUnlockHeight(state, account, 0)
 }
 
 func readUnstakeLedgerAmount(state StateDB, account types.Address, field byte) *big.Int {
@@ -88,6 +128,9 @@ func recordUnstakeLedgerStake(state StateDB, account types.Address, amount *big.
 	if amount == nil || amount.Sign() <= 0 {
 		return nil
 	}
+	if IsPermanentlySlashedInState(state, account) {
+		return errors.New("account is permanently slashed; stake cannot be recorded")
+	}
 	if amount.BitLen() > 256 {
 		return errors.New("stake amount exceeds 256-bit unstake ledger range")
 	}
@@ -111,6 +154,9 @@ func recordUnstakeLedgerStake(state StateDB, account types.Address, amount *big.
 func recordUnstakeLedgerRequest(state StateDB, account types.Address, requested *big.Int, blockHeight uint64) error {
 	if requested == nil || requested.Sign() <= 0 {
 		return nil
+	}
+	if IsPermanentlySlashedInState(state, account) {
+		return errors.New("account is permanently slashed; unstake request refused")
 	}
 	principal := readUnstakeLedgerAmount(state, account, unstakeLedgerFieldPrincipal)
 	pending := readUnstakeLedgerAmount(state, account, unstakeLedgerFieldPendingAmount)
