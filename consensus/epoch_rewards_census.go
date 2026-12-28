@@ -569,6 +569,11 @@ func (q *QPOS) GetAttestationsForEpoch(epoch uint64) []*Attestation {
 // SlotsPerEpoch) or the 0xFFFFFFFF malformed-input test marker.
 const censusV2Magic uint32 = 0x51554E41
 
+// IsV2AttestationCensus reports whether data starts with the v2 census magic.
+func IsV2AttestationCensus(data []byte) bool {
+	return len(data) >= 4 && binary.BigEndian.Uint32(data[:4]) == censusV2Magic
+}
+
 func SerializeAttestationCensus(atts []*Attestation, proposers map[uint64]int) []byte {
 	// Preserve nil-on-empty semantics: an epoch with no attestations carries
 	// no census (and no rewarded slots → empty proposer table). Callers treat
