@@ -29,7 +29,7 @@ dependencies = [
     "httpx==0.28.1",
     "requests>=2.33.0,<3",
     "aiohttp>=3.14.4,<4",
-    "eth-hash[pycryptodome]==0.7.1",
+    "eth-hash[pycryptodome]==0.8.0",
     "eth-keys==0.7.0",
     "eth-abi==5.2.0",
     "mnemonic==0.21",
