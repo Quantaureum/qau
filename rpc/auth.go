@@ -574,6 +574,7 @@ func (am *AuthManager) checkAuthLockout(clientIP string) error {
 	if clientIP == "" {
 		return nil
 	}
+	clientIP = rateLimitIPKey(clientIP)
 	am.authFailuresMu.Lock()
 	defer am.authFailuresMu.Unlock()
 	entry, exists := am.authFailures[clientIP]
@@ -596,6 +597,7 @@ func (am *AuthManager) recordAuthFailure(clientIP string) {
 	if clientIP == "" {
 		return
 	}
+	clientIP = rateLimitIPKey(clientIP)
 	now := time.Now()
 	am.authFailuresMu.Lock()
 	defer am.authFailuresMu.Unlock()
@@ -628,6 +630,7 @@ func (am *AuthManager) resetAuthFailures(clientIP string) {
 	if clientIP == "" {
 		return
 	}
+	clientIP = rateLimitIPKey(clientIP)
 	am.authFailuresMu.Lock()
 	defer am.authFailuresMu.Unlock()
 	delete(am.authFailures, clientIP)
