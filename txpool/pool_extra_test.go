@@ -369,7 +369,7 @@ func TestR30_SelectTransactions_SingleSenderNonceOrderOnce(t *testing.T) {
 	state.SetNonce(addr, 0)
 
 	for i := uint64(0); i < 5; i++ {
-		pool.Add(createTestTransaction(t, 1, i, 100+uint64(i), 21000, 100))
+		pool.Add(createTestTransaction(t, 1, i, int64(100+i), 21000, 100))
 	}
 	selected := pool.SelectTransactions(1000000)
 	if len(selected) != 5 {
