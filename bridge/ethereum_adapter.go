@@ -1689,6 +1689,11 @@ func (e *ExternalChainAdapter) FetchHeader(ctx context.Context, blockNumber uint
 func (e *ExternalChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*BridgeMessage, error) {
 	defer e.observeRPC("getBridgeMessagesAtHeight", time.Now())
 	const maxBridgeLogsPerBlock = 10000
+	// R30: an empty contract address would remove the eth_getLogs address
+	// filter and let unrelated logs be decoded as bridge events — fail closed.
+	if strings.TrimSpace(e.bridgeContractAddress) == "" {
+		return nil, fmt.Errorf("bridge contract address is not configured")
+	}
 
 	filterParams := map[string]any{
 		"fromBlock": fmt.Sprintf("0x%x", height),
@@ -1781,6 +1786,10 @@ func (e *ExternalChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*Brid
 // parseBridgeLog parses a single EVM log entry into a fully-populated BridgeMessage.
 // Verifies quantum signature embedded in the log data (topics or data field).
 func (e *ExternalChainAdapter) parseBridgeLog(logEntry map[string]any, height uint64) (*BridgeMessage, error) {
+	if addr, ok := logEntry["address"].(string); ok && strings.TrimSpace(e.bridgeContractAddress) != "" &&
+		!strings.EqualFold(strings.TrimSpace(addr), strings.TrimSpace(e.bridgeContractAddress)) {
+		return nil, fmt.Errorf("log address %s does not match bridge contract", addr)
+	}
 	topics, ok := logEntry["topics"].([]any)
 	if !ok || len(topics) < 1 {
 		return nil, fmt.Errorf("log missing topics field")
