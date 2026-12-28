@@ -1952,7 +1952,7 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 	// header (proposer table + 4-byte attCount prefix) itself, anything beyond
 	// that is fraud. For count>0 we keep the per-attestation conservative max
 	// (60 + 2 + Dilithium3 sig).
-	maxAttestationPayload := 60 + 2 + crypto.Dilithium3SignatureSize
+	maxAttestationPayload := 60 + censusMagicLen + 2 + crypto.Dilithium3SignatureSize
 	// Fixed header length: legacy = count(4). Census = proposerCount(4) +
 	// proposer table + attCount(4). Proposer entries are bounded: at most one
 	// per slot in an epoch, and each is 12 bytes.
