@@ -3,68 +3,132 @@ updates:
   - package-ecosystem: gomod
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    open-pull-requests-limit: 1
     groups:
-      go-deps:
+      go-minor-patch:
         patterns: ["*"]
-
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: gomod
     directory: /crypto
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      crypto-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: gomod
     directory: /encoding
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      encoding-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: gomod
     directory: /types
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      types-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: gomod
     directory: /tools/tests/integration/testutil
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      testutil-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: gomod
     directory: /sdks/go-sdk
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      gosdk-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: pip
     directory: /sdks/python-sdk
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      python-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: maven
     directory: /sdks/java-sdk
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      java-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: cargo
     directory: /sdks/rust-sdk
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      rust-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: npm
     directory: /sdks/ts-sdk
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      ts-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    open-pull-requests-limit: 1
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
