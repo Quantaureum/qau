@@ -14,6 +14,16 @@ const (
 	DevnetChainID  = 1333 // Development network
 )
 
+// MainnetValidatorQueueActivationEpoch is the first mainnet epoch at which the
+// deterministic 4-epoch validator activation queue applies to stake
+// transactions that register a new validator (or re-stake an inactive one).
+// Validators registered in earlier blocks keep the legacy immediate admission
+// so historical replay is unchanged. The value is compiled into every node so
+// mainnet operators (including external validators) agree without extra
+// configuration; Config.ValidatorQueueActivationEpoch can override it for
+// testing or local networks.
+const MainnetValidatorQueueActivationEpoch uint64 = 25920
+
 // Network IDs (same as Chain IDs for Quantaureum)
 const (
 	MainnetNetworkID = MainnetChainID

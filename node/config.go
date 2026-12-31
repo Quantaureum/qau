@@ -144,6 +144,13 @@ type Config struct {
 	// other users on shared systems" vectors flagged in SV-09.
 	ValidatorKeyPassword  string `json:"-"`
 	ValidatorPasswordFile string `json:"validatorPasswordFile,omitempty"` // Path to password file (EIP-2335 style)
+	// ValidatorQueueActivationEpoch enables the deterministic 4-epoch
+	// activation queue for validators whose registration stake transaction is
+	// included in a block at or after this epoch. Zero keeps the legacy
+	// immediate admission (historical replay stays byte-identical). Once
+	// non-zero the value must be identical on every node; a mismatch forks
+	// the active validator set.
+	ValidatorQueueActivationEpoch uint64 `json:"validatorQueueActivationEpoch,omitempty"`
 
 	// Performance
 	CacheSize   int    `json:"cacheSize"` // MB

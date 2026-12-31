@@ -4,10 +4,12 @@
 package consensus
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log"
 	"math/big"
+	"sort"
 	"sync"
 	"time"
 
@@ -134,6 +136,16 @@ type ValidatorInfo struct {
 	// deactivation/reactivation cycles (e.g. jail/unjail) go through
 	// SetActive, which is allowed because EverActivated is already true.
 	EverActivated bool
+	// ActivationEpoch is the epoch at which a validator admitted through the
+	// on-chain staking-transaction queue becomes eligible for activation.
+	// Zero means no queued activation is scheduled (genesis or legacy
+	// immediate admission). It is retained after activation so a restarting
+	// node can rebuild the QPOS validator order identically.
+	ActivationEpoch uint64
+	// ActivationPending is true while the queued activation at ActivationEpoch
+	// has not been applied yet. Pending validators stay inactive here and are
+	// not added to the QPOS consensus set.
+	ActivationPending bool
 }
 
 // ValidatorManager manages the validator set and staking operations
@@ -597,6 +609,8 @@ func (vm *ValidatorManager) GetValidator(addr types.Address) (*ValidatorInfo, er
 		JailedUntil:        v.JailedUntil,
 		ExitHeight:         v.ExitHeight,
 		EverActivated:      v.EverActivated,
+		ActivationEpoch:    v.ActivationEpoch,
+		ActivationPending:  v.ActivationPending,
 	}, nil
 }
 
@@ -1174,6 +1188,147 @@ func (vm *ValidatorManager) ActivateStakingValidator(addr types.Address) error {
 	return nil
 }
 
+// ScheduleActivation enrolls an inactive validator in the deterministic
+// activation queue. The validator stays inactive (and out of the QPOS
+// consensus set) until ActivateScheduledValidator is called at or after
+// activationEpoch.
+//
+// VAL-H05: on-chain stake transactions for validators first admitted at or
+// after the configured queue activation epoch use this path instead of
+// ActivateStakingValidator, so a new validator cannot enter consensus before
+// the 4-epoch delay has elapsed. activationEpoch must be non-zero.
+func (vm *ValidatorManager) ScheduleActivation(addr types.Address, activationEpoch uint64) error {
+	if activationEpoch == 0 {
+		return fmt.Errorf("schedule activation: activation epoch must be non-zero")
+	}
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+
+	v, exists := vm.validators[addr]
+	if !exists {
+		return ErrValidatorNotFound
+	}
+	if v.PermanentlySlashed {
+		return fmt.Errorf("cannot schedule activation for permanently slashed validator %x", addr)
+	}
+	if v.Active {
+		return fmt.Errorf("validator %x is already active", addr)
+	}
+	v.ActivationEpoch = activationEpoch
+	v.ActivationPending = true
+	validatorMgrLogger.Infof("validator queued for activation: addr=%x activationEpoch=%d", addr, activationEpoch)
+	return nil
+}
+
+// CancelPendingActivation clears a queued activation that has not been applied
+// yet (for example, the validator fully unstaked while waiting). It reports
+// whether a pending activation was cleared.
+func (vm *ValidatorManager) CancelPendingActivation(addr types.Address) bool {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+
+	v, exists := vm.validators[addr]
+	if !exists || !v.ActivationPending {
+		return false
+	}
+	v.ActivationPending = false
+	v.ActivationEpoch = 0
+	validatorMgrLogger.Infof("validator queued activation cancelled: addr=%x", addr)
+	return true
+}
+
+// ListPendingActivations returns the addresses whose queued activation is due
+// at currentEpoch, sorted deterministically by (ActivationEpoch, address).
+// Permanently slashed validators are excluded.
+func (vm *ValidatorManager) ListPendingActivations(currentEpoch uint64) []types.Address {
+	vm.mu.RLock()
+	defer vm.mu.RUnlock()
+
+	type dueEntry struct {
+		addr  types.Address
+		epoch uint64
+	}
+	due := make([]dueEntry, 0)
+	for addr, v := range vm.validators {
+		if v == nil || !v.ActivationPending || v.PermanentlySlashed {
+			continue
+		}
+		if v.ActivationEpoch == 0 || v.ActivationEpoch > currentEpoch {
+			continue
+		}
+		due = append(due, dueEntry{addr: addr, epoch: v.ActivationEpoch})
+	}
+	sort.Slice(due, func(i, j int) bool {
+		if due[i].epoch != due[j].epoch {
+			return due[i].epoch < due[j].epoch
+		}
+		return bytes.Compare(due[i].addr[:], due[j].addr[:]) < 0
+	})
+	out := make([]types.Address, len(due))
+	for i := range due {
+		out[i] = due[i].addr
+	}
+	return out
+}
+
+// ActivateScheduledValidator applies a queued activation once currentEpoch has
+// reached the validator's ActivationEpoch. If stake is non-nil it replaces the
+// stored stake first (the chain-derived staking ledger is authoritative after
+// top-ups or partial unstakes while the validator waited in the queue).
+//
+// The activation is applied only when every check passes; on error the pending
+// state is left unchanged so a later block/epoch can retry.
+func (vm *ValidatorManager) ActivateScheduledValidator(addr types.Address, currentEpoch uint64, stake *big.Int) error {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+
+	v, exists := vm.validators[addr]
+	if !exists {
+		return ErrValidatorNotFound
+	}
+	if !v.ActivationPending {
+		return fmt.Errorf("validator %x has no pending activation", addr)
+	}
+	if v.ActivationEpoch == 0 || v.ActivationEpoch > currentEpoch {
+		return fmt.Errorf("validator %x activation epoch %d is after current epoch %d", addr, v.ActivationEpoch, currentEpoch)
+	}
+	if v.PermanentlySlashed {
+		return fmt.Errorf("cannot activate permanently slashed validator %x", addr)
+	}
+	if v.JailedUntil > 0 {
+		now := vm.currentBlockTime
+		if now == 0 {
+			now = time.Now().Unix()
+		}
+		if now < v.JailedUntil {
+			return fmt.Errorf("cannot activate jailed validator %x: jailed until %d", addr, v.JailedUntil)
+		}
+		v.JailedUntil = 0
+	}
+	effectiveStake := v.Stake
+	if stake != nil {
+		if stake.Cmp(MinStakeAmount) < 0 {
+			return ErrInsufficientStake
+		}
+		if stake.Cmp(MaxStakeAmount) > 0 {
+			return fmt.Errorf("stake %s exceeds maximum allowed %s", stake.String(), MaxStakeAmount.String())
+		}
+		effectiveStake = stake
+	}
+	if effectiveStake == nil || effectiveStake.Cmp(MinStakeAmount) < 0 {
+		return ErrInsufficientStake
+	}
+	if stake != nil {
+		v.Stake = new(big.Int).Set(stake)
+	}
+	v.Active = true
+	v.EverActivated = true
+	v.ActivationPending = false
+	v.PendingDeactivation = false
+	validatorMgrLogger.Infof("validator activated from queue: addr=%x epoch=%d stake=%s", addr, currentEpoch, v.Stake.String())
+	return nil
+}
+
 // MarkPendingDeactivation marks a validator as pending deactivation.
 // F1-3 HIGH FIX: Called when SetActive fails, so the validator cannot process
 // new blocks even if the evidence queue is retrying. The evidence queue processor
@@ -1302,6 +1457,9 @@ func (vm *ValidatorManager) GetActiveValidators() []*ValidatorInfo {
 				LastStakeChange:     v.LastStakeChange,
 				PendingDeactivation: v.PendingDeactivation,
 				ExitHeight:          v.ExitHeight,
+				EverActivated:       v.EverActivated,
+				ActivationEpoch:     v.ActivationEpoch,
+				ActivationPending:   v.ActivationPending,
 			})
 		}
 	}

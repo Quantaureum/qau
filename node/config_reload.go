@@ -411,6 +411,8 @@ func (n *Node) warnRestartRequired(old, newCfg *Config) {
 		{"metricsAddr", old.MetricsAddr != newCfg.MetricsAddr, old.MetricsAddr, newCfg.MetricsAddr},
 		{"validatorEnabled", old.ValidatorEnabled != newCfg.ValidatorEnabled, old.ValidatorEnabled, newCfg.ValidatorEnabled},
 		{"validatorKey", old.ValidatorKey != newCfg.ValidatorKey, old.ValidatorKey, newCfg.ValidatorKey},
+		{"validatorQueueActivationEpoch", old.ValidatorQueueActivationEpoch != newCfg.ValidatorQueueActivationEpoch,
+			old.ValidatorQueueActivationEpoch, newCfg.ValidatorQueueActivationEpoch},
 		{"devMode", old.DevMode != newCfg.DevMode, old.DevMode, newCfg.DevMode},
 		{"tssThreshold", old.TSSThreshold != newCfg.TSSThreshold, old.TSSThreshold, newCfg.TSSThreshold},
 		{"tssTotalShares", old.TSSTotalShares != newCfg.TSSTotalShares, old.TSSTotalShares, newCfg.TSSTotalShares},

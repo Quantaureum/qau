@@ -781,7 +781,7 @@ It is recommended to configure the following monitoring items:
 
 ### Q2: How soon after staking can I start producing blocks?
 
-After the staking transaction is included in a block and that block is synced by the network, the validator is added to the active validator set (typically within seconds to about a minute) and begins participating in consensus. Check the `validators` list returned by `qau_qposStatus` on a synced RPC endpoint for your address with `"active": true`.
+Mainnet uses a deterministic 4-epoch activation queue for new validators (`ValidatorActivationDelay = 4`). After the staking transaction is included in a block and synced, the validator waits in the queue and becomes active at an epoch boundary once four epochs have elapsed (about 25 minutes at 12-second slots). Validators registered before epoch 25920 used the legacy immediate admission; from epoch 25920 onward the 4-epoch delay applies. Check the `validators` list returned by `qau_qposStatus` on a synced RPC endpoint for your address with `"active": true`.
 
 ### Q3: Why is the unbonding period 21 days?
 
