@@ -2,9 +2,11 @@
 package params
 
 // MainnetBootnodes are the canonical seed endpoints for the Quantaureum mainnet.
-// Filled in when public seed infrastructure is provisioned.
 // Entries must be neutral public host identifiers; internal topology is never encoded here.
-var MainnetBootnodes = []string{}
+// Operators can override them in config.json (bootstrapPeers) or with --bootstrap.
+var MainnetBootnodes = []string{
+	"quantaureum.com:9000",
+}
 
 // TestnetBootnodes are the canonical seed endpoints for the Quantaureum testnet.
 var TestnetBootnodes = []string{}

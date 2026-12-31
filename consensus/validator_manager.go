@@ -1128,6 +1128,52 @@ func (vm *ValidatorManager) ActivateFromQueue(addr types.Address) error {
 	return nil
 }
 
+// ActivateStakingValidator activates a validator admitted through the on-chain
+// staking-transaction path.
+//
+// Every node applies stake transactions deterministically in block order
+// (Node.syncStakingFromBlock and the chain rescan) and immediately inserts the
+// staker into the QPOS consensus ValidatorSet. ValidatorManager must become
+// active at the same point; otherwise peers reject the validator's signed P2P
+// status (VerifyActiveValidator uses GetActiveValidators), and DA, bridge and
+// slashing rosters omit a validator that already participates in consensus.
+//
+// This entry point is separate from SetActive (which rejects first-time
+// activation, VAL-H04) and from ActivateFromQueue (driven by the epoch-boundary
+// ValidatorQueue). It applies the same safety checks as both: the validator
+// must exist, must not be permanently slashed, must not be jailed, and must
+// hold at least MinStakeAmount. It never clears PendingDeactivation because
+// that flag is set by slashing and must stay fail-closed until reviewed.
+func (vm *ValidatorManager) ActivateStakingValidator(addr types.Address) error {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+
+	v, exists := vm.validators[addr]
+	if !exists {
+		return ErrValidatorNotFound
+	}
+	if v.PermanentlySlashed {
+		return fmt.Errorf("cannot activate permanently slashed validator %x", addr)
+	}
+	if v.JailedUntil > 0 {
+		now := vm.currentBlockTime
+		if now == 0 {
+			now = time.Now().Unix() // fallback for tests / not-yet-set
+		}
+		if now < v.JailedUntil {
+			return fmt.Errorf("cannot activate jailed validator %x: jailed until %d", addr, v.JailedUntil)
+		}
+		v.JailedUntil = 0
+	}
+	if v.Stake == nil || v.Stake.Cmp(MinStakeAmount) < 0 {
+		return ErrInsufficientStake
+	}
+	v.Active = true
+	v.EverActivated = true
+	validatorMgrLogger.Infof("validator activated from staking tx: addr=%x stake=%s", addr, v.Stake.String())
+	return nil
+}
+
 // MarkPendingDeactivation marks a validator as pending deactivation.
 // F1-3 HIGH FIX: Called when SetActive fails, so the validator cannot process
 // new blocks even if the evidence queue is retrying. The evidence queue processor

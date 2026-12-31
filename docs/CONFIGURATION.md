@@ -182,14 +182,15 @@ Bootstrap records should use the authenticated form:
 ```
 
 The records above use documentation-space placeholders (TEST-NET-3 addresses and
-example node IDs). No live mainnet bootnode list is published in this repository;
-the project is in testnet phase and any endpoint must be verified with
-`eth_chainId` before use.
+example node IDs). The built-in mainnet default (`params.MainnetBootnodes`) is
+the neutral public seed `quantaureum.com:9000`, which resolves to a live
+validator; mainnet is live. Any endpoint must be verified with `eth_chainId`
+before use.
 
-A config example with the same shape (these are the built-in mainnet configuration records); an explicit `bootstrapPeers` setting or
-`--bootnodes` flag replaces them. A plain `host:port` entry is an
-unauthenticated legacy address. It does not verify which node answers and
-should not be used for a public canonical list.
+An explicit `bootstrapPeers` setting or `--bootnodes` flag replaces the default.
+A plain `host:port` entry does not pin the node identity; use an `enode://`
+record when you need to authenticate a specific peer, and rely on the chain ID
+and genesis hash for network identity.
 
 ## Validator Settings
 

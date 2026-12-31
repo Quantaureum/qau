@@ -6649,32 +6649,45 @@ func (n *Node) registerStakingValidatorFromRecord(rec stakingScanRecord) {
 	if err != nil {
 		return
 	}
-	// Ensures BlockValidator can verify blocks produced by this validator
-	if n.validatorManager == nil || n.validatorManager.IsValidator(from) || len(rec.PublicKey) == 0 {
+	if n.validatorManager == nil {
 		return
 	}
-	pubKey, pkErr := crypto.PublicKeyFromBytes(rec.PublicKey)
-	if pkErr != nil {
-		nodeLog.Warn("Failed to parse validator public key from stake tx at block %d: addr=%x, err=%v",
-			rec.BlockHeight, from[:8], pkErr)
-		return
+	if !n.validatorManager.IsValidator(from) {
+		if len(rec.PublicKey) == 0 {
+			return
+		}
+		pubKey, pkErr := crypto.PublicKeyFromBytes(rec.PublicKey)
+		if pkErr != nil {
+			nodeLog.Warn("Failed to parse validator public key from stake tx at block %d: addr=%x, err=%v",
+				rec.BlockHeight, from[:8], pkErr)
+			return
+		}
+		value := rec.bigIntValue()
+		commission := uint32(100) // 1% default
+		if vmErr := n.validatorManager.AddValidator(from, from, pubKey, value, commission, rec.BlockHeight); vmErr != nil {
+			nodeLog.Warn("Failed to add validator to ValidatorManager at block %d: addr=%x, err=%v",
+				rec.BlockHeight, from[:8], vmErr)
+			return
+		}
+		stakeStr := "0"
+		if value != nil {
+			stakeStr = value.String()
+		}
+		nodeLog.Info("🔐 Validator registered in ValidatorManager from chain sync: addr=%x, stake=%s, height=%d",
+			from[:8], stakeStr, rec.BlockHeight)
 	}
-	value := rec.bigIntValue()
-	commission := uint32(100) // 1% default
-	if vmErr := n.validatorManager.AddValidator(from, from, pubKey, value, commission, rec.BlockHeight); vmErr != nil {
-		nodeLog.Warn("Failed to add validator to ValidatorManager at block %d: addr=%x, err=%v",
-			rec.BlockHeight, from[:8], vmErr)
-		return
-	}
-	stakeStr := "0"
-	if value != nil {
-		stakeStr = value.String()
-	}
-	nodeLog.Info("🔐 Validator registered in ValidatorManager from chain sync: addr=%x, stake=%s, height=%d",
-		from[:8], stakeStr, rec.BlockHeight)
-	if saErr := n.validatorManager.SetActive(from, from, true); saErr != nil {
-		nodeLog.Warn("Failed to activate validator from chain sync: addr=%x, err=%v",
-			from[:8], saErr)
+	// Activate the ValidatorManager entry so it matches the QPOS consensus set,
+	// which already contains every staker replayed from the chain. This covers
+	// both first-time admission and a re-stake after a full unstake (the
+	// address remains known to ValidatorManager as inactive).
+	if info, giErr := n.validatorManager.GetValidator(from); giErr == nil && info != nil && !info.Active {
+		if saErr := n.validatorManager.ActivateStakingValidator(from); saErr != nil {
+			nodeLog.Warn("Failed to activate validator from chain sync: addr=%x, err=%v",
+				from[:8], saErr)
+		} else {
+			nodeLog.Info("✅ Validator activated in ValidatorManager from chain sync: addr=%x height=%d",
+				from[:8], rec.BlockHeight)
+		}
 	}
 }
 
@@ -6971,13 +6984,29 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 						} else {
 							nodeLog.Info("🔐 New validator registered in ValidatorManager: addr=%x, stake=%s",
 								tx.From[:8], totalStake.String())
-							// Activate the validator so it can produce blocks
-							if saErr := n.validatorManager.SetActive(tx.From, tx.From, true); saErr != nil {
+							// Activate the ValidatorManager entry to match the QPOS
+							// consensus set that AddStakingValidator just updated.
+							if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
 								nodeLog.Error("Failed to activate validator: addr=%x, err=%v",
 									tx.From[:8], saErr)
 							} else {
 								nodeLog.Info("✅ Validator activated: addr=%x", tx.From[:8])
 							}
+						}
+					}
+				}
+
+				// A re-stake after a full unstake reactivates a validator that
+				// ValidatorManager still knows as inactive. QPOS.AddStakingValidator
+				// above already re-admitted it to the consensus set, so mirror
+				// the activation here instead of leaving the two layers split.
+				if n.validatorManager != nil && n.validatorManager.IsValidator(tx.From) {
+					if info, giErr := n.validatorManager.GetValidator(tx.From); giErr == nil && info != nil && !info.Active {
+						if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
+							nodeLog.Warn("Failed to reactivate validator in ValidatorManager: addr=%x, err=%v",
+								tx.From[:8], saErr)
+						} else {
+							nodeLog.Info("✅ Validator reactivated in ValidatorManager: addr=%x", tx.From[:8])
 						}
 					}
 				}

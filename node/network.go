@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/quantaureum/qau/params"
 	"github.com/quantaureum/qau/types"
 )
 
@@ -21,9 +22,9 @@ const (
 // R33 topology cleanup (2026-11-01): the previously hard-coded enodes were
 // dead data — NetworkPresetByName has no production callers — and were
 // removed; operators maintain their real bootnode list out of band.
-var mainnetBootnodes = []string{}
+var mainnetBootnodes = params.MainnetBootnodes
 
-var testnetBootnodes = []string{}
+var testnetBootnodes = params.TestnetBootnodes
 
 // NetworkPreset describes the client's built-in network identity.
 type NetworkPreset struct {

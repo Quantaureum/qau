@@ -1,8 +1,16 @@
 # Quantaureum Validator Onboarding Guide
 
-> **Version**: v1.0 | **Updated**: 2026-06-08 | **Network**: Testnet ChainID 1669 (current phase) / Mainnet config 1668 / Devnet 1333
+> **Version**: v1.2 | **Updated**: 2027-01-01 | **Network**: Mainnet ChainID 1668 (live; validator onboarding open) / Testnet ChainID 1669 (currently offline) / Devnet 1333
 >
-> **Status note (D-34):** Commands and endpoints below describe the built-in presets that exist in code. The project is currently in testnet phase; mainnet parameters (1668) are configured in code and launch status will be announced officially.
+> **Recommended: one-command script (mainnet).** On a fresh Ubuntu 22.04 server, run:
+>
+> ```bash
+> curl -fsSL https://quantaureum.com/validator.sh | sudo bash
+> ```
+>
+> The script performs preflight checks, installs the pinned release binaries (verified against a SHA-256 manifest), creates your encrypted Dilithium3 keystore, checks that the new validator address holds at least 32 QAU plus gas on mainnet, signs and submits the 32 QAU stake, writes the node config and `qau.service`, and waits until your validator is active. It is idempotent and logs to `~/qau-onboarding.log`. A new address starts empty: the first run prints your validator address and stops at the funding check; fund it from a wallet (or the 50 QAU airdrop at https://quantaureum.com/airdrop/ if eligible), then re-run the same command to resume. The manual steps in Sections 4–5 remain available for operators who prefer to run each step themselves.
+>
+> **Status note:** Mainnet (chain ID 1668) is running with the six genesis validators and external validator onboarding is open. The public testnet (chain ID 1669) is currently offline. Devnet (chain ID 1333) is for local development.
 
 ---
 
@@ -96,15 +104,40 @@ Quantaureum adopts **Stardust Consensus**, an innovative consensus mechanism tha
 
 ---
 
-## 4. Quick Start (Go Live in 5 Steps)
+## 4. Quick Start
 
-The following is the shortest path to becoming a validator; detailed steps are in Section 5.
+### 4.1 One command (recommended)
+
+On a fresh Ubuntu 22.04 server (x86_64), run:
+
+```bash
+curl -fsSL https://quantaureum.com/validator.sh | sudo bash
+```
+
+The script is resumable and safe to re-run; completed steps are skipped and an existing key or stake is reused. Useful options:
+
+```bash
+# Review the script first, or pass options after --
+curl -fsSL https://quantaureum.com/validator.sh -o validator.sh
+sudo bash validator.sh --commission 500 --bootstrap host:9000
+
+# Reuse an existing encrypted qauctl keystore
+sudo bash validator.sh --import-key ./keystore.json --password-file ./validator.pass
+```
+
+Mainnet is the default network (`--network mainnet`). On mainnet the stake transaction must be funded: after the first run prints your validator address, transfer at least 32 QAU plus a small gas amount to it on chain ID 1668, then run the same command again. The default public seed peer is `quantaureum.com:9000`; use `--bootstrap host:9000[,host:9000]` to add peers. Keep the keystore and password file backed up offline. The script finishes by printing your validator address, stake transaction, node height and log paths.
+
+> **Testnet (`--network testnet`)** is currently offline. When it is restored it uses the same script with `--network testnet` and the testnet faucet; on mainnet no faucet is used.
+
+### 4.2 Manual quick start (5 steps)
+
+For operators running each step by hand (see Section 5 for details):
 
 ```
-Step 1: Generate a Dilithium3 key pair
+Step 1: Generate an encrypted Dilithium3 keystore
   |
   v
-Step 2: Stake 32 QAU
+Step 2: Fund the address (mainnet transfer; testnet faucet) and stake 32 QAU
   |
   v
 Step 3: Deploy the validator node
@@ -116,62 +149,49 @@ Step 4: Start and sync
 Step 5: Verify block production
 ```
 
-### 4.1 Generate a Dilithium3 Key Pair
+### 4.3 Generate a Dilithium3 keystore
 
 ```bash
-# Use qauctl to generate a post-quantum key
-qauctl validator generate --output ./my-validator.key
+# Generate an encrypted keystore (written under <datadir>/keystore/)
+qauctl --datadir /var/lib/quantaureum key generate --password-file ./validator.pass
 
-# View the address for the key (private key not shown)
-qauctl validator info ./my-validator.key
+# Show the address for a keystore or key file (private key not shown)
+qauctl validator info /var/lib/quantaureum/keystore/<address>.json
 ```
 
-> **Extremely important**: back up the key file to multiple secure locations! Losing the key = your staked funds are permanently locked.
+> **Extremely important**: back up both the keystore JSON and `validator.pass` to two offline locations. Losing either = your staked funds are permanently locked.
 
-### 4.2 Stake 32 QAU
+### 4.4 Stake 32 QAU
 
 ```bash
-# Build the staking signer (in the repository root)
-go build -o stakevalidator ./cmd/stakevalidator
+# 1. Fund the validator address with at least 32 QAU plus a small gas amount on
+#    mainnet (chain ID 1668), e.g. from a wallet, then wait for inclusion.
 
-# Sign the staking authorization with your validator key
-#   amount in wei: 32 QAU = 32000000000000000000
-#   chainID: 1669 (testnet) / 1668 (mainnet); commission 100 = 1%
-stakevalidator ./my-validator.key 32000000000000000000 1669 100
+# 2. The account nonce must match the value returned by eth_getTransactionCount
+curl -s -X POST https://rpc.quantaureum.com -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":["0xyour_address","latest"]}'
+
+# 3. Sign with the encrypted keystore:
+#    sign_stake <key_file> <password_file> <address> <amount_wei> <account_nonce> stake <chain_id> <commission>
+sign_stake /var/lib/quantaureum/keystore/<address>.json /var/lib/quantaureum/validator.pass \
+  0xyour_address 32000000000000000000 <account_nonce> stake 1668 100
+
+# 4. Submit the printed nonce, signature and pubkey via qau_stake:
+curl -s -X POST https://rpc.quantaureum.com -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"qau_stake","params":["0xyour_address","32000000000000000000",100,"<nonce>","<signature>","<pubkey>"]}'
 ```
 
-The tool signs the canonical staking authorization (ComputeStakeAuthorizationHash)
-with your Dilithium3 key and prints the payload for the `qau_stake` RPC:
+### 4.5 Deploy the validator node
 
-```json
-{
-  "address": "0x...",
-  "amount": "32000000000000000000",
-  "commission": 100,
-  "nonce": "1764000000",
-  "signature": "<hex>",
-  "publicKey": "<hex>",
-  "authHash": "<hex>"
-}
-```
+Mainnet uses the encrypted keystore in place under `<datadir>/keystore/`; plaintext key files are refused. Configure the node with the template in Section 5.4:
 
-Submit it via `qau_stake` (the last three params are the signature fields):
+- download the mainnet genesis from https://quantaureum.com/mainnet/genesis.json
+- set `validatorKey` to the keystore path and `validatorPasswordFile` to the password file
+- set `validatorEnabled: true`, `network: "mainnet"`, `networkId: 1668`
 
-```bash
-curl -X POST http://YOUR_NODE_IP:8545 \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","method":"qau_stake","id":1,
-       "params":["0xyour_address","32000000000000000000",100,"<nonce>","<signature>","<publicKey>"]}'
-```
+The one-command script (Section 4.1) performs these steps automatically.
 
-### 4.3 Deploy the Validator Node
-
-```bash
-# Deploy the validator key to the server
-qauctl validator deploy ./my-validator.key YOUR_SERVER_IP --ssh-key ~/.ssh/id_rsa --restart
-```
-
-### 4.4 Start and Sync
+### 4.6 Start and Sync
 
 ```bash
 # Start the node service
@@ -181,7 +201,7 @@ systemctl start quantaureum
 qauctl status sync --rpc http://YOUR_NODE_IP:8545
 ```
 
-### 4.5 Verify Block Production
+### 4.7 Verify Block Production
 
 ```bash
 # Check validator status
@@ -260,10 +280,10 @@ Quantaureum uses the post-quantum cryptographic algorithm Dilithium3 instead of 
 | Quantum-resistant | Yes | No |
 
 ```bash
-# Generate a key pair
-qauctl validator generate --output ./my-validator.key
+# Generate an encrypted Dilithium3 keystore (written under <datadir>/keystore/)
+qauctl --datadir /var/lib/quantaureum key generate --password-file ./validator.pass
 
-# View the address for the key
+# View the address for the key (accepts encrypted JSON or plaintext key files)
 qauctl validator info ./my-validator.key
 # Output similar to:
 # Address: 0x1111111111111111111111111111111111111111
@@ -310,9 +330,10 @@ then submit:
 # Build the staking signer (in the repository root)
 go build -o stakevalidator ./cmd/stakevalidator
 
-# Sign: <keyfile> <amount_wei> <chainID> [commission]
+# Sign: <keyfile> <amount_wei> <chainID> <accountNonce> [commission]
 # 32 QAU = 32000000000000000000 wei; commission 100 = 1%
-stakevalidator ./my-validator.key 32000000000000000000 1669 100
+# accountNonce = eth_getTransactionCount <address> latest
+stakevalidator ./my-validator.key 32000000000000000000 1669 <accountNonce> 100
 ```
 
 Submit the signed payload via `qau_stake` — params are
@@ -335,7 +356,7 @@ curl -X POST http://YOUR_NODE_IP:8545 \
 > amount, the commission and the nonce — cross-chain replay and commission
 > tampering are rejected by the node. Related tools: `cmd/stakeall` (same
 > signing for encrypted JSON keystores, amount in QAU) and `cmd/sign_stake`
-> (`sign_stake <key_file> <password_file> <address> <amount_wei> unstake 1668`
+> (`sign_stake <key_file> <password_file> <address> <amount_wei> <account_nonce> unstake 1668`
 > produces the signature for `qau_unstake`, which carries no commission).
 
 #### Verify the Stake
@@ -383,28 +404,67 @@ sudo sysctl -w vm.dirty_background_ratio=5
 sudo mkdir -p /etc/quantaureum
 sudo mkdir -p /var/lib/quantaureum
 
-# Download the genesis file (from the official source)
-sudo curl -o /etc/quantaureum/genesis.json https://genesis.quantaureum.com/mainnet.json
+# Download the official mainnet genesis file (chain ID 1668)
+sudo curl -fsSL -o /etc/quantaureum/genesis.json https://quantaureum.com/mainnet/genesis.json
 
-# Verify the genesis file
-cat /etc/quantaureum/genesis.json | python3 -m json.tool
+# Verify the file: sha256 must match
+sha256sum /etc/quantaureum/genesis.json
+# d945fe316b0981dca8eb15cd3e62ff68b8e7d06e1e0dceef5c6026bb3d2122ae  /etc/quantaureum/genesis.json
 ```
 
-#### Validator Key Deployment
+> The public testnet (chain ID 1669) is currently offline. Use the mainnet genesis above for mainnet onboarding.
+
+#### Validator Key (encrypted keystore required on mainnet)
+
+Mainnet refuses plaintext `dilithium3:` key files. Generate an encrypted Dilithium3 keystore and a password file:
 
 ```bash
-# Use qauctl to deploy the validator key to the server
-qauctl validator deploy "./my-validator.key" YOUR_SERVER_IP \
-  --ssh-key ~/.ssh/id_rsa \
-  --restart
-
-# Or deploy manually
-sudo cp ./my-validator.key /var/lib/quantaureum/validator.key
-sudo chmod 600 /var/lib/quantaureum/validator.key
-sudo chown quantaureum:quantaureum /var/lib/quantaureum/validator.key
+sudo mkdir -p /var/lib/quantaureum
+(umask 077; sudo python3 -c 'import secrets; print(secrets.token_hex(24))' | sudo tee /var/lib/quantaureum/validator.pass >/dev/null)
+sudo qauctl --datadir /var/lib/quantaureum key generate --password-file /var/lib/quantaureum/validator.pass
+# Prints: Address: QAU...
+# Keystore: /var/lib/quantaureum/keystore/<address>.json
+convert_bech32 QAU...   # prints the 0x address used for staking and balances
 ```
 
-> **Critical**: the validator key file `/var/lib/quantaureum/validator.key` uses the format `dilithium3:hex...`. If the node auto-generates a new key at startup, the address will not match the genesis configuration, resulting in `isProposer=false` and the node cannot produce blocks. Make sure the key file is correct.
+Back up both the keystore JSON and `validator.pass` offline. The one-command script performs these steps for you.
+
+#### Node Configuration Template
+
+Write `/etc/quantaureum/config.json` (replace `<address>` and `YOUR_PUBLIC_IP`):
+
+```json
+{
+  "name": "qau-validator",
+  "network": "mainnet",
+  "networkId": 1668,
+  "genesisFile": "/etc/quantaureum/genesis.json",
+  "dataDir": "/var/lib/quantaureum",
+  "nodeKeyPath": "/var/lib/quantaureum/nodekey",
+  "listenAddr": ":9000",
+  "externalIP": "YOUR_PUBLIC_IP",
+  "bootstrapPeers": ["quantaureum.com:9000"],
+  "maxPeers": 50,
+  "rpcEnabled": true,
+  "rpcAddr": "127.0.0.1:8545",
+  "wsEnabled": true,
+  "wsAddr": "127.0.0.1:8546",
+  "healthEnabled": true,
+  "healthAddr": "0.0.0.0:8080",
+  "metricsEnabled": false,
+  "validatorEnabled": true,
+  "validatorKey": "/var/lib/quantaureum/keystore/<address>.json",
+  "validatorPasswordFile": "/var/lib/quantaureum/validator.pass",
+  "blockProducer": true,
+  "devMode": false,
+  "blockInterval": 12,
+  "syncMode": "full",
+  "logLevel": "info",
+  "logFormat": "text"
+}
+```
+
+> Allow inbound TCP 9000 for P2P in your firewall. Keep RPC/WS ports 8545/8546 bound to loopback — never expose them publicly.
 
 #### Systemd Service Configuration
 
@@ -412,26 +472,15 @@ Create `/etc/systemd/system/quantaureum.service`:
 
 ```ini
 [Unit]
-Description=Quantaureum Node
-After=network.target
+Description=Quantaureum validator node (mainnet, chainID 1668)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=quantaureum
-Group=quantaureum
-Environment=QAU_VALIDATOR_KEY_PASSWORD=your_key_password
-ExecStart=/usr/local/bin/qaud \
-  --datadir /var/lib/quantaureum \
-  --config /etc/quantaureum/config.json \
-  --validator-key /var/lib/quantaureum/validator.key \
-  --port 9000 \
-  --http \
-  --http.addr 127.0.0.1 \
-  --http.port 8545 \
-  --ws \
-  --ws.addr 127.0.0.1 \
-  --ws.port 8546 \
-  --http.api qau,personal,txpool,net,web3,qpos
+User=root
+WorkingDirectory=/var/lib/quantaureum
+ExecStart=/usr/local/bin/qaud --config /etc/quantaureum/config.json --graphql=false
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
@@ -441,11 +490,6 @@ WantedBy=multi-user.target
 ```
 
 ```bash
-# Create the service user
-sudo useradd -r -s /bin/false quantaureum
-sudo chown -R quantaureum:quantaureum /var/lib/quantaureum
-
-# Reload and enable the service
 sudo systemctl daemon-reload
 sudo systemctl enable quantaureum
 ```
@@ -453,10 +497,7 @@ sudo systemctl enable quantaureum
 #### Start the Node
 
 ```bash
-# Initialize the node (first time)
-qaud init /etc/quantaureum/genesis.json --datadir /var/lib/quantaureum
-
-# Start the service
+# Start the service (the node loads the genesis and config files above)
 sudo systemctl start quantaureum
 
 # View the startup logs
@@ -622,7 +663,7 @@ df -h /var/lib/quantaureum
 sudo systemctl restart quantaureum
 
 # 5. If it still does not sync, check the genesis file and configuration
-diff /etc/quantaureum/genesis.json <(curl -s https://genesis.quantaureum.com/mainnet.json)
+diff /etc/quantaureum/genesis.json <(curl -s https://quantaureum.com/mainnet/genesis.json)
 ```
 
 #### Being Jailed
@@ -740,7 +781,7 @@ It is recommended to configure the following monitoring items:
 
 ### Q2: How soon after staking can I start producing blocks?
 
-After the staking transaction is confirmed, the validator is usually added to the active validator set within **1-2 epochs** (from a few minutes to over ten minutes) and begins participating in consensus.
+After the staking transaction is included in a block and that block is synced by the network, the validator is added to the active validator set (typically within seconds to about a minute) and begins participating in consensus. Check the `validators` list returned by `qau_qposStatus` on a synced RPC endpoint for your address with `"active": true`.
 
 ### Q3: Why is the unbonding period 21 days?
 
@@ -748,7 +789,7 @@ The 21-day unbonding period is a security design that prevents validators from t
 
 ### Q4: What is the key file format?
 
-The key file uses the format `dilithium3:private_key_hex+public_key_hex`, totaling about 11905 hex characters. The private key portion is 8000 hex characters (4000 bytes) and the public key portion is 3904 hex characters (1952 bytes).
+Mainnet uses an encrypted Dilithium3 keystore JSON produced by `qauctl key generate` under `<datadir>/keystore/<address>.json`, together with the password file referenced by `validatorPasswordFile` in `config.json`. The legacy plaintext `dilithium3:private_key_hex+public_key_hex` key file format (about 11905 hex characters) is refused on mainnet and kept only for local development networks.
 
 ### Q5: Can I use an ECDSA key?
 
@@ -785,12 +826,13 @@ curl -s -X POST http://127.0.0.1:8545 \
 
 | Item | Mainnet | Testnet |
 |------|------|--------|
+| Status | Live; validator onboarding open | Currently offline |
 | ChainID | 1668 | 1669 |
-| Token | QAU (has real value) | tQAU (test token, no value) |
+| Token | QAU | tQAU (test token, no value) |
 | Purpose | Production | Development and testing |
-| Staking | Real QAU | Test QAU |
+| Staking | Real QAU (32 QAU minimum + gas) | Test QAU |
 
-It is recommended to validate all operations on the testnet first before executing them on the mainnet.
+Mainnet is the live network. The public testnet is currently offline; if you want to rehearse the workflow first, use a local devnet build until the testnet is restored.
 
 ---
 
@@ -824,8 +866,9 @@ It is recommended to validate all operations on the testnet first before executi
 | Block explorer | https://explorer.quantaureum.com |
 | Discord community | https://discord.gg/MSctkBT5j |
 | Telegram group | https://t.me/quantaureum |
-| Genesis file (mainnet) | https://genesis.quantaureum.com/mainnet.json |
-| Genesis file (testnet) | https://genesis.quantaureum.com/testnet.json |
+| Genesis file (mainnet) | https://quantaureum.com/mainnet/genesis.json |
+| Mainnet seed peer | quantaureum.com:9000 |
+| Validator onboarding script | https://quantaureum.com/validator.sh |
 | Status page | https://status.quantaureum.com |
 | Security vulnerability reporting | security@quantaureum.com |
 

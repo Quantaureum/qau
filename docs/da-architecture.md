@@ -2,7 +2,7 @@
 
 > Document ID: P4-1 · Module: 04 DA aggregation (DA Aggregation)
 > Applicable version: Quantaureum L1 protocol (mainnet config 1668 / testnet 1669)
-> Status: design document; the project is in testnet phase. Production readiness is not claimed (ROADMAP.md).
+> Status: design document; mainnet (chain ID 1668) is live and the public testnet (chain ID 1669) is currently offline. Production readiness is not claimed (ROADMAP.md).
 
 ---
 

@@ -104,7 +104,8 @@ SERVERS_AUDIT*.md
 /faucet
 /qau-cli
 /keystore_to_plainkey
-/scripts
+/scripts/*
+!/scripts/validator.sh
 
 # ----- Coverage and test artifacts -----
 *.out

@@ -115,9 +115,8 @@ qau-cli blockchain --help
 The node exposes Ethereum-compatible JSON-RPC methods. The examples use a
 local node. If you use any remote endpoint, verify it with `eth_chainId`
 before submitting transactions: the configured mainnet ChainID must return
-`0x684`, the testnet `0x685`, and the devnet `0x535`. The project is
-currently in testnet phase (1669); mainnet parameters (1668) are configured
-in code and launch status will be announced officially.
+`0x684`, the testnet `0x685`, and the devnet `0x535`. Mainnet (1668) is
+live; the public testnet (1669) is currently offline.
 
 For example:
 

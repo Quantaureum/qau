@@ -1,6 +1,6 @@
 # Network Guide
 
-> **Status note (D-34, 2026-11-04):** This document describes the built-in network presets that exist in code. The project is currently in **testnet phase (chain ID 1669)**; the mainnet preset (1668) is configured in code and its launch status will be announced officially. The endpoints below are a configuration reference, not a claim that a public mainnet is live.
+> **Status note (2027-01-01):** Mainnet (chain ID 1668) is live with six genesis validators, and external validator onboarding is open. The public testnet (chain ID 1669) is currently offline. The endpoints below are a configuration reference; verify any endpoint with `eth_chainId` before use. The canonical mainnet seed peer is `quantaureum.com:9000`.
 
 The `qaud` client contains the public identity and genesis configuration for
 the named Quantaureum networks. No runtime genesis JSON file is required for
