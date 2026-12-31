@@ -323,3 +323,56 @@ func TestQueuedValidatorActivation_MainnetDefaultGate(t *testing.T) {
 		t.Fatalf("mainnet default gate did not schedule activation: err=%v info=%+v", err, info)
 	}
 }
+
+func TestQueuedValidatorActivation_RestakeGoesThroughQueue(t *testing.T) {
+	kp := gateKeyPair(t)
+	from := kp.Public.Address()
+	st := state.NewStateDB()
+	st.SetBalance(from, new(big.Int).Add(new(big.Int).Mul(gateStakeUnit, big.NewInt(2)), big.NewInt(800000)))
+
+	stake1 := gateStakeTx(t, kp, 0, gateStakeUnit, "queue-restake")
+	unstake := gateContractTx(t, kp, 1, encoding.TxTypeUnstake, gateUnstakeAddr, gateStakeUnit)
+	stake2 := gateStakeTx(t, kp, 2, gateStakeUnit, "queue-restake")
+	r1 := gateExecute(t, []*encoding.Transaction{stake1}, st, 1)
+	r2 := gateExecute(t, []*encoding.Transaction{unstake}, st, 2)
+	r3 := gateExecute(t, []*encoding.Transaction{stake2}, st, 3)
+	if r1[0].Status != 1 || r2[0].Status != 1 || r3[0].Status != 1 {
+		t.Fatalf("precondition statuses: %d/%d/%d", r1[0].Status, r2[0].Status, r3[0].Status)
+	}
+	bs := gateNewBlockStore(t)
+	blk1 := queueTestBlock(1, 10, stake1)
+	blk2 := queueTestBlock(2, 11, unstake)
+	blk3 := queueTestBlock(3, 12, stake2)
+	gateStoreReceipts(t, bs, blk1, r1)
+	gateStoreReceipts(t, bs, blk2, r2)
+	gateStoreReceipts(t, bs, blk3, r3)
+
+	n, qpos := queueTestNode(t, bs, 1)
+	n.syncStakingFromBlock(blk1)
+	n.syncStakingFromBlock(blk2)
+	n.syncStakingFromBlock(blk3)
+
+	info, err := n.validatorManager.GetValidator(from)
+	if err != nil {
+		t.Fatalf("validator missing after re-stake: %v", err)
+	}
+	if info.Active || !info.ActivationPending || info.ActivationEpoch != 16 {
+		t.Fatalf("re-stake must re-enter the activation queue at epoch 16: active=%v pending=%v epoch=%d",
+			info.Active, info.ActivationPending, info.ActivationEpoch)
+	}
+	if qpos.GetValidatorSet().GetValidator(from) != nil {
+		t.Fatal("re-staked validator entered QPOS before the queue delay")
+	}
+	n.syncStakingFromBlock(queueTestBlock(4, 15))
+	if qpos.GetValidatorSet().GetValidator(from) != nil {
+		t.Fatal("re-staked validator activated before epoch 16")
+	}
+	n.syncStakingFromBlock(queueTestBlock(5, 16))
+	if qpos.GetValidatorSet().GetValidator(from) == nil {
+		t.Fatal("re-staked validator not activated at epoch 16")
+	}
+	info, _ = n.validatorManager.GetValidator(from)
+	if !info.Active || info.ActivationPending {
+		t.Fatalf("re-staked validator not active at epoch 16: %+v", info)
+	}
+}
