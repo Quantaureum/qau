@@ -7256,15 +7256,24 @@ func (n *Node) syncValidatorSetAfterUnstake(addr types.Address) {
 		qpos = n.blockProducer.QPOS()
 	}
 
-	if remaining.Sign() <= 0 {
+	// GHSA-6g7f-ww4j-xvr3: a positive remainder below MinStakeAmount is dust
+	// and must be treated exactly like a full unstake. Leaving it in QPOS or
+	// ValidatorManager as Active would let count-based finality and bridge
+	// quorums be stalled indefinitely by near-zero-stake validators.
+	minStake := big.NewInt(0)
+	if cfg := n.stakingManager.GetConfig(); cfg != nil && cfg.MinStakeAmount != nil {
+		minStake = cfg.MinStakeAmount
+	}
+	belowMin := remaining.Sign() <= 0 || (minStake.Sign() > 0 && remaining.Cmp(minStake) < 0)
+	if belowMin {
 		if qpos != nil && qpos.RemoveStakingValidator(addr) {
-			nodeLog.Info("🔻 Validator removed from QPOS set after full unstake: addr=%x", addr[:8])
+			nodeLog.Info("🔻 Validator removed from QPOS set after dust/full unstake: addr=%x remaining=%s", addr[:8], remaining.String())
 		}
 		if n.validatorManager != nil && n.validatorManager.IsValidator(addr) {
 			if err := n.validatorManager.SetActive(addr, addr, false); err != nil {
-				nodeLog.Warn("Failed to deactivate validator after full unstake: addr=%x, err=%v", addr[:8], err)
+				nodeLog.Warn("Failed to deactivate validator after dust/full unstake: addr=%x, err=%v", addr[:8], err)
 			} else {
-				nodeLog.Info("🔻 Validator deactivated in ValidatorManager after full unstake: addr=%x", addr[:8])
+				nodeLog.Info("🔻 Validator deactivated in ValidatorManager after dust/full unstake: addr=%x remaining=%s", addr[:8], remaining.String())
 			}
 		}
 		return
@@ -7295,6 +7304,13 @@ func (n *Node) syncQPOSValidatorsFromStaking() {
 		return
 	}
 
+	// GHSA-6g7f-ww4j-xvr3: never hydrate below-minimum dust stakes into QPOS
+	// (legacy corrupt state or stale snapshots must not regain Active status).
+	minStake := big.NewInt(0)
+	if cfg := n.stakingManager.GetConfig(); cfg != nil && cfg.MinStakeAmount != nil {
+		minStake = cfg.MinStakeAmount
+	}
+
 	qpos := n.blockProducer.QPOS()
 	// R87-VSET-ORDER: sort by address before appending. GetActiveValidators()
 	// returns a map; iterating it directly made the insertion order of staked
@@ -7304,6 +7320,10 @@ func (n *Node) syncQPOSValidatorsFromStaking() {
 	// with different layouts would credit the same census indices to different
 	// addresses — permanent state-root divergence (same class as R87-M4).
 	for _, addr := range sortedStakerAddrs(validators) {
+		if minStake.Sign() > 0 && validators[addr].Cmp(minStake) < 0 {
+			nodeLog.Warn("Skipping below-minimum staking validator while hydrating QPOS: addr=%x stake=%s", addr[:8], validators[addr].String())
+			continue
+		}
 		qpos.AddStakingValidator(addr, validators[addr])
 	}
 	nodeLog.Info("🔄 Synced %d staking validators to QPOS consensus set", len(validators))
@@ -7321,6 +7341,10 @@ func (n *Node) syncQPOSValidatorsFromStaking() {
 		})
 		for _, v := range vmValidators {
 			if v.Active {
+				if minStake.Sign() > 0 && v.Stake.Cmp(minStake) < 0 {
+					nodeLog.Warn("Skipping below-minimum ValidatorManager entry while hydrating QPOS: addr=%x stake=%s", v.Address[:8], v.Stake.String())
+					continue
+				}
 				if _, exists := validators[v.Address]; !exists {
 					qpos.AddStakingValidator(v.Address, v.Stake)
 				}

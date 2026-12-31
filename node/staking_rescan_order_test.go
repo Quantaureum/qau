@@ -198,10 +198,11 @@ func TestStakingRescanOrder_SameBlockOrderMatchesLive(t *testing.T) {
 		orderUnstakeTx(v1, stakingTestQAU(80)),
 		orderStakeTx(v1, pk1, stakingTestQAU(50)),
 	)
-	// Block 3, transaction order: [unstake 30, stake 100]. Live partially
-	// unstakes (50 -> 20) and then re-tops-up to 120. The pre-fix phase order
-	// would have processed the block-2 stake before the block-2 unstake,
-	// leaving a different balance and unstake request.
+	// Block 3, transaction order: [unstake 30, stake 100]. Under the
+	// GHSA-6g7f-ww4j-xvr3 below-minimum remainder rule, unstaking 30 from 50
+	// would leave 20 QAU (<32 QAU minimum), so the unstake takes the full 50
+	// and the subsequent stake 100 leaves 100 active. The pre-fix phase order
+	// would have processed the block-2 stake before the block-2 unstake.
 	env.putBlock(3,
 		orderUnstakeTx(v1, stakingTestQAU(30)),
 		orderStakeTx(v1, pk1, stakingTestQAU(100)),
@@ -218,13 +219,13 @@ func TestStakingRescanOrder_SameBlockOrderMatchesLive(t *testing.T) {
 	}
 	rescanned.syncQPOSValidatorsFromStaking()
 
-	// Live final state: 120 active (50 after block 2, -30 +100 in block 3),
-	// with a cumulative 80 unstake request from the two unstakes.
+	// Live final state: 100 active (block 2 full-unstake 50 then stake 50;
+	// block 3 full-unstake 50 due below-min remainder then stake 100).
 	requireEqualStates(t,
 		takeStakingSnapshot(t, live.stakingManager, v1),
 		takeStakingSnapshot(t, rescanned.stakingManager, v1))
-	wantStake(t, live, v1, stakingTestQAU(120))
-	wantStake(t, rescanned, v1, stakingTestQAU(120))
+	wantStake(t, live, v1, stakingTestQAU(100))
+	wantStake(t, rescanned, v1, stakingTestQAU(100))
 }
 
 // TestStakingRescanOrder_GenesisValidatorChainStakeMix covers the mixed
