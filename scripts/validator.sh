@@ -442,7 +442,12 @@ install_binaries() {
     if [[ "$actual" != "$expected" ]]; then
       die "checksum mismatch for ${artifact}: got ${actual}, expected ${expected}"
     fi
-    install -m 0755 "$tmpbin" "$dest"
+    # Atomic rename over the destination: unlike writing the running executable
+    # in place (ETXTBSY), rename(2) safely replaces the path while qaud keeps
+    # running the old inode; write_unit_and_start restarts it on the new binary.
+    staged="${dest}.new.$$"
+    install -m 0755 "$tmpbin" "$staged"
+    mv -f "$staged" "$dest"
     ok "installed $bin (${RELEASE}, sha256 ${actual:0:16}...)"
   done
   rm -rf "$tmpdir"
