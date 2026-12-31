@@ -1419,6 +1419,18 @@ func (sm *StakingManager) ProcessUnstakeFromTx(from types.Address, value *big.In
 		unstakeAmount = new(big.Int).Set(stake.Amount)
 	}
 
+	// GHSA-6g7f-ww4j-xvr3: mirror RequestUnstake's below-minimum remainder rule.
+	// Leaving a positive remainder below MinStakeAmount would keep the validator
+	// Active with dust in QPOS / ValidatorManager (count-based finality and bridge
+	// quorums could then be stalled with near-zero locked stake). Unstake the
+	// full remaining stake instead.
+	if sm.config.MinStakeAmount != nil && sm.config.MinStakeAmount.Sign() > 0 {
+		remainingAfter := new(big.Int).Sub(stake.Amount, unstakeAmount)
+		if remainingAfter.Sign() > 0 && remainingAfter.Cmp(sm.config.MinStakeAmount) < 0 {
+			unstakeAmount = new(big.Int).Set(stake.Amount)
+		}
+	}
+
 	// Check if there's already a pending request
 	if _, hasRequest := sm.unstakeRequests[from]; hasRequest {
 		// ECON- (2026-07-20) FIX: Defense-in-depth check on the
@@ -1480,8 +1492,10 @@ func (sm *StakingManager) ProcessUnstakeFromTx(from types.Address, value *big.In
 	stake.Amount = new(big.Int).Sub(stake.Amount, unstakeAmount)
 	sm.totalStaked = new(big.Int).Sub(sm.totalStaked, unstakeAmount)
 
-	// Deactivate if no stake remaining
-	if stake.Amount.Sign() == 0 {
+	// Deactivate if no stake remaining or any below-minimum dust remains
+	// (GHSA-6g7f-ww4j-xvr3 defense-in-depth for legacy corrupt state).
+	if stake.Amount.Sign() == 0 ||
+		(sm.config.MinStakeAmount != nil && sm.config.MinStakeAmount.Sign() > 0 && stake.Amount.Cmp(sm.config.MinStakeAmount) < 0) {
 		stake.Active = false
 	}
 
