@@ -6,8 +6,8 @@ Quantaureum is a post-quantum Layer 1 blockchain written in Go. It is an indepen
 
 | Network | Chain ID | Status |
 |---|---|---|
-| Mainnet | 1668 | Running. Six validator nodes, held by early supporters and operated by the team; independent validator onboarding is not open yet. No public staking, no exchange listing. |
-| Testnet | 1669 | Running again since 2026-12-12 with three operator-run validators; the public RPC at https://testnet-rpc.quantaureum.com is serving. |
+| Mainnet | 1668 | Running. Six genesis validators; independent validator onboarding is open to external operators (32 QAU minimum stake, see docs/validator-onboarding-guide.md). No exchange listing. |
+| Testnet | 1669 | Currently offline (public RPC unreachable as of 2027-01-01). |
 
 Mainnet is live and running publicly: the block explorer at https://quantaureum.com/explorer/ shows live blocks, and the genesis block is dated 2026-09-07 21:20 UTC. Major network announcements will be made in this README, in Releases, and on the website at the same time.
 

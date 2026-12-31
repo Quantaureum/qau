@@ -8,7 +8,7 @@ Quantaureum is a quantum-safe Layer-1 blockchain infrastructure designed to with
 
 Built from the ground up with lattice-based cryptography — CRYSTALS-Dilithium3 for signatures and CRYSTALS-Kyber768 for key encapsulation, the two algorithm families NIST selected from its post-quantum standardization process, deployed in their round-3 wire formats — Quantaureum provides a secure foundation for decentralized applications in the post-quantum era. The round-3 formats are not the standardized FIPS 204 ML-DSA / FIPS 203 ML-KEM formats and do not interoperate with them (see §2).
 
-This is an independent developer's technical exploration project, currently in testnet phase (chain ID 1669). Mainnet parameters (chain ID 1668) are configured in code; launch status will be announced officially. The repository also contains a browser extension wallet, an Android mobile wallet, a website with explorer, and SDKs.
+This is an independent developer's technical exploration project. Mainnet (chain ID 1668) is live with six genesis validators and external validator onboarding is open; the public testnet (chain ID 1669) is currently offline. The repository also contains a browser extension wallet, an Android mobile wallet, a website with explorer, and SDKs.
 
 The native utility token, QAU, pays for transaction processing (gas) and secures the network through staking and consensus participation. It is not a payment currency, not a stablecoin, and is not pegged to any fiat currency or commodity. Holding QAU does not confer governance voting rights; see GOVERNANCE.md.
 
@@ -167,7 +167,7 @@ The networking stack has been exercised at 200,000-node scale in simulation for 
 
 | Product | Status |
 |---------|--------|
-| **Blockchain node** (`qaud`/`qauctl`, Go 1.26+) | Testnet phase (1669); mainnet config 1668; devnet 1333 |
+| **Blockchain node** (`qaud`/`qauctl`, Go 1.26+) | Mainnet live (1668); public testnet (1669) currently offline; devnet 1333 |
 | **Browser extension wallet** v1.0.1 | Chrome, Edge, Firefox |
 | **Mobile wallet** v1.0 | Android (React Native, Dilithium3 keystore, BIP-39/BIP-44-style HD) |
 | **Official website & explorer** | www.quantaureum.com — explorer, staking, developer docs |
@@ -265,7 +265,7 @@ This document does not establish a foundation, an elected council, a DAO, or tok
 - Batch signature verification, key rotation and management
 - P2P networking with post-quantum transport; 200K-node scale validation in simulation
 - Known risks and experimental interfaces documented in SECURITY.md
-- **Testnet phase (chain ID 1669); mainnet parameters (1668) configured in code, launch status to be announced officially**
+- **Mainnet live (chain ID 1668) with validator onboarding open; public testnet (chain ID 1669) currently offline**
 - Browser extension wallet (Chrome/Edge/Firefox) + Android mobile wallet
 - SDKs and a website with explorer
 
@@ -282,4 +282,4 @@ This document does not establish a foundation, an elected council, a DAO, or tok
 
 ## 13. Disclaimer
 
-This whitepaper describes the technical architecture and design of the Quantaureum protocol, an independent developer's technical exploration project currently in testnet phase. QAU is a utility token used to pay for network services and participate in consensus security. QAU is not a security, not a payment currency, not a stablecoin, and is not pegged to any fiat currency or commodity; there is no gold or other reserve backing. This document does not constitute investment advice, a solicitation, an offer to sell securities, or any price or return expectation. Participation in the Quantaureum network is subject to applicable laws and regulations in your jurisdiction.
+This whitepaper describes the technical architecture and design of the Quantaureum protocol, an independent developer's technical exploration project whose mainnet (chain ID 1668) is live and whose public testnet (chain ID 1669) is currently offline. QAU is a utility token used to pay for network services and participate in consensus security. QAU is not a security, not a payment currency, not a stablecoin, and is not pegged to any fiat currency or commodity; there is no gold or other reserve backing. This document does not constitute investment advice, a solicitation, an offer to sell securities, or any price or return expectation. Participation in the Quantaureum network is subject to applicable laws and regulations in your jurisdiction.
