@@ -1,9 +1,11 @@
 module github.com/quantaureum/qau/crypto
 
-go 1.26.12
+go 1.27.5
 
 require (
-	github.com/cloudflare/circl v1.6.3
+	github.com/cloudflare/circl v1.6.5
+	github.com/quantaureum/qau v0.2.0
+	github.com/quantaureum/qau/types v0.0.0-20261231194359-75173f2f5fc9
 	golang.org/x/crypto v0.62.0
 )
 
