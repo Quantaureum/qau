@@ -613,35 +613,52 @@ sudo journalctl -u quantaureum -p err
 sudo journalctl -u quantaureum --since "1 hour ago"
 ```
 
-### 6.2 Upgrade the Node
+### 6.2 Upgrading the Node (Manual, Ethereum-style)
 
-#### Zero-downtime Upgrade with qau-visor
+Quantaureum validators do **not** self-update. As with Ethereum clients, `qaud`
+never downloads or replaces its own binary — the operator decides when to
+upgrade. Planned consensus changes are published in GitHub Releases with the
+block height or epoch at which the new rules activate. Upgrade before that
+activation point; watch the Releases page and security advisories.
+
+Recommended: re-run the onboarding script (it also refreshes the pinned release
+binaries, keeps the existing keystore/stake/config, backs up the old binary and
+restarts the service):
 
 ```bash
-# qau-visor supports zero-downtime upgrades of validator nodes
-qau-visor upgrade --version v1.x.x
+curl -fsSL https://quantaureum.com/validator.sh -o validator.sh
+sudo bash validator.sh --dry-run
+sudo bash validator.sh
 ```
 
-#### Manual Upgrade Steps
+The binary replacement is an atomic rename, so it is safe while the node is
+running; the previous binary is kept at `/usr/local/bin/qaud.bak`.
+
+Manual steps:
 
 ```bash
-# 1. Build the new version
-cd quantaureum && git pull && make qaud
+# 1. Download the release binary and SHA256SUMS from GitHub Releases,
+#    verify the checksum, then stage it next to the installed binary.
+sha256sum -c <(grep ' qaud-linux-' SHA256SUMS)
 
-# 2. Stop the service
+# 2. Back up the old binary, stop, atomically swap, start
+sudo cp -p /usr/local/bin/qaud /usr/local/bin/qaud.bak
 sudo systemctl stop quantaureum
-
-# 3. Replace the binary (note: do not overwrite a running binary directly)
-sudo cp build/bin/qaud /usr/local/bin/qaud
-
-# 4. Restart the service
+sudo install -m 0755 ./qaud-linux-<arch> /usr/local/bin/qaud.new
+sudo mv -f /usr/local/bin/qaud.new /usr/local/bin/qaud
 sudo systemctl start quantaureum
 
-# 5. Verify the version
-qaud version
+# 3. Verify the service and consensus status
+systemctl is-active quantaureum
+curl -s -X POST http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","method":"qau_qposStatus","params":[],"id":1}'
+
+# Rollback if needed: restore the backup with the same atomic swap, then restart
 ```
 
-> **Note**: directly `cp`-overwriting a running binary will raise a "Text file busy" error. You must stop the process first, then replace the file.
+> There is no automatic self-update. During a planned upgrade, check the
+> release notes for its activation epoch/height and complete the upgrade on all
+> of your nodes before that point.
 
 ### 6.3 Troubleshooting
 
@@ -781,7 +798,7 @@ It is recommended to configure the following monitoring items:
 
 ### Q2: How soon after staking can I start producing blocks?
 
-After the staking transaction is included in a block and that block is synced by the network, the validator is added to the active validator set (typically within seconds to about a minute) and begins participating in consensus. Check the `validators` list returned by `qau_qposStatus` on a synced RPC endpoint for your address with `"active": true`.
+Mainnet uses a deterministic 4-epoch activation queue for new validators (`ValidatorActivationDelay = 4`). After the staking transaction is included in a block and synced, the validator waits in the queue and becomes active at an epoch boundary once four epochs have elapsed (about 25 minutes at 12-second slots). Validators registered before epoch 26000 used the legacy immediate admission; from epoch 26000 onward the 4-epoch delay applies. Check the `validators` list returned by `qau_qposStatus` on a synced RPC endpoint for your address with `"active": true`.
 
 ### Q3: Why is the unbonding period 21 days?
 

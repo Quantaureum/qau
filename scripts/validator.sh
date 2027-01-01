@@ -32,7 +32,7 @@ NETWORK="${QAU_NETWORK:-mainnet}"
 RELEASE="${QAU_RELEASE:-validator-onboarding-2027-01-01}"
 BINARY_BASE_URL="${QAU_BINARY_BASE_URL:-https://github.com/Quantaureum/qau/releases/download/${RELEASE}}"
 # sha256 of the SHA256SUMS manifest of the pinned release bundle.
-SHA256SUMS_PIN="${QAU_SHA256SUMS_SHA256:-9c8e181ed71a8ef1b34690df49cc541eb7d34d32df11fe04f58913f60a2fab71}"
+SHA256SUMS_PIN="${QAU_SHA256SUMS_SHA256:-e83bdd71effa1790063598371cafcde7d52f16baffd1c4eb85f9916c5fe36859}"
 
 TESTNET_CHAIN_ID=1669
 MAINNET_CHAIN_ID=1668
@@ -442,7 +442,12 @@ install_binaries() {
     if [[ "$actual" != "$expected" ]]; then
       die "checksum mismatch for ${artifact}: got ${actual}, expected ${expected}"
     fi
-    install -m 0755 "$tmpbin" "$dest"
+    # Atomic rename over the destination: unlike writing the running executable
+    # in place (ETXTBSY), rename(2) safely replaces the path while qaud keeps
+    # running the old inode; write_unit_and_start restarts it on the new binary.
+    staged="${dest}.new.$$"
+    install -m 0755 "$tmpbin" "$staged"
+    mv -f "$staged" "$dest"
     ok "installed $bin (${RELEASE}, sha256 ${actual:0:16}...)"
   done
   rm -rf "$tmpdir"
@@ -608,7 +613,7 @@ wait_for_activation() {
     confirm_wait=$((confirm_wait + 6))
     if (( confirm_wait % 30 == 0 )); then log "waiting for the stake transaction to be included in a block (${confirm_wait}s)"; fi
   done
-  log "stake accepted on-chain (amount $(format_qau "$(printf '%s' "$stake_json" | json_field result amount)") QAU). Waiting for the staking transaction to be synced into the active validator set (up to ${ACTIVATION_TIMEOUT}s)..."
+  log "stake accepted on-chain (amount $(format_qau "$(printf '%s' "$stake_json" | json_field result amount)") QAU). Waiting for the 4-epoch activation queue to complete (up to ${ACTIVATION_TIMEOUT}s)..."
   local waited=0 status
   while [[ "$waited" -lt "$ACTIVATION_TIMEOUT" ]]; do
     status="$(rpc_call "$RPC_URL" qau_qposStatus '[]' | python3 -c '
@@ -632,10 +637,10 @@ print("pending")
     sleep 12
     waited=$((waited + 12))
     if (( waited % 60 == 0 )); then
-      log "validator activation pending (${waited}s elapsed; activation is applied when the block containing the stake transaction is synced)"
+      log "validator activation pending (${waited}s elapsed; new validators activate at an epoch boundary after a 4-epoch queue delay, about 25 minutes)"
     fi
   done
-  warn "validator is staked but not yet active after ${ACTIVATION_TIMEOUT}s; check qau_qposStatus on a synced RPC. Re-run later to confirm activation."
+  warn "validator is staked but not yet active after ${ACTIVATION_TIMEOUT}s; check qau_qposStatus on a synced RPC. The validator stays queued for activation; re-run later to confirm."
   return 1
 }
 
@@ -909,7 +914,7 @@ Onboarding log      : ${LOG_FILE}
 EOF
 
   if [[ "$qpos_status" != "active" ]]; then
-    warn "validator is not active yet — activation is applied when the block containing the stake transaction is synced. Re-run this script later to confirm."
+    warn "validator is not active yet — new validators activate at an epoch boundary after a 4-epoch queue delay (about 25 minutes). Re-run this script later to confirm."
   fi
   if [[ -n "$(command -v ufw 2>/dev/null || true)" ]] && ufw status 2>/dev/null | grep -qi "Status: active"; then
     log "ufw is active. If you want public P2P/health access, run:"

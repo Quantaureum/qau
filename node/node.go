@@ -6676,18 +6676,37 @@ func (n *Node) registerStakingValidatorFromRecord(rec stakingScanRecord) {
 		nodeLog.Info("🔐 Validator registered in ValidatorManager from chain sync: addr=%x, stake=%s, height=%d",
 			from[:8], stakeStr, rec.BlockHeight)
 	}
-	// Activate the ValidatorManager entry so it matches the QPOS consensus set,
-	// which already contains every staker replayed from the chain. This covers
-	// both first-time admission and a re-stake after a full unstake (the
-	// address remains known to ValidatorManager as inactive).
-	if info, giErr := n.validatorManager.GetValidator(from); giErr == nil && info != nil && !info.Active {
-		if saErr := n.validatorManager.ActivateStakingValidator(from); saErr != nil {
-			nodeLog.Warn("Failed to activate validator from chain sync: addr=%x, err=%v",
+	info, giErr := n.validatorManager.GetValidator(from)
+	if giErr != nil || info == nil || info.Active || info.ActivationPending {
+		return
+	}
+	// First-time admission or re-stake of an inactive validator. When the
+	// activation queue was enabled at this record's block epoch, schedule the
+	// 4-epoch delay instead of activating immediately. The due activation is
+	// applied after replay by syncQPOSValidatorsFromStaking (startup/rescan)
+	// or by the per-block sweep (live).
+	regEpoch, epochOK := n.stakingRecordBlockEpoch(rec.BlockHeight)
+	if epochOK && n.validatorQueueEnabledAt(regEpoch) {
+		activationEpoch := regEpoch + consensus.ValidatorActivationDelay
+		if saErr := n.validatorManager.ScheduleActivation(from, activationEpoch); saErr != nil {
+			nodeLog.Warn("Failed to schedule validator activation from chain sync: addr=%x, err=%v",
 				from[:8], saErr)
 		} else {
-			nodeLog.Info("✅ Validator activated in ValidatorManager from chain sync: addr=%x height=%d",
-				from[:8], rec.BlockHeight)
+			nodeLog.Info("⏳ Validator queued for activation from chain sync: addr=%x height=%d activationEpoch=%d",
+				from[:8], rec.BlockHeight, activationEpoch)
 		}
+		return
+	}
+	if !epochOK && n.validatorQueueActivationEpoch() > 0 {
+		nodeLog.Warn("Staking record block %d unavailable for epoch lookup; falling back to legacy immediate activation: addr=%x",
+			rec.BlockHeight, from[:8])
+	}
+	if saErr := n.validatorManager.ActivateStakingValidator(from); saErr != nil {
+		nodeLog.Warn("Failed to activate validator from chain sync: addr=%x, err=%v",
+			from[:8], saErr)
+	} else {
+		nodeLog.Info("✅ Validator activated in ValidatorManager from chain sync: addr=%x height=%d",
+			from[:8], rec.BlockHeight)
 	}
 }
 
@@ -6953,87 +6972,91 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 				nodeLog.Info("💰 New stake synced: from=%x, value=%s, totalStake=%s, totalChain=%s",
 					tx.From[:8], tx.Value.String(), totalStake.String(), n.stakingManager.GetTotalStaked().String())
 
-				// Also add to QPOS validator set so the node participates in consensus
-				if n.blockProducer != nil && n.blockProducer.QPOS() != nil {
-					if added := n.blockProducer.QPOS().AddStakingValidator(tx.From, totalStake); added {
-						nodeLog.Info("🟢 New validator added to QPOS set: addr=%x, stake=%s",
-							tx.From[:8], totalStake.String())
-					} else {
-						nodeLog.Info("🔄 Existing validator stake updated in QPOS: addr=%x, stake=%s",
-							tx.From[:8], totalStake.String())
-					}
-				}
-
-				// Register validator in ValidatorManager so blocks they produce are accepted
-				// by BlockValidator (which uses ValidatorLookup to check IsValidator/GetValidatorPublicKey).
-				// Registration only happens when the address is not yet known to the VM: a re-stake
-				// after a full unstake leaves the address in the set (as inactive), so re-registering
-				// would race with the deactivation. The QPOS key-attach below is deliberately NOT
-				// gated on this — see R77-KEY-ATTACH-FIX.
-				if n.validatorManager != nil && !n.validatorManager.IsValidator(tx.From) && len(tx.PublicKey) > 0 {
-					pubKey, pkErr := crypto.PublicKeyFromBytes(tx.PublicKey)
-					if pkErr != nil {
-						nodeLog.Error("Failed to parse validator public key from staking tx: addr=%x, err=%v",
-							tx.From[:8], pkErr)
-					} else {
-						// Use self-registration (caller == addr), same as genesis validators
-						commission := uint32(100) // 1% default, same as genesis validators
-						if vmErr := n.validatorManager.AddValidator(tx.From, tx.From, pubKey, totalStake, commission, blk.Header.Height); vmErr != nil {
-							nodeLog.Error("Failed to add validator to ValidatorManager: addr=%x, err=%v",
-								tx.From[:8], vmErr)
-						} else {
-							nodeLog.Info("🔐 New validator registered in ValidatorManager: addr=%x, stake=%s",
+				if n.validatorQueueEnabledAt(blk.Header.Epoch) && n.validatorManager != nil {
+					n.syncStakingValidatorQueued(tx, totalStake, blk.Header)
+				} else {
+					// Also add to QPOS validator set so the node participates in consensus
+					if n.blockProducer != nil && n.blockProducer.QPOS() != nil {
+						if added := n.blockProducer.QPOS().AddStakingValidator(tx.From, totalStake); added {
+							nodeLog.Info("🟢 New validator added to QPOS set: addr=%x, stake=%s",
 								tx.From[:8], totalStake.String())
-							// Activate the ValidatorManager entry to match the QPOS
-							// consensus set that AddStakingValidator just updated.
-							if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
-								nodeLog.Error("Failed to activate validator: addr=%x, err=%v",
-									tx.From[:8], saErr)
+						} else {
+							nodeLog.Info("🔄 Existing validator stake updated in QPOS: addr=%x, stake=%s",
+								tx.From[:8], totalStake.String())
+						}
+					}
+
+					// Register validator in ValidatorManager so blocks they produce are accepted
+					// by BlockValidator (which uses ValidatorLookup to check IsValidator/GetValidatorPublicKey).
+					// Registration only happens when the address is not yet known to the VM: a re-stake
+					// after a full unstake leaves the address in the set (as inactive), so re-registering
+					// would race with the deactivation. The QPOS key-attach below is deliberately NOT
+					// gated on this — see R77-KEY-ATTACH-FIX.
+					if n.validatorManager != nil && !n.validatorManager.IsValidator(tx.From) && len(tx.PublicKey) > 0 {
+						pubKey, pkErr := crypto.PublicKeyFromBytes(tx.PublicKey)
+						if pkErr != nil {
+							nodeLog.Error("Failed to parse validator public key from staking tx: addr=%x, err=%v",
+								tx.From[:8], pkErr)
+						} else {
+							// Use self-registration (caller == addr), same as genesis validators
+							commission := uint32(100) // 1% default, same as genesis validators
+							if vmErr := n.validatorManager.AddValidator(tx.From, tx.From, pubKey, totalStake, commission, blk.Header.Height); vmErr != nil {
+								nodeLog.Error("Failed to add validator to ValidatorManager: addr=%x, err=%v",
+									tx.From[:8], vmErr)
 							} else {
-								nodeLog.Info("✅ Validator activated: addr=%x", tx.From[:8])
+								nodeLog.Info("🔐 New validator registered in ValidatorManager: addr=%x, stake=%s",
+									tx.From[:8], totalStake.String())
+								// Activate the ValidatorManager entry to match the QPOS
+								// consensus set that AddStakingValidator just updated.
+								if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
+									nodeLog.Error("Failed to activate validator: addr=%x, err=%v",
+										tx.From[:8], saErr)
+								} else {
+									nodeLog.Info("✅ Validator activated: addr=%x", tx.From[:8])
+								}
 							}
 						}
 					}
-				}
 
-				// A re-stake after a full unstake reactivates a validator that
-				// ValidatorManager still knows as inactive. QPOS.AddStakingValidator
-				// above already re-admitted it to the consensus set, so mirror
-				// the activation here instead of leaving the two layers split.
-				if n.validatorManager != nil && n.validatorManager.IsValidator(tx.From) {
-					if info, giErr := n.validatorManager.GetValidator(tx.From); giErr == nil && info != nil && !info.Active {
-						if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
-							nodeLog.Warn("Failed to reactivate validator in ValidatorManager: addr=%x, err=%v",
-								tx.From[:8], saErr)
-						} else {
-							nodeLog.Info("✅ Validator reactivated in ValidatorManager: addr=%x", tx.From[:8])
+					// A re-stake after a full unstake reactivates a validator that
+					// ValidatorManager still knows as inactive. QPOS.AddStakingValidator
+					// above already re-admitted it to the consensus set, so mirror
+					// the activation here instead of leaving the two layers split.
+					if n.validatorManager != nil && n.validatorManager.IsValidator(tx.From) {
+						if info, giErr := n.validatorManager.GetValidator(tx.From); giErr == nil && info != nil && !info.Active {
+							if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
+								nodeLog.Warn("Failed to reactivate validator in ValidatorManager: addr=%x, err=%v",
+									tx.From[:8], saErr)
+							} else {
+								nodeLog.Info("✅ Validator reactivated in ValidatorManager: addr=%x", tx.From[:8])
+							}
 						}
 					}
-				}
 
-				// R77-KEY-ATTACH-FIX: mirror the on-chain identity key into the QPOS validator
-				// set UNCONDITIONALLY on every staking-tx application, whether the address is a
-				// fresh join or a re-add after a full unstake. The original code nested this call
-				// inside the !IsValidator registration guard above, so a validator that was
-				// already known to the VM (a validator's own node, or one that re-staked after a
-				// full unstake that only deactivated it, not removed it) got its re-added QPOS
-				// entry left keyless. A keyless active validator makes every subsequent DKG
-				// epoch-roster capture fail closed ("no usable Dilithium3 identity key"),
-				// permanently stalling committee growth from that epoch on. AttachValidatorPublicKey
-				// is idempotent and at-most-once (an existing key wins), so calling it on an
-				// already-bound entry is a safe no-op.
-				if len(tx.PublicKey) > 0 {
-					// Audit 2026-12-15: nil guard for SyncOnlyMode nodes,
-					// where blockProducer is nil (panic on every stake tx
-					// with a public key).
-					if qpos := n.qposForVK(); qpos != nil {
-						if qpos.AttachValidatorPublicKey(tx.From, tx.PublicKey) {
-							nodeLog.Info("🔏 Validator identity key attached to QPOS set: addr=%x", tx.From[:8])
+					// R77-KEY-ATTACH-FIX: mirror the on-chain identity key into the QPOS validator
+					// set UNCONDITIONALLY on every staking-tx application, whether the address is a
+					// fresh join or a re-add after a full unstake. The original code nested this call
+					// inside the !IsValidator registration guard above, so a validator that was
+					// already known to the VM (a validator's own node, or one that re-staked after a
+					// full unstake that only deactivated it, not removed it) got its re-added QPOS
+					// entry left keyless. A keyless active validator makes every subsequent DKG
+					// epoch-roster capture fail closed ("no usable Dilithium3 identity key"),
+					// permanently stalling committee growth from that epoch on. AttachValidatorPublicKey
+					// is idempotent and at-most-once (an existing key wins), so calling it on an
+					// already-bound entry is a safe no-op.
+					if len(tx.PublicKey) > 0 {
+						// Audit 2026-12-15: nil guard for SyncOnlyMode nodes,
+						// where blockProducer is nil (panic on every stake tx
+						// with a public key).
+						if qpos := n.qposForVK(); qpos != nil {
+							if qpos.AttachValidatorPublicKey(tx.From, tx.PublicKey) {
+								nodeLog.Info("🔏 Validator identity key attached to QPOS set: addr=%x", tx.From[:8])
+							}
 						}
+					} else if n.validatorManager != nil && !n.validatorManager.IsValidator(tx.From) {
+						nodeLog.Warn("Staking tx has no public key, cannot register validator in ValidatorManager: addr=%x",
+							tx.From[:8])
 					}
-				} else if n.validatorManager != nil && !n.validatorManager.IsValidator(tx.From) {
-					nodeLog.Warn("Staking tx has no public key, cannot register validator in ValidatorManager: addr=%x",
-						tx.From[:8])
 				}
 			}
 		}
@@ -7093,6 +7116,11 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 	// the R79 rescan so the deferred side effects are replayed once the state
 	// rebuild has persisted the receipts. The pending flag is cleared only by
 	// a COMPLETE rescan, so nothing is lost between now and then.
+	// VAL-H05 activation queue: validators whose 4-epoch delay has elapsed
+	// become active deterministically when this canonical block is applied on
+	// every node (producers via postCommit and followers via block import).
+	n.processPendingValidatorActivations(blk.Header.Epoch)
+
 	if receiptsPending {
 		n.stakingResyncPending.Store(true)
 	}
@@ -7299,6 +7327,9 @@ func (n *Node) syncValidatorSetAfterUnstake(addr types.Address) {
 			nodeLog.Info("🔻 Validator removed from QPOS set after dust/full unstake: addr=%x remaining=%s", addr[:8], remaining.String())
 		}
 		if n.validatorManager != nil && n.validatorManager.IsValidator(addr) {
+			if n.validatorManager.CancelPendingActivation(addr) {
+				nodeLog.Info("🔻 Queued validator activation canceled after dust/full unstake: addr=%x remaining=%s", addr[:8], remaining.String())
+			}
 			if err := n.validatorManager.SetActive(addr, addr, false); err != nil {
 				nodeLog.Warn("Failed to deactivate validator after dust/full unstake: addr=%x, err=%v", addr[:8], err)
 			} else {
@@ -7306,6 +7337,17 @@ func (n *Node) syncValidatorSetAfterUnstake(addr types.Address) {
 			}
 		}
 		return
+	}
+
+	// A queued validator is not yet in the QPOS consensus set. A partial
+	// unstake while it waits only reduces the staking ledger balance; the
+	// activation sweep reads that balance when the queue delay elapses.
+	if n.validatorManager != nil && n.validatorManager.IsValidator(addr) {
+		if info, giErr := n.validatorManager.GetValidator(addr); giErr == nil && info != nil && info.ActivationPending {
+			nodeLog.Info("⏳ Queued validator partial unstake recorded; QPOS update deferred until activation: addr=%x remaining=%s",
+				addr[:8], remaining.String())
+			return
+		}
 	}
 
 	if qpos != nil {
@@ -7341,21 +7383,75 @@ func (n *Node) syncQPOSValidatorsFromStaking() {
 	}
 
 	qpos := n.blockProducer.QPOS()
-	// R87-VSET-ORDER: sort by address before appending. GetActiveValidators()
-	// returns a map; iterating it directly made the insertion order of staked
-	// validators depend on Go map layout, which differs per process start. The
-	// ValidatorSet assigns consensus indices by insertion order and epoch
-	// rewards credit rewards[idx] to validators[idx], so two nodes restarting
-	// with different layouts would credit the same census indices to different
-	// addresses — permanent state-root divergence (same class as R87-M4).
-	for _, addr := range sortedStakerAddrs(validators) {
-		if minStake.Sign() > 0 && validators[addr].Cmp(minStake) < 0 {
-			nodeLog.Warn("Skipping below-minimum staking validator while hydrating QPOS: addr=%x stake=%s", addr[:8], validators[addr].String())
-			continue
+
+	// Apply queued activations that became due while the node was offline (or
+	// during a chain rescan) before hydrating QPOS, so the consensus set
+	// matches what a continuously running node holds at the same head.
+	if n.validatorQueueActivationEpoch() > 0 && n.blockStore != nil {
+		headEpoch := uint64(0)
+		if latest, hErr := n.blockStore.GetLatestHeight(); hErr == nil && latest > 0 {
+			if blk, bErr := n.blockStore.GetBlockByHeight(latest); bErr == nil && blk != nil && blk.Header != nil {
+				headEpoch = blk.Header.Epoch
+			}
 		}
-		qpos.AddStakingValidator(addr, validators[addr])
+		if activated := n.activateDueQueuedValidators(headEpoch); len(activated) > 0 {
+			nodeLog.Info("⏳ Applied %d queued validator activation(s) due at head epoch %d during QPOS hydration",
+				len(activated), headEpoch)
+		}
 	}
-	nodeLog.Info("🔄 Synced %d staking validators to QPOS consensus set", len(validators))
+
+	queueMode := n.validatorQueueActivationEpoch() > 0 && n.validatorManager != nil
+	if queueMode {
+		legacyStakers := make(map[types.Address]*big.Int)
+		queueAddrs := make([]types.Address, 0)
+		queueEpochs := make(map[types.Address]uint64)
+		for addr, stake := range validators {
+			if minStake.Sign() > 0 && stake.Cmp(minStake) < 0 {
+				nodeLog.Warn("Skipping below-minimum staking validator while hydrating QPOS: addr=%x stake=%s", addr[:8], stake.String())
+				continue
+			}
+			if info, giErr := n.validatorManager.GetValidator(addr); giErr == nil && info != nil {
+				if info.ActivationPending {
+					nodeLog.Info("⏳ Skipping queued-pending validator while hydrating QPOS: addr=%x activationEpoch=%d",
+						addr[:8], info.ActivationEpoch)
+					continue
+				}
+				if info.Active && info.ActivationEpoch > 0 {
+					queueAddrs = append(queueAddrs, addr)
+					queueEpochs[addr] = info.ActivationEpoch
+					continue
+				}
+			}
+			legacyStakers[addr] = stake
+		}
+		// Legacy/genesis validators first (address-sorted, existing rule), then
+		// queued validators in (ActivationEpoch, address) order — identical to
+		// the order live activation appended them to the QPOS ValidatorSet.
+		for _, addr := range sortedStakerAddrs(legacyStakers) {
+			qpos.AddStakingValidator(addr, legacyStakers[addr])
+		}
+		for _, addr := range sortedQueueActivatedAddrs(queueAddrs, queueEpochs) {
+			qpos.AddStakingValidator(addr, validators[addr])
+		}
+		nodeLog.Info("🔄 Synced %d staking validators to QPOS consensus set (%d legacy, %d queued-activated)",
+			len(legacyStakers)+len(queueAddrs), len(legacyStakers), len(queueAddrs))
+	} else {
+		// R87-VSET-ORDER: sort by address before appending. GetActiveValidators()
+		// returns a map; iterating it directly made the insertion order of staked
+		// validators depend on Go map layout, which differs per process start. The
+		// ValidatorSet assigns consensus indices by insertion order and epoch
+		// rewards credit rewards[idx] to validators[idx], so two nodes restarting
+		// with different layouts would credit the same census indices to different
+		// addresses — permanent state-root divergence (same class as R87-M4).
+		for _, addr := range sortedStakerAddrs(validators) {
+			if minStake.Sign() > 0 && validators[addr].Cmp(minStake) < 0 {
+				nodeLog.Warn("Skipping below-minimum staking validator while hydrating QPOS: addr=%x stake=%s", addr[:8], validators[addr].String())
+				continue
+			}
+			qpos.AddStakingValidator(addr, validators[addr])
+		}
+		nodeLog.Info("🔄 Synced %d staking validators to QPOS consensus set", len(validators))
+	}
 
 	// Also ensure all validators in Validator Manager are in QPOS (e.g., genesis validators
 	// that may not have gone through the staking sync path)
