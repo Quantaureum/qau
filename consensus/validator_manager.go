@@ -1233,7 +1233,7 @@ func (vm *ValidatorManager) CancelPendingActivation(addr types.Address) bool {
 	}
 	v.ActivationPending = false
 	v.ActivationEpoch = 0
-	validatorMgrLogger.Infof("validator queued activation cancelled: addr=%x", addr)
+	validatorMgrLogger.Infof("validator queued activation canceled: addr=%x", addr)
 	return true
 }
 

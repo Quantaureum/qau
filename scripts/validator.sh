@@ -32,7 +32,7 @@ NETWORK="${QAU_NETWORK:-mainnet}"
 RELEASE="${QAU_RELEASE:-validator-onboarding-2027-01-01}"
 BINARY_BASE_URL="${QAU_BINARY_BASE_URL:-https://github.com/Quantaureum/qau/releases/download/${RELEASE}}"
 # sha256 of the SHA256SUMS manifest of the pinned release bundle.
-SHA256SUMS_PIN="${QAU_SHA256SUMS_SHA256:-4d6c0ec1cc9adb4f0bebf01ce27c5fd861834e7d043f3cf3052f1ed9e8340ea2}"
+SHA256SUMS_PIN="${QAU_SHA256SUMS_SHA256:-e83bdd71effa1790063598371cafcde7d52f16baffd1c4eb85f9916c5fe36859}"
 
 TESTNET_CHAIN_ID=1669
 MAINNET_CHAIN_ID=1668

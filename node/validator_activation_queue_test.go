@@ -156,7 +156,7 @@ func TestQueuedValidatorActivation_CancelOnFullUnstake(t *testing.T) {
 	}
 	n.syncStakingFromBlock(queueTestBlock(3, 14))
 	if qpos.GetValidatorSet().GetValidator(from) != nil {
-		t.Fatal("cancelled validator entered QPOS at its old activation epoch")
+		t.Fatal("canceled validator entered QPOS at its old activation epoch")
 	}
 }
 

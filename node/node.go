@@ -7328,7 +7328,7 @@ func (n *Node) syncValidatorSetAfterUnstake(addr types.Address) {
 		}
 		if n.validatorManager != nil && n.validatorManager.IsValidator(addr) {
 			if n.validatorManager.CancelPendingActivation(addr) {
-				nodeLog.Info("🔻 Queued validator activation cancelled after dust/full unstake: addr=%x remaining=%s", addr[:8], remaining.String())
+				nodeLog.Info("🔻 Queued validator activation canceled after dust/full unstake: addr=%x remaining=%s", addr[:8], remaining.String())
 			}
 			if err := n.validatorManager.SetActive(addr, addr, false); err != nil {
 				nodeLog.Warn("Failed to deactivate validator after dust/full unstake: addr=%x, err=%v", addr[:8], err)

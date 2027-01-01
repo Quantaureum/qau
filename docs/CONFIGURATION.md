@@ -226,7 +226,7 @@ or source files.
 `validatorQueueActivationEpoch` (optional) overrides the first epoch at which
 new stake-transaction validator admissions use the deterministic 4-epoch
 activation queue (`ValidatorActivationDelay = 4`). On mainnet the compiled-in
-default is epoch 25920; leave the field unset (or identical on every node) so
+default is epoch 26000; leave the field unset (or identical on every node) so
 all nodes apply the same activation schedule. Networks other than mainnet
 default to 0 (legacy immediate admission) unless this field is set.
 

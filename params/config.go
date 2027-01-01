@@ -22,7 +22,7 @@ const (
 // mainnet operators (including external validators) agree without extra
 // configuration; Config.ValidatorQueueActivationEpoch can override it for
 // testing or local networks.
-const MainnetValidatorQueueActivationEpoch uint64 = 25920
+const MainnetValidatorQueueActivationEpoch uint64 = 26000
 
 // Network IDs (same as Chain IDs for Quantaureum)
 const (

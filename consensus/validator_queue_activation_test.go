@@ -171,10 +171,10 @@ func TestCancelPendingActivation(t *testing.T) {
 		t.Fatalf("cancel did not clear pending state: %+v", info)
 	}
 	if due := vm.ListPendingActivations(100); len(due) != 0 {
-		t.Fatalf("cancelled validator still listed: %v", due)
+		t.Fatalf("canceled validator still listed: %v", due)
 	}
 	if err := vm.ActivateScheduledValidator(addr, 100, nil); err == nil {
-		t.Fatal("cancelled validator must not activate without a new schedule")
+		t.Fatal("canceled validator must not activate without a new schedule")
 	}
 }
 
