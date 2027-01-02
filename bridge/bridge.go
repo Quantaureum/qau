@@ -4452,6 +4452,9 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 							})
 						}
 					}
+					if vn := q.validatorNetwork; vn != nil {
+						vn.GetSignatureAggregator().ClearMessage(msg.ID)
+					}
 				}
 				// R43-BRIDGE-MSG-01 FIX (2026-08-03): this goroutine
 				// reached a terminal transition (EXECUTED on the success
