@@ -236,7 +236,7 @@ type Config struct {
 	// activation epoch and forks the chain. See consensus_hardening.go.
 	ConsensusHardeningActivationEpoch uint64 `json:"consensusHardeningActivationEpoch,omitempty"`
 	// SlashingEvidenceV2ActivationEpoch is the first epoch at which slashing
-	// evidence verification honours rotated session keys and cross-slot
+	// evidence verification honors rotated session keys and cross-slot
 	// attestation conflicts. Zero uses the compiled-in mainnet default;
 	// non-mainnet networks default to legacy verification.
 	SlashingEvidenceV2ActivationEpoch uint64 `json:"slashingEvidenceV2ActivationEpoch,omitempty"`

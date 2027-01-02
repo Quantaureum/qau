@@ -1009,7 +1009,7 @@ func voteSigningEpoch(v *Vote) uint64 {
 
 // resolveVotePublicKey returns the effective signing public key for a vote.
 // Before the v2 activation epoch it verifies against the base identity key
-// exactly as the legacy rules require; from the activation epoch it honours
+// exactly as the legacy rules require; from the activation epoch it honors
 // on-chain session-key rotation and revocation.
 func (sm *SlashingManager) resolveVotePublicKey(v *Vote) (*crypto.PublicKey, error) {
 	if v == nil {

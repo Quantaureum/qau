@@ -219,7 +219,7 @@ func sortedQueueActivatedAddrs(addrs []types.Address, epochs map[types.Address]u
 // happens BEFORE QPOS admission: an invalid public key or failed AddValidator/
 // activation must not leave a validator in the consensus set without a
 // matching ValidatorManager entry. Existing validators get their VM stake
-// synchronised with the chain ledger on top-ups and re-stakes.
+// synchronized with the chain ledger on top-ups and re-stakes.
 func (n *Node) syncStakingValidatorLegacy(tx *encoding.Transaction, totalStake *big.Int, header *encoding.BlockHeader) {
 	if tx == nil || header == nil {
 		return

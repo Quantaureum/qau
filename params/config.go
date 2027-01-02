@@ -25,7 +25,7 @@ const (
 const MainnetValidatorQueueActivationEpoch uint64 = 26000
 
 // MainnetSlashingEvidenceV2ActivationEpoch is the first mainnet epoch at
-// which slashing evidence verification honours rotated session keys and
+// which slashing evidence verification honors rotated session keys and
 // cross-slot attestation conflicts. Compiled into every node so mainnet
 // operators agree without extra configuration; Config can override it for
 // local networks.
