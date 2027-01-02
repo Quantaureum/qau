@@ -230,12 +230,10 @@ func TestDecode_ByteArray(t *testing.T) {
 }
 
 func TestDecode_ByteArray_Byte(t *testing.T) {
+	// Exact-length decoding: a single RLP byte cannot fill a [4]byte array.
 	var result [4]byte
-	if err := DecodeBytes([]byte{0x01}, &result); err != nil {
-		t.Fatalf("failed: %v", err)
-	}
-	if result != [4]byte{1, 0, 0, 0} {
-		t.Errorf("got %v", result)
+	if err := DecodeBytes([]byte{0x01}, &result); err == nil {
+		t.Fatalf("expected error for short byte encoding into [4]byte, got %v", result)
 	}
 }
 

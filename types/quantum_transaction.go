@@ -524,8 +524,8 @@ func (tx *QuantumTransaction) Verify() bool {
 	// --- Field-level checks (constant-time) ---
 
 	// ChainID == 0 is invalid. ConstantTimeEq returns 1 if equal.
-	chainIDZero := subtle.ConstantTimeEq(int32(tx.ChainID), 0) // 1 if zero
-	valid &= chainIDZero ^ 1                                   // flip: 1 if non-zero (valid)
+	chainIDZero := subtle.ConstantTimeEq(int32(tx.ChainID>>32), 0) & subtle.ConstantTimeEq(int32(tx.ChainID), 0) // 1 if zero
+	valid &= chainIDZero ^ 1                                                                                     // flip: 1 if non-zero (valid)
 
 	// Signature size check (constant-time length comparison).
 	sigSizeOK := subtle.ConstantTimeEq(int32(len(tx.Signature)), int32(QuantumSignatureSize))
@@ -567,10 +567,22 @@ func (tx *QuantumTransaction) Verify() bool {
 	}
 	negGasPrice := subtle.ConstantTimeEq(int32(gasPriceForCheck.Sign()), -1)
 	valid &= negGasPrice ^ 1
-	// GasLimit > MaxGasLimit — constant-time comparison.
-	// ConstantTimeLessOrEq takes int args and returns 1 if a <= b.
-	gasLimitOK := subtle.ConstantTimeLessOrEq(int(tx.GasLimit), int(MaxGasLimit))
-	valid &= gasLimitOK
+	// GasLimit > MaxGasLimit. Compare unsigned values directly: converting to
+	// int can wrap for values above MaxInt and bypass the cap.
+	if tx.GasLimit > MaxGasLimit {
+		valid = 0
+	}
+	// Reject public keys with an all-zero t1 component (rho-only keys). With
+	// t1=0 the verification equation degenerates even when rho is non-zero.
+	if len(tx.PublicKey) == QuantumPublicKeySize {
+		var t1OR byte
+		for _, b := range tx.PublicKey[32:] {
+			t1OR |= b
+		}
+		if t1OR == 0 {
+			valid = 0
+		}
+	}
 
 	// --- Address check (constant-time) ---
 	// Compute expected sender from public key, then constant-time compare.

@@ -272,8 +272,8 @@ func DefaultStakingConfig() *StakingConfig {
 	return &StakingConfig{
 		// Minimum stake: 32 QAU
 		MinStakeAmount: new(big.Int).Mul(big.NewInt(32), big.NewInt(1e18)),
-		// Maximum stake: 20,000,000 QAU (20 million)
-		MaxStakeAmount: new(big.Int).Mul(big.NewInt(20000000), big.NewInt(1e18)),
+		// Maximum stake: 6,600,000 QAU (33% of 20M supply; matches consensus.ValidatorManager.MaxStakeAmount)
+		MaxStakeAmount: new(big.Int).Mul(big.NewInt(6600000), big.NewInt(1e18)),
 		// audit-fix R10-L2: use 12-second slots consistent with consensus layer.
 		// Previously 3s blocks (604,800 = 21 days at 3s, but only 5.25 days at 12s).
 		// 21 days at 12s = 21 * 24 * 60 * 60 / 12 = 151,200 blocks.

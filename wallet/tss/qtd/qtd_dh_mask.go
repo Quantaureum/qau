@@ -290,11 +290,15 @@ func VerifyMasksCancel(masks []PolyVec) bool {
 func GenerateSessionID(message []byte, participants []int) []byte {
 	h := sha256.New()
 	h.Write([]byte("qtd-session-id-v1"))
+	var lbuf [8]byte
+	binary.BigEndian.PutUint64(lbuf[:], uint64(len(message)))
+	h.Write(lbuf[:])
 	h.Write(message)
-	var buf [8]byte
+	binary.BigEndian.PutUint64(lbuf[:], uint64(len(participants)))
+	h.Write(lbuf[:])
 	for _, pid := range participants {
-		binary.BigEndian.PutUint64(buf[:], uint64(pid))
-		h.Write(buf[:])
+		binary.BigEndian.PutUint64(lbuf[:], uint64(pid))
+		h.Write(lbuf[:])
 	}
 	return h.Sum(nil)
 }

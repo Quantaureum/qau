@@ -342,12 +342,14 @@ func (mr *MinistryRevenue) ExecuteSlashing(caller types.Address, validatorIndex 
 					return nil, fmt.Errorf("offense (%x, %d, height %d) already slashed — refusing double punishment (GOV B-1)", addr[:8], reason, offenseHeight)
 				}
 
-				slashPercent := big.NewInt(int64(penaltyBasisPoints / 100))
-				if slashPercent.Cmp(big.NewInt(100)) > 0 {
-					slashPercent.Set(big.NewInt(100))
-				}
-				if slashPercent.Cmp(big.NewInt(0)) > 0 {
-					_, err := vm.SlashStake(mr.qpos.slashingManager.systemCaller, addr, slashPercent)
+				if penaltyBasisPoints > 0 {
+					// Use the basis-point entry point so sub-percent penalties
+					// (e.g. 10 bps downtime) are not truncated to zero.
+					slashBP := big.NewInt(int64(penaltyBasisPoints))
+					if slashBP.Cmp(big.NewInt(10000)) > 0 {
+						slashBP.Set(big.NewInt(10000))
+					}
+					_, err := vm.SlashStakeBasisPoints(mr.qpos.slashingManager.systemCaller, addr, slashBP)
 					if err != nil {
 						mr.errors++
 						return nil, fmt.Errorf("execute slashing failed: validator manager slash stake: %w", err)

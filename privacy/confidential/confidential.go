@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -513,22 +514,32 @@ func (cm *ConfidentialManager) VerifyBalanceProof(proof *qzkp.SchnorrProof, inpu
 	return cm.protocol.VerifyKnowledgeOfPreimage(proof, publicHash)
 }
 
+func appendLenPrefixed(dst, b []byte) []byte {
+	var lb [4]byte
+	binary.BigEndian.PutUint32(lb[:], uint32(len(b)))
+	dst = append(dst, lb[:]...)
+	return append(dst, b...)
+}
+
 func computeConfidentialTxHash(inputs, outputs []*ConfidentialAmount, fee *big.Int, feeCommitment []byte) types.Hash {
 	txHashData := make([]byte, 0)
+	txHashData = appendLenPrefixed(txHashData, []byte{byte(len(inputs) >> 24), byte(len(inputs) >> 16), byte(len(inputs) >> 8), byte(len(inputs))})
 	for _, inp := range inputs {
 		if inp != nil {
-			txHashData = append(txHashData, inp.Commitment...)
+			txHashData = appendLenPrefixed(txHashData, inp.Commitment)
 		}
 	}
 	for _, out := range outputs {
 		if out != nil {
-			txHashData = append(txHashData, out.Commitment...)
+			txHashData = appendLenPrefixed(txHashData, out.Commitment)
 		}
 	}
 	if fee != nil {
-		txHashData = append(txHashData, fee.Bytes()...)
+		txHashData = appendLenPrefixed(txHashData, fee.Bytes())
+	} else {
+		txHashData = appendLenPrefixed(txHashData, nil)
 	}
-	txHashData = append(txHashData, feeCommitment...)
+	txHashData = appendLenPrefixed(txHashData, feeCommitment)
 	return sha256.Sum256(txHashData)
 }
 
@@ -928,8 +939,11 @@ func (cm *ConfidentialManager) GenerateNullifierProof(txHash types.Hash, commitm
 	}
 
 	domainSep := []byte(DomainNullifierV1)
-	witness := make([]byte, 0, len(domainSep)+len(txHash[:])+len(commitment)+len(ephemeralPubKey))
+	witness := make([]byte, 0, len(domainSep)+len(previousNullifier)+len(txHash[:])+len(commitment)+len(ephemeralPubKey))
 	witness = append(witness, domainSep...)
+	if previousNullifier != (types.Hash{}) {
+		witness = append(witness, previousNullifier[:]...)
+	}
 	witness = append(witness, txHash[:]...)
 	witness = append(witness, commitment...)
 	witness = append(witness, ephemeralPubKey...)
@@ -1011,8 +1025,11 @@ func (cm *ConfidentialManager) VerifyNullifierProof(proof *NullifierProof) error
 	// 2. Recompute the canonical MiMC public hash from the witness that the
 	//    prover should have used. This MUST match the hash embedded in the
 	//    SchnorrProof — otherwise the proof was generated over different inputs.
-	witness := make([]byte, 0, len(proof.DomainSeparator)+len(proof.TxHash[:])+len(proof.Commitment)+len(proof.EphemeralPubKey))
+	witness := make([]byte, 0, len(proof.DomainSeparator)+len(proof.PreviousNullifier)+len(proof.TxHash[:])+len(proof.Commitment)+len(proof.EphemeralPubKey))
 	witness = append(witness, proof.DomainSeparator...)
+	if proof.PreviousNullifier != (types.Hash{}) {
+		witness = append(witness, proof.PreviousNullifier[:]...)
+	}
 	witness = append(witness, proof.TxHash[:]...)
 	witness = append(witness, proof.Commitment...)
 	witness = append(witness, proof.EphemeralPubKey...)

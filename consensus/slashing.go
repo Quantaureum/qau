@@ -1554,7 +1554,9 @@ func (sm *SlashingManager) calculateWhistleblowerRewardLocked(evidence *Slashing
 	if sm.whistleblowerRewardEpochAccumulator == nil {
 		sm.whistleblowerRewardEpochAccumulator = big.NewInt(0)
 	}
-	cap := new(big.Int).SetUint64(MaxWhistleblowerRewardPerEpoch)
+	// Rewards and the accumulator are denominated in wei (1 QAU = 1e18 wei),
+	// so the per-epoch cap must be converted from QAU to wei as well.
+	cap := new(big.Int).Mul(big.NewInt(int64(MaxWhistleblowerRewardPerEpoch)), big.NewInt(1e18))
 	residual := new(big.Int).Sub(cap, sm.whistleblowerRewardEpochAccumulator)
 	if residual.Sign() <= 0 {
 		// Cap already saturated this epoch.

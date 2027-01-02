@@ -622,13 +622,20 @@ func (q *QPOS) ComputeAndRotateSyncCommittee(epoch uint64) {
 	}
 
 	period := epoch / SyncCommitteePeriod
+	q.mu.RLock()
 	currentCommittee := q.syncCommitteeManager.GetCurrentCommittee()
 	if currentCommittee != nil && currentCommittee.Period >= period {
+		q.mu.RUnlock()
 		return
 	}
+	var validators []*Validator
+	if q.validators != nil {
+		validators = append(validators, q.validators.Validators()...)
+	}
+	randaoMix := q.randaoMix
+	q.mu.RUnlock()
 
-	validators := q.validators.Validators()
-	nextCommittee := q.syncCommitteeManager.ComputeSyncCommittee(period, validators, q.randaoMix)
+	nextCommittee := q.syncCommitteeManager.ComputeSyncCommittee(period, validators, randaoMix)
 	if nextCommittee != nil {
 		q.syncCommitteeManager.RotateCommittee(nextCommittee)
 	}

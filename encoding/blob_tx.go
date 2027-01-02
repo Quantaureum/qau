@@ -4,6 +4,7 @@ package encoding
 import (
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"math/big"
 
 	"crypto/subtle"
@@ -188,10 +189,14 @@ func VerifyBlobKZGProof(blob Blob, commitment KZGCommitment, proof KZGProof) boo
 
 func CalcExcessBlobGas(parentExcessBlobGas, parentBlobGasUsed uint64) uint64 {
 	targetGas := uint64(TargetBlobsPerBlock) * BlobGasPerBlob
-	if parentExcessBlobGas+parentBlobGasUsed < targetGas {
+	if parentExcessBlobGas > math.MaxUint64-parentBlobGasUsed {
+		return math.MaxUint64 - targetGas
+	}
+	sum := parentExcessBlobGas + parentBlobGasUsed
+	if sum < targetGas {
 		return 0
 	}
-	return parentExcessBlobGas + parentBlobGasUsed - targetGas
+	return sum - targetGas
 }
 
 func CalcBlobFee(excessBlobGas uint64) *big.Int {

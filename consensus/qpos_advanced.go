@@ -317,10 +317,14 @@ func (vq *ValidatorQueue) ProcessEpoch(epoch uint64) (activated int, exited int,
 
 	for _, v := range vq.exitQueue {
 		if v.ExitEpoch <= epoch && exited < MaxValidatorsPerEpoch {
+			exited++
 			if v.WithdrawableEpoch <= epoch {
 				v.Status = ValidatorStatusWithdrawable
+			} else {
+				// Keep the entry until its withdrawable epoch so its lifecycle
+				// status advances from exiting to withdrawable when due.
+				newExitQueue = append(newExitQueue, v)
 			}
-			exited++
 		} else {
 			newExitQueue = append(newExitQueue, v)
 		}
@@ -414,6 +418,10 @@ type SyncCommitteeManager struct {
 	signatures map[uint64][]byte
 
 	memberSignatures map[uint64]map[int][]byte
+	// memberDigests binds all signatures queued for a slot to one signed
+	// header/message digest so an aggregator can never mix signatures over
+	// different block roots for the same slot.
+	memberDigests map[uint64]types.Hash
 
 	maxSignatureSlots int
 
@@ -442,6 +450,7 @@ func NewSyncCommitteeManager(verifier ...SyncSigVerifier) *SyncCommitteeManager 
 	scm := &SyncCommitteeManager{
 		signatures:        make(map[uint64][]byte),
 		memberSignatures:  make(map[uint64]map[int][]byte),
+		memberDigests:     make(map[uint64]types.Hash),
 		maxSignatureSlots: 1024,
 		pruneInterval:     64, // CONS-R17-L03: default amortization window
 	}
@@ -587,6 +596,7 @@ func (scm *SyncCommitteeManager) RotateCommittee(nextCommittee *SyncCommittee) {
 		for slot := range scm.memberSignatures {
 			if slot < cutoff {
 				delete(scm.memberSignatures, slot)
+				delete(scm.memberDigests, slot)
 			}
 		}
 	}
@@ -618,6 +628,7 @@ func (scm *SyncCommitteeManager) pruneSignaturesLocked() {
 		toDelete := len(slots) - scm.maxSignatureSlots
 		for i := 0; i < toDelete; i++ {
 			delete(scm.memberSignatures, slots[i])
+			delete(scm.memberDigests, slots[i])
 		}
 	}
 	// Prune signatures down to maxSignatureSlots (keep newest N).
@@ -733,9 +744,16 @@ func (scm *SyncCommitteeManager) SubmitSyncCommitteeSignature(slot uint64, heigh
 		return
 	}
 
+	digest := types.Hash(sha3.Sum256(msg))
+	if existing, ok := scm.memberDigests[slot]; ok && existing != digest {
+		logging.Global().Warn("SyncCommitteeManager: dropping sync committee signature: conflicting message digest for slot",
+			map[string]any{"slot": slot, "committeeIndex": committeeIndex, "category": "SECURITY"})
+		return
+	}
 	if scm.memberSignatures[slot] == nil {
 		scm.memberSignatures[slot] = make(map[int][]byte)
 	}
+	scm.memberDigests[slot] = digest
 	scm.memberSignatures[slot][committeeIndex] = signature
 
 	// R30-IMPLEMENT (2026-07-27): CONS-R15-L03 FIX — amortized per-submission
@@ -765,6 +783,9 @@ func (scm *SyncCommitteeManager) BuildSyncCommitteeAggregation(slot uint64) (agg
 
 	memberSigs := scm.memberSignatures[slot]
 	if len(memberSigs) == 0 {
+		return nil, nil
+	}
+	if _, ok := scm.memberDigests[slot]; !ok {
 		return nil, nil
 	}
 

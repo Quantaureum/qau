@@ -347,7 +347,6 @@ func (ds *DistributedSigner) SubmitRound1W(sessionID [32]byte, participantID int
 	if !isParticipantInList(participantID, session.ParticipantIDs) {
 		return fmt.Errorf("participant %d is not part of this session", participantID)
 	}
-
 	// Audit run-2: bind the broadcast W_i to the already-stored round-1
 	// commitment (or the commitment will verify against it when it arrives).
 	if c, ok := session.round1Commitments[participantID]; ok && !round1CommitmentMatches(c, wBytes) {
@@ -627,13 +626,16 @@ func (ds *DistributedSigner) AttachZ0Contribution(sessionID [32]byte, participan
 		return nil
 	}
 
-	// AUDIT (2026) TSS-FIX: Attach the combined z0 contribution
-	// instead of separate cs2Share/ct0Share. Z0Share cannot be decomposed
-	// by the aggregator, preventing full-key-recovery.
-	reveal.Z0Share = z0Share
-	// R2-HIGH-07: Attach ZShare from the private encrypted channel.
+	// Reject conflicting re-attachment and never share caller buffers.
+	if len(reveal.Z0Share) > 0 && !bytes.Equal(reveal.Z0Share, z0Share) {
+		return fmt.Errorf("conflicting z0 contribution")
+	}
+	if len(zShare) > 0 && len(reveal.ZShare) > 0 && !bytes.Equal(reveal.ZShare, zShare) {
+		return fmt.Errorf("conflicting z contribution")
+	}
+	reveal.Z0Share = bytes.Clone(z0Share)
 	if len(zShare) > 0 {
-		reveal.ZShare = zShare
+		reveal.ZShare = bytes.Clone(zShare)
 	}
 
 	return nil

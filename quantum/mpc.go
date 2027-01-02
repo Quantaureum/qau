@@ -345,11 +345,14 @@ func buildShareSignatureMessage(sessionID string, party types.Address, share []b
 	// Domain separator: prevents this signature from being valid in any other
 	// protocol context (e.g., transaction signing, governance votes, etc.).
 	const domainSep = "QUANTAUREUM_MPC_SHARE_SIG_V1"
-	msg := make([]byte, 0, len(domainSep)+len(sessionID)+len(party)+len(share)+len(commitment))
+	msg := make([]byte, 0, len(domainSep)+4+len(sessionID)+len(party)+4+len(share)+4+len(commitment))
 	msg = append(msg, []byte(domainSep)...)
+	msg = binary.BigEndian.AppendUint32(msg, uint32(len(sessionID)))
 	msg = append(msg, []byte(sessionID)...)
 	msg = append(msg, party.Bytes()...)
+	msg = binary.BigEndian.AppendUint32(msg, uint32(len(share)))
 	msg = append(msg, share...)
+	msg = binary.BigEndian.AppendUint32(msg, uint32(len(commitment)))
 	msg = append(msg, commitment...)
 	return msg
 }

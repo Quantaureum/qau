@@ -779,8 +779,8 @@ func (s *Stream) decodeByteArray(val reflect.Value) error {
 
 	switch kind {
 	case Byte:
-		if arrayLen == 0 {
-			return fmt.Errorf("rlp: cannot decode byte into zero-length array")
+		if arrayLen != 1 {
+			return fmt.Errorf("rlp: cannot decode single byte into array length %d", arrayLen)
 		}
 		s.kind = -1 // rearm Kind
 		val.Index(0).SetUint(uint64(s.byteval))
@@ -792,9 +792,13 @@ func (s *Stream) decodeByteArray(val reflect.Value) error {
 
 	case String:
 		// Safe: arrayLen is from reflect, always fits in uint64
-		if uint64(arrayLen) < size { //nolint:gosec,G115
-			return fmt.Errorf("rlp: input string too long for array")
+		if uint64(arrayLen) != size { //nolint:gosec,G115
+			return fmt.Errorf("rlp: string length %d does not match array length %d", size, arrayLen)
 		}
+		if s.totalDecoded+size > maxTotalDecodeMemory {
+			return fmt.Errorf("rlp: total decoded memory %d exceeds budget %d", s.totalDecoded+size, maxTotalDecodeMemory)
+		}
+		s.totalDecoded += size
 		b := make([]byte, size)
 		if err := s.readFull(b); err != nil {
 			return err

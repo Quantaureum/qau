@@ -400,6 +400,9 @@ func (c *DASClient) CleanupOldSessions(currentSlot uint64) {
 func (c *DASClient) GetConfidenceWithDecay(slot uint64, baseConfidence float64, currentSlot uint64) float64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if currentSlot <= slot {
+		return c.retention.DecayConfidence(baseConfidence, 0)
+	}
 	slotAge := currentSlot - slot
 	return c.retention.DecayConfidence(baseConfidence, slotAge)
 }
