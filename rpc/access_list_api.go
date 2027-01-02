@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
@@ -41,6 +42,18 @@ type AccessListResult struct {
 }
 
 func (api *AccessListAPI) CreateAccessList(args TraceCallArgs, blockNum string) (*AccessListResult, error) {
+	return api.CreateAccessListWithContext(context.Background(), args, blockNum)
+}
+
+// CreateAccessListWithContext is CreateAccessList bounded by ctx and with
+// explicit caps on the traced access list size.
+func (api *AccessListAPI) CreateAccessListWithContext(requestCtx context.Context, args TraceCallArgs, blockNum string) (*AccessListResult, error) {
+	if blockNum != "" && blockNum != "latest" && blockNum != "pending" {
+		return nil, fmt.Errorf("eth_createAccessList only supports latest/pending state, got %q", blockNum)
+	}
+	if requestCtx == nil {
+		requestCtx = context.Background()
+	}
 	// P3-NODE-05 FIX (R30, 2026-07-27): callArgsToMessage now returns
 	// an error on gas parse failure — surface it to the caller.
 	msg, err := callArgsToMessage(args)
@@ -66,7 +79,19 @@ func (api *AccessListAPI) CreateAccessList(args TraceCallArgs, blockNum string) 
 	accessTracer := newAccessListTracer()
 
 	interpreter := qvm.NewInterpreter()
+	abortCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	execCtx, cancel := context.WithTimeout(requestCtx, 5*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-execCtx.Done():
+			close(abortCh)
+		case <-doneCh:
+		}
+	}()
 	ctx := &qvm.ExecutionContext{
+		AbortCh:     abortCh,
 		Origin:      qvm.Address(msg.From),
 		GasPrice:    big.NewInt(0),
 		Caller:      qvm.Address(msg.From),
@@ -94,6 +119,13 @@ func (api *AccessListAPI) CreateAccessList(args TraceCallArgs, blockNum string) 
 	accessTracer.CaptureStart(env, qvm.Address(msg.From), qvm.Address(msg.To), msg.Data, msg.Gas, msg.Value)
 
 	result := interpreter.Execute(ctx, stateDB)
+	close(doneCh)
+	if execCtx.Err() != nil {
+		return nil, fmt.Errorf("eth_createAccessList timed out or cancelled: %w", execCtx.Err())
+	}
+	if accessTracer.overflow {
+		return nil, fmt.Errorf("eth_createAccessList access list exceeds limits")
+	}
 
 	accessList := accessTracer.buildAccessList()
 
@@ -145,12 +177,19 @@ func (api *AccessListAPI) RegisterHandlers(server *Server) {
 				return nil, fmt.Errorf("invalid block number: %w", err)
 			}
 		}
-		return api.CreateAccessList(callArgs, blockNum)
+		return api.CreateAccessListWithContext(ctx, callArgs, blockNum)
 	})
 }
 
+const (
+	maxAccessListAddresses = 10000
+	maxAccessListSlots     = 100000
+)
+
 type accessListTracer struct {
 	accessedAddresses map[string]map[string]struct{}
+	slotCount         int
+	overflow          bool
 }
 
 func newAccessListTracer() *accessListTracer {
@@ -182,6 +221,10 @@ func (t *accessListTracer) GetResult() (any, error) {
 func (t *accessListTracer) recordAddress(addr qvm.Address) {
 	addrHex := "0x" + hex.EncodeToString(addr[:])
 	if _, ok := t.accessedAddresses[addrHex]; !ok {
+		if len(t.accessedAddresses) >= maxAccessListAddresses {
+			t.overflow = true
+			return
+		}
 		t.accessedAddresses[addrHex] = make(map[string]struct{})
 	}
 }
@@ -190,9 +233,21 @@ func (t *accessListTracer) recordStorage(addr qvm.Address, slot qvm.Hash) {
 	addrHex := "0x" + hex.EncodeToString(addr[:])
 	slotHex := "0x" + hex.EncodeToString(slot[:])
 	if _, ok := t.accessedAddresses[addrHex]; !ok {
+		if len(t.accessedAddresses) >= maxAccessListAddresses {
+			t.overflow = true
+			return
+		}
 		t.accessedAddresses[addrHex] = make(map[string]struct{})
 	}
+	if _, exists := t.accessedAddresses[addrHex][slotHex]; exists {
+		return
+	}
+	if t.slotCount >= maxAccessListSlots {
+		t.overflow = true
+		return
+	}
 	t.accessedAddresses[addrHex][slotHex] = struct{}{}
+	t.slotCount++
 }
 
 func (t *accessListTracer) buildAccessList() []AccessListEntry {

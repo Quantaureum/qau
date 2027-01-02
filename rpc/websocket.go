@@ -1509,6 +1509,15 @@ func (ws *WebSocketServer) handleMessage(conn *WSConn, msg []byte) {
 	if len(msg) == 0 {
 		return
 	}
+	// R2-B-NEW-04: bound JSON decoding work before per-method auth/rate
+	// limiting runs. Frame rate limiting already happened in the read loop;
+	// oversized single frames are rejected without a 10 MiB allocation-heavy
+	// unmarshal.
+	const maxWSMessagePreAuthBytes = 1 << 20
+	if len(msg) > maxWSMessagePreAuthBytes {
+		ws.sendError(conn, nil, NewError(ErrCodeInvalidRequest, "websocket message exceeds pre-authorization size limit"))
+		return
+	}
 
 	// Try batch
 	if wsBatchExceedsLimit(msg) {

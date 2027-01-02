@@ -278,7 +278,6 @@ func forwardedForEntries(h http.Header) []string {
 func (api *BridgeAPI) clientIP(r *http.Request) string {
 	xff := r.Header.Get("X-Forwarded-For")
 	api.mu.RLock()
-	trustProxy := api.TrustProxy
 	proxies := append([]string(nil), api.TrustedProxies...)
 	api.mu.RUnlock()
 
@@ -289,17 +288,9 @@ func (api *BridgeAPI) clientIP(r *http.Request) string {
 		remoteAddr = stripPort(remoteAddr)
 	}
 
-	// Direct exposure (no allowlist, TrustProxy off): ignore forwarding
-	// headers. With an allowlist, only a listed direct peer may forward.
-	// Legacy TrustProxy=true without allowlist is retained for compatibility
-	// but still parses the chain right-to-left.
-	if len(proxies) == 0 && !trustProxy {
-		if xff != "" {
-			api.warnXFFIgnored(remoteAddr)
-		}
-		return normalizeBridgeClientIP(remoteAddr)
-	}
-	if len(proxies) > 0 && !isTrustedBridgeProxy(remoteAddr, proxies) {
+	// Forwarding headers require an explicit trusted-proxy allowlist; the
+	// legacy TrustProxy-without-allowlist fallback trusted every peer.
+	if len(proxies) == 0 || !isTrustedBridgeProxy(remoteAddr, proxies) {
 		if xff != "" {
 			api.warnXFFIgnored(remoteAddr)
 		}
@@ -308,7 +299,7 @@ func (api *BridgeAPI) clientIP(r *http.Request) string {
 	entries := forwardedForEntries(r.Header)
 	for i := len(entries) - 1; i >= 0; i-- {
 		entry := entries[i]
-		if len(proxies) > 0 && isTrustedBridgeProxy(entry, proxies) {
+		if isTrustedBridgeProxy(entry, proxies) {
 			continue
 		}
 		return normalizeBridgeClientIP(entry)

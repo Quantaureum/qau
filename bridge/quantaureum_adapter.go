@@ -1266,6 +1266,14 @@ func burnIntentSigningMessage(req *BurnVerificationRequest) []byte {
 	binary.BigEndian.PutUint64(epochBytes[:], req.FundingEpoch)
 	_, _ = h.Write(epochBytes[:])
 	_, _ = h.Write(req.Beneficiary[:])
+	// Bind the lock context into the validator-signed intent so one burn
+	// cannot be replayed to unlock a different lock/token/owner.
+	lockID := []byte(req.LockID)
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(lockID)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(lockID)
+	_, _ = h.Write(req.Token[:])
+	_, _ = h.Write(req.Owner[:])
 	var amountWord [32]byte
 	if req.Amount != nil && req.Amount.Sign() >= 0 && req.Amount.BitLen() <= 256 {
 		req.Amount.FillBytes(amountWord[:])
