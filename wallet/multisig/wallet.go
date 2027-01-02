@@ -194,7 +194,10 @@ func GenerateMultiSigAddress(pubkeys [][]byte, required int) types.Address {
 	for _, pk := range sorted {
 		h.Write(pk)
 	}
-	h.Write([]byte{byte(required), byte(len(pubkeys))})
+	var countBuf [8]byte
+	binary.BigEndian.PutUint32(countBuf[0:4], uint32(required))
+	binary.BigEndian.PutUint32(countBuf[4:8], uint32(len(pubkeys)))
+	h.Write(countBuf[:])
 
 	digest := h.Sum(nil)
 
@@ -684,11 +687,8 @@ func (w *MultiSigWallet) UpdateSigners(newPubkeys [][]byte, approverSignatures [
 			newPendingTxs[key] = tx
 			continue
 		}
-		// Keep transactions that already have enough signatures to execute.
-		if tx.Status == TxStatusReadyToExecute {
-			newPendingTxs[key] = tx
-			continue
-		}
+		// ReadyToExecute transactions must also be reset: their signature
+		// bitmap refers to positions in the old signer list.
 		// Drop transactions that can never reach the threshold with the new
 		// signer set (e.g., required signatures exceed total signers).
 		if newConfig.TotalSigners < newConfig.RequiredSignatures {
@@ -712,9 +712,7 @@ func (w *MultiSigWallet) UpdateSigners(newPubkeys [][]byte, approverSignatures [
 		tx.Signatures = make([][]byte, newConfig.TotalSigners)
 		tx.SignerBitmap = make([]byte, (newConfig.TotalSigners+7)/8)
 		tx.TSSSignature = nil
-		if tx.Status == TxStatusPartiallySigned || tx.Status == TxStatusReadyToExecute {
-			tx.Status = TxStatusPending
-		}
+		tx.Status = TxStatusPending
 		newPendingTxs[key] = tx
 	}
 	w.pendingTxs = newPendingTxs
@@ -728,9 +726,17 @@ func (w *MultiSigWallet) ListPendingTransactions() []*MultiSigTransaction {
 
 	result := make([]*MultiSigTransaction, 0, len(w.pendingTxs))
 	for _, tx := range w.pendingTxs {
-		if tx.Status != TxStatusExecuted && tx.Status != TxStatusRevoked {
-			result = append(result, tx)
+		if tx.Status == TxStatusExecuted || tx.Status == TxStatusRevoked {
+			continue
 		}
+		cp := *tx
+		cp.Signatures = make([][]byte, len(tx.Signatures))
+		for i := range tx.Signatures {
+			cp.Signatures[i] = append([]byte(nil), tx.Signatures[i]...)
+		}
+		cp.SignerBitmap = append([]byte(nil), tx.SignerBitmap...)
+		cp.TSSSignature = append([]byte(nil), tx.TSSSignature...)
+		result = append(result, &cp)
 	}
 	return result
 }

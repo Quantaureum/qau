@@ -60,8 +60,11 @@ func (s *CryptoScanner) Scan(ctx context.Context, target *audit.ScanTarget) (*au
 
 	// Find all Go files in the crypto-related directories
 	cryptoPaths := []string{
-		"pkg/crypto",
-		"internal/security",
+		"crypto",
+		"wallet",
+		"privacy",
+		"quantum",
+		"qvm/precompiled",
 	}
 
 	for _, relPath := range cryptoPaths {

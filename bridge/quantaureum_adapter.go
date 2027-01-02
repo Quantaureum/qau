@@ -1184,7 +1184,11 @@ func decodeBurnCalldata(hexInput string) (*r38P1_11DecodedBurn, error) {
 		}
 	}
 	copy(out.validatorAddr[:], args[12+32:32+32]) // last 20 of word 1 (left-pad)
-	out.fundingEpoch = new(big.Int).SetBytes(args[2*32 : 3*32]).Uint64()
+	epochWord := new(big.Int).SetBytes(args[2*32 : 3*32])
+	if !epochWord.IsUint64() {
+		return nil, fmt.Errorf("burn calldata fundingEpoch exceeds uint64")
+	}
+	out.fundingEpoch = epochWord.Uint64()
 	copy(out.beneficiary[:], args[4*32+12:5*32]) // last 20 of word 4
 	// signature is dynamic — its offset (in bytes from start of args) is
 	// at word 3.
@@ -1198,14 +1202,22 @@ func decodeBurnCalldata(hexInput string) (*r38P1_11DecodedBurn, error) {
 	// is capped well above any real Dilithium3 signature (3293 bytes).
 	const maxBurnSignatureLen = 8192
 	argsLen := uint64(len(args))
-	sigOff := new(big.Int).SetBytes(args[3*32 : 4*32]).Uint64()
+	sigOffWord := new(big.Int).SetBytes(args[3*32 : 4*32])
+	if !sigOffWord.IsUint64() {
+		return nil, fmt.Errorf("burn calldata signature offset exceeds uint64")
+	}
+	sigOff := sigOffWord.Uint64()
 	// Audit 2026-12-15: sigOff==0 or an out-of-range signature offset/length
 	// is a malformed burn calldata and must fail closed (previously skipped
 	// silently, leaving decoded.signature empty).
 	if sigOff == 0 || sigOff > argsLen || sigOff+32 > argsLen {
 		return nil, fmt.Errorf("burn calldata signature offset %d out of range", sigOff)
 	}
-	sigLen := new(big.Int).SetBytes(args[sigOff : sigOff+32]).Uint64()
+	sigLenWord := new(big.Int).SetBytes(args[sigOff : sigOff+32])
+	if !sigLenWord.IsUint64() {
+		return nil, fmt.Errorf("burn calldata signature length exceeds uint64")
+	}
+	sigLen := sigLenWord.Uint64()
 	if sigLen == 0 || sigLen > maxBurnSignatureLen {
 		return nil, fmt.Errorf("burn calldata signature length %d invalid (max %d)", sigLen, maxBurnSignatureLen)
 	}

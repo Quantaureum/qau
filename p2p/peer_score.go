@@ -216,27 +216,11 @@ func (ps *PeerScorer) GetOrCreate(peerID PeerID) *peerScoreEntry {
 			ps.evictStaleLocked(time.Hour)
 		}
 		if len(ps.scores) >= MaxPeerScoreEntries {
-			// Still at capacity — return the entry of the lowest-scoring
-			// peer rather than admitting a new one. We deliberately do
-			// NOT overwrite the lowest-scoring peer's entry here; the
-			// background cleanup goroutine and the host's
-			// CleanupStalePeers call will eventually make room. This
-			// keeps the GetOrCreate contract (always returns non-nil)
-			// while bounding memory.
-			lowestID := PeerID("")
-			lowestScore := math.MaxFloat64
-			for id, e := range ps.scores {
-				s := ps.computeTotalScore(e)
-				if s < lowestScore {
-					lowestScore = s
-					lowestID = id
-				}
-			}
-			if lowestID != "" {
-				return ps.scores[lowestID]
-			}
-			// Map is full of identical-min-score entries; fall through
-			// and admit the new peer so the caller can make progress.
+			// Still at capacity: return a detached entry for the new peer
+			// instead of handing back another (possibly healthy) peer's
+			// entry, which callers would mutate in place.
+			now := time.Now()
+			return &peerScoreEntry{peerID: peerID, connectedSince: now, lastSeen: now, lastDecay: now}
 		}
 		entry = &peerScoreEntry{
 			peerID:         peerID,

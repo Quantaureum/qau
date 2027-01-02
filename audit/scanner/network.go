@@ -106,8 +106,12 @@ func (s *NetworkScanner) Scan(ctx context.Context, target *audit.ScanTarget) (*a
 
 	// Paths to scan for network security issues
 	networkPaths := []string{
-		"internal/consensus",
-		"internal/p2p",
+		"consensus",
+		"p2p",
+		"node",
+		"rpc",
+		"graphql",
+		"bridge",
 	}
 
 	for _, relPath := range networkPaths {

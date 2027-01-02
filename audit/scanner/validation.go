@@ -76,14 +76,22 @@ func (s *ValidationScanner) Scan(ctx context.Context, target *audit.ScanTarget) 
 	// L11-028 FIX: Updated from go-ethereum paths (pkg/rlp, internal/*) to
 	// Quantaureum's flat directory structure.
 	validationPaths := []string{
-		"encoding",  // block/transaction encoding & input parsing
-		"rlp",       // RLP decode/encode (input parsing)
-		"consensus", // QPOS consensus & validator logic
-		"core",      // block builder & validator
-		"p2p",       // network message validation
-		"txpool",    // transaction pool validation
-		"graphql",   // GraphQL input validation
-		"rpc",       // RPC input validation
+		"encoding",     // block/transaction encoding & input parsing
+		"rlp",          // RLP decode/encode (input parsing)
+		"consensus",    // QPOS consensus & validator logic
+		"core",         // block builder & validator
+		"p2p",          // network message validation
+		"txpool",       // transaction pool validation
+		"graphql",      // GraphQL input validation
+		"rpc",          // RPC input validation
+		"bridge",       // bridge input/ABI validation
+		"node",         // node sync/RPC validation
+		"qvm",          // QVM execution validation
+		"qaudb",        // state/trie/storage validation
+		"wallet",       // wallet/TSS validation
+		"cmd/faucet",   // faucet exposure validation
+		"rollup",       // rollup withdrawal validation
+		"availability", // availability/circuit recovery validation
 	}
 
 	for _, relPath := range validationPaths {
@@ -1530,9 +1538,9 @@ func (c *TransactionParsingCheck) isTransactionFile(filePath string) bool {
 
 	// Exclude library implementation files - they handle errors internally
 	excludePatterns := []string{
-		"pkg/rlp/",      // RLP library implementation
-		"pkg/encoding/", // Encoding library implementation
-		"_test.go",      // Test files
+		"rlp/",      // RLP library implementation
+		"encoding/", // Encoding library implementation
+		"_test.go",  // Test files
 	}
 	for _, pattern := range excludePatterns {
 		if strings.Contains(lowerPath, pattern) {

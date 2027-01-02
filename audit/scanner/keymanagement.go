@@ -108,10 +108,12 @@ func (s *KeyManagementScanner) Scan(ctx context.Context, target *audit.ScanTarge
 
 	// Paths to scan for key management code
 	keyPaths := []string{
-		"pkg/accounts",
-		"pkg/crypto",
-		"internal/security/keyrotation",
-		"internal/security",
+		"wallet",
+		"crypto",
+		"cmd/faucet",
+		"node",
+		"bridge",
+		"consensus",
 	}
 
 	for _, relPath := range keyPaths {

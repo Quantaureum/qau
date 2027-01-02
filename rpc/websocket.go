@@ -450,10 +450,10 @@ func (ws *WebSocketServer) wsClientIP(conn net.Conn, header http.Header) string 
 		ws.rpcServer.mu.RUnlock()
 		if len(trusted) > 0 {
 			r := &http.Request{RemoteAddr: conn.RemoteAddr().String(), Header: header}
-			return getClientIPWithTrust(r, trusted)
+			return rateLimitIPKey(getClientIPWithTrust(r, trusted))
 		}
 	}
-	return getClientIPFromConn(conn)
+	return rateLimitIPKey(getClientIPFromConn(conn))
 }
 
 // NewWebSocketServer creates a new WebSocket server

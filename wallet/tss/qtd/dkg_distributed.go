@@ -181,6 +181,25 @@ func computeTFromContributions(pubContribs map[int][]byte, total int) (t1 PolyVe
 	for i := range tVec {
 		Power2RoundPoly(&t0[i], &t1[i], &tVec[i])
 	}
+	// Reject a group key with all-zero t1 (degenerate Dilithium public key).
+	t1NonZero := false
+	for i := range t1 {
+		for j := range t1[i] {
+			if t1[i][j] != 0 {
+				t1NonZero = true
+				break
+			}
+		}
+		if t1NonZero {
+			break
+		}
+	}
+	if !t1NonZero {
+		for i := range tVec {
+			zeroPolyFunc(&tVec[i])
+		}
+		return nil, nil, fmt.Errorf("dkg: aggregate public key has all-zero t1")
+	}
 	for i := range t0 {
 		t0[i].Reduce() // normalize Q+t0 into [0, Q-1]; equivalent mod Q
 	}
@@ -302,8 +321,24 @@ func (r *realDistributedDKGRunner) checkCommitmentWellFormed(msg *Round1Commitme
 	if len(msg.PubContribution) != Dilithium3K*N*3 {
 		return fmt.Errorf("dkg: PubContribution length %d, want %d", len(msg.PubContribution), Dilithium3K*N*3)
 	}
-	if _, err := VecFromBytes(msg.PubContribution, Dilithium3K); err != nil {
+	contribVec, err := VecFromBytes(msg.PubContribution, Dilithium3K)
+	if err != nil {
 		return fmt.Errorf("dkg: PubContribution undecodable: %w", err)
+	}
+	nonZero := false
+	for i := range contribVec {
+		for j := range contribVec[i] {
+			if contribVec[i][j] != 0 {
+				nonZero = true
+				break
+			}
+		}
+		if nonZero {
+			break
+		}
+	}
+	if !nonZero {
+		return fmt.Errorf("dkg: PubContribution is all-zero")
 	}
 	if err := verifyContributionBinding(msg.PubContribution, msg.PubContributionEvaluations, r.total, r.threshold); err != nil {
 		return err

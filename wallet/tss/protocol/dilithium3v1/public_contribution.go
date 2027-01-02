@@ -87,7 +87,7 @@ func (contribution PublicContribution) Validate() error {
 	if err := contribution.GroupMask.Validate(); err != nil {
 		return fmt.Errorf("%w: group: %v", ErrInvalidPublicContribution, err)
 	}
-	if contribution.DealerPosition >= 6 || !contribution.GroupMask.Contains(contribution.DealerPosition) {
+	if contribution.DealerPosition >= uint8(MaxCommitteeParticipants) || !contribution.GroupMask.Contains(contribution.DealerPosition) {
 		return fmt.Errorf("%w: dealer %d is outside group", ErrInvalidPublicContribution, contribution.DealerPosition)
 	}
 	if err := validateVectorK("t", contribution.T); err != nil {

@@ -52,7 +52,7 @@ func (api *AccessListAPI) CreateAccessList(args TraceCallArgs, blockNum string) 
 	// execution to fail immediately without producing a meaningful access list.
 	// The minimum 21000 matches the cost of a simple transfer (EIP-2025).
 	const minAccessListGas uint64 = 21000
-	const maxAccessListGas uint64 = 25000000
+	const maxAccessListGas uint64 = 5000000 // bounded traced execution (R1-E-02)
 	if msg.Gas == 0 {
 		msg.Gas = maxAccessListGas // default to max if not specified
 	}

@@ -62,6 +62,7 @@ type Subsystem struct {
 	state          atomic.Int32
 	failures       atomic.Int32
 	lastFailure    atomic.Int64
+	recovering     atomic.Bool
 	circuitBreaker *CircuitBreaker
 }
 
@@ -292,6 +293,10 @@ func (rm *RecoveryManager) handleFailure(s *Subsystem) {
 
 // attemptRecovery attempts to recover a failed subsystem
 func (rm *RecoveryManager) attemptRecovery(s *Subsystem) {
+	if !s.recovering.CompareAndSwap(false, true) {
+		return // a recovery attempt for this subsystem is already running
+	}
+	defer s.recovering.Store(false)
 	oldState := s.State()
 	s.SetState(SubsystemRecovering)
 
