@@ -46,6 +46,10 @@ var (
 	ErrDKGMissingShare = errors.New("dkg: message is missing the share destined for this participant")
 	// ErrDKGShareMismatch — share does not match deterministic recomputation (tampered).
 	ErrDKGShareMismatch = errors.New("dkg: share does not match deterministic recomputation (tampered)")
+	// ErrDKGDigestMissing — no commit-phase digest was registered for this participant.
+	ErrDKGDigestMissing = errors.New("dkg: missing commit-phase digest for participant")
+	// ErrDKGDigestMismatch — revealed Round1 commitment does not match its commit digest.
+	ErrDKGDigestMismatch = errors.New("dkg: revealed commitment does not match commit-phase digest")
 )
 
 const (
@@ -53,6 +57,8 @@ const (
 	dkgStateRound1
 	dkgStateRound2
 	dkgStateDone
+	// dkgStateCommit is the commit phase of the two-phase commit-reveal round.
+	dkgStateCommit
 )
 
 // Domain separator for deterministic t0 splitting (t0 is publicly derivable, no need to hide it).
@@ -89,6 +95,12 @@ type realDistributedDKGRunner struct {
 	// R43-VSS: Feldman VSS blind-polynomial store and Pedersen generator.
 	feldmanStore *feldmanBlindStore
 	pedersenGen  *pedersen.Generator
+
+	// Commit-reveal phase state. commitDigests is non-nil once the runner is
+	// driven through InitiateRound1Commit; pendingCommitment is revealed only
+	// after every participant's digest is collected.
+	commitDigests     map[int][32]byte
+	pendingCommitment *Round1CommitmentMessage
 }
 
 // NewRealDistributedDKGRunner constructs a real distributed DKG runner.
@@ -226,11 +238,15 @@ func zeroizeFullPolyVec(v fullPolyVec) {
 }
 
 // InitiateRound1 samples local (s1_i, s2_i), computes the PubContribution and the
-// Pedersen VSS commitment set (Feldman variant).
+// Pedersen VSS commitment set (Feldman variant). This legacy entry point skips
+// the commit phase; production callers use InitiateRound1Commit/RevealRound1.
 func (r *realDistributedDKGRunner) InitiateRound1(participantID, threshold, totalParticipants int) (*Round1CommitmentMessage, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.initiateRound1Locked(participantID, threshold, totalParticipants)
+}
 
+func (r *realDistributedDKGRunner) initiateRound1Locked(participantID, threshold, totalParticipants int) (*Round1CommitmentMessage, error) {
 	if r.state != dkgStateIdle {
 		return nil, ErrDKGInvalidState
 	}
@@ -307,10 +323,117 @@ func (r *realDistributedDKGRunner) InitiateRound1(participantID, threshold, tota
 	}, nil
 }
 
+// ComputeRound1CommitDigest returns the canonical digest bound to a Round1
+// commitment. It binds the session, participant, commitment set, public
+// contribution and all published evaluations.
+func ComputeRound1CommitDigest(sessionID []byte, msg *Round1CommitmentMessage) ([32]byte, error) {
+	var zero [32]byte
+	if msg == nil || msg.ParticipantID < 1 {
+		return zero, fmt.Errorf("%w: invalid commit message", ErrDKGUnknownParticipant)
+	}
+	h := sha3.New256()
+	domain := []byte("qtd-dkg-commit-v1")
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(domain)))
+	h.Write(lenBuf[:])
+	h.Write(domain)
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(sessionID)))
+	h.Write(lenBuf[:])
+	h.Write(sessionID)
+	var pidBuf [8]byte
+	binary.BigEndian.PutUint64(pidBuf[:], uint64(msg.ParticipantID))
+	h.Write(pidBuf[:])
+	writeBytes := func(b []byte) {
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeBytes(msg.Commitment)
+	writeBytes(msg.PubContribution)
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(msg.PubContributionEvaluations)))
+	h.Write(lenBuf[:])
+	for _, ev := range msg.PubContributionEvaluations {
+		writeBytes(ev)
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+// InitiateRound1Commit starts the commit-reveal phase: it samples the local
+// secrets and Pedersen commitments exactly like InitiateRound1, but returns
+// only a digest-only commit message. The full commitment stays private until
+// RevealRound1 is called after every participant's digest has been collected.
+func (r *realDistributedDKGRunner) InitiateRound1Commit(participantID, threshold, totalParticipants int) (*Round1CommitmentMessage, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != dkgStateIdle {
+		return nil, ErrDKGInvalidState
+	}
+	msg, err := r.initiateRound1Locked(participantID, threshold, totalParticipants)
+	if err != nil {
+		return nil, err
+	}
+	digest, err := ComputeRound1CommitDigest(r.sessionID, msg)
+	if err != nil {
+		return nil, err
+	}
+	r.pendingCommitment = msg
+	r.commitDigests = make(map[int][32]byte)
+	r.state = dkgStateCommit
+	return &Round1CommitmentMessage{ParticipantID: participantID, DigestOnly: true, CommitDigest: digest}, nil
+}
+
+// SubmitCommitDigest records one participant's commit-phase digest.
+func (r *realDistributedDKGRunner) SubmitCommitDigest(msg *Round1CommitmentMessage) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != dkgStateCommit {
+		return ErrDKGInvalidState
+	}
+	if msg == nil || !msg.DigestOnly || msg.ParticipantID < 1 || msg.ParticipantID > r.total {
+		return fmt.Errorf("%w: invalid commit digest message", ErrDKGUnknownParticipant)
+	}
+	if msg.CommitDigest == ([32]byte{}) {
+		return fmt.Errorf("%w: zero commit digest", ErrDKGDigestMismatch)
+	}
+	if _, dup := r.commitDigests[msg.ParticipantID]; dup {
+		return fmt.Errorf("%w: pid=%d", ErrDKGDuplicateCommitment, msg.ParticipantID)
+	}
+	r.commitDigests[msg.ParticipantID] = msg.CommitDigest
+	return nil
+}
+
+// RevealRound1 returns the full Round1 commitment after all digests are in.
+func (r *realDistributedDKGRunner) RevealRound1() (*Round1CommitmentMessage, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != dkgStateCommit {
+		return nil, ErrDKGInvalidState
+	}
+	if len(r.commitDigests) != r.total || r.pendingCommitment == nil {
+		return nil, fmt.Errorf("%w: have %d/%d commit digests", ErrDKGIncompleteRound, len(r.commitDigests), r.total)
+	}
+	r.state = dkgStateRound1
+	cp := *r.pendingCommitment
+	cp.DigestOnly = false
+	cp.CommitDigest = r.commitDigests[r.pid]
+	cp.Commitment = append([]byte(nil), r.pendingCommitment.Commitment...)
+	cp.PubContribution = append([]byte(nil), r.pendingCommitment.PubContribution...)
+	cp.PubContributionEvaluations = make([][]byte, len(r.pendingCommitment.PubContributionEvaluations))
+	for i, ev := range r.pendingCommitment.PubContributionEvaluations {
+		cp.PubContributionEvaluations[i] = append([]byte(nil), ev...)
+	}
+	return &cp, nil
+}
+
 // checkCommitmentWellFormed validates the structural legality of a Round1 message.
 func (r *realDistributedDKGRunner) checkCommitmentWellFormed(msg *Round1CommitmentMessage) error {
 	if msg == nil {
 		return fmt.Errorf("%w: nil commitment message", ErrDKGUnknownParticipant)
+	}
+	if msg.DigestOnly {
+		return fmt.Errorf("%w: digest-only message is not a reveal", ErrDKGInvalidState)
 	}
 	if msg.ParticipantID < 1 || msg.ParticipantID > r.total {
 		return fmt.Errorf("%w: pid=%d", ErrDKGUnknownParticipant, msg.ParticipantID)
@@ -458,6 +581,19 @@ func (r *realDistributedDKGRunner) SubmitCommitment(msg *Round1CommitmentMessage
 
 	if r.state != dkgStateRound1 {
 		return ErrDKGInvalidState
+	}
+	if r.commitDigests != nil {
+		expected, ok := r.commitDigests[msg.ParticipantID]
+		if !ok {
+			return fmt.Errorf("%w: pid=%d", ErrDKGDigestMissing, msg.ParticipantID)
+		}
+		actual, derr := ComputeRound1CommitDigest(r.sessionID, msg)
+		if derr != nil {
+			return derr
+		}
+		if actual != expected {
+			return fmt.Errorf("%w: pid=%d", ErrDKGDigestMismatch, msg.ParticipantID)
+		}
 	}
 	if err := r.checkCommitmentWellFormed(msg); err != nil {
 		return err
