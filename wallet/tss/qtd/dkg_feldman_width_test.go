@@ -99,8 +99,10 @@ func TestFeldmanSplit_MatchesExactEvaluationForLargeIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("computeFeldmanBlindShares: %v", err)
 	}
-	if err := verifyFeldmanShare(commitSet, encoded, s1Blind[total], true, total, threshold, Dilithium3L, Dilithium3K, gen); err != nil {
-		t.Fatalf("VSS for participant %d: %v", total, err)
+	// The forced Q-1 coefficients are intentionally outside the small-norm
+	// domain, so the hardened VSS verifier must reject this share.
+	if err := verifyFeldmanShare(commitSet, encoded, s1Blind[total], true, total, threshold, Dilithium3L, Dilithium3K, gen); err == nil {
+		t.Fatalf("VSS for participant %d with oversized coefficients must be rejected", total)
 	}
 
 	reduced := reduceFullShareToQ(shares[total])

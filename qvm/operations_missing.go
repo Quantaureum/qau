@@ -1383,6 +1383,36 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 		contractAddr = CreateAddress(creator, nonce)
 	}
 
+	// R1-C-14: journal the tx-scoped CREATE bookkeeping so any failed
+	// deployment restores selfDestructCleared and txCreatedContracts.
+	rootScope := env
+	for rootScope.parentEnv != nil {
+		rootScope = rootScope.parentEnv
+	}
+	prevTCC, hadTCC := env.txCreatedContracts[contractAddr]
+	prevSDC, hadSDC := false, false
+	if rootScope.selfDestructCleared != nil {
+		prevSDC, hadSDC = rootScope.selfDestructCleared[contractAddr]
+	}
+	mapCommitted := false
+	defer func() {
+		if mapCommitted {
+			return
+		}
+		if hadTCC {
+			env.txCreatedContracts[contractAddr] = prevTCC
+		} else {
+			delete(env.txCreatedContracts, contractAddr)
+		}
+		if rootScope.selfDestructCleared != nil {
+			if hadSDC {
+				rootScope.selfDestructCleared[contractAddr] = prevSDC
+			} else {
+				delete(rootScope.selfDestructCleared, contractAddr)
+			}
+		}
+	}()
+
 	// Check for address collision.
 	//
 	// QVM-R10-M2 (2026-07-19) FIX: EIP-6780 alignment for same-tx re-creation.
@@ -1824,6 +1854,7 @@ func (i *Interpreter) opCreateGeneric(env *Environment, isCreate2 bool) error {
 	// journal entry has no remaining consumer — release it.
 	releaseFrame(env.stateDB, snapshot)
 	createSucceeded = true
+	mapCommitted = true
 
 	// Push contract address on success
 	return env.stack.Push(AddressToWord(contractAddr))

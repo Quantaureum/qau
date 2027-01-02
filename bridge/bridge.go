@@ -4441,6 +4441,7 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 					// post-sweep nonce state) — batch retry path counterpart of
 					// the checkpoint after the main execution path.
 					q.checkpointNoncesLocked()
+					q.markFinalized(msg.ID)
 					if q.store != nil {
 						// FIX: Log the error instead of silently ignoring it.
 						// P3-3 (2026-07-15): structured log replaces log.Printf.

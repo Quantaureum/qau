@@ -53,6 +53,9 @@ func generateFeldmanCommitmentSet(s1, s2 PolyVec, threshold int, sessionID []byt
 			for ci := 0; ci < N; ci++ {
 				idx := pi*N + ci
 				secret := int64(vec[pi][ci])
+				if secret > int64(Q)/2 {
+					secret -= int64(Q) // center the wrapped small coefficient
+				}
 				fp := feldmanRingPoly{
 					coefficients: make([]int32, threshold),
 					blindings:    make([]*big.Int, threshold),
@@ -60,7 +63,7 @@ func generateFeldmanCommitmentSet(s1, s2 PolyVec, threshold int, sessionID []byt
 				fp.coefficients[0] = int32(secret)
 
 				for j := 1; j < threshold; j++ {
-					c, err := randCoeffQ()
+					c, err := randSmallCoeff()
 					if err != nil {
 						return fmt.Errorf("generate random coefficient: %w", err)
 					}
@@ -284,6 +287,18 @@ func verifyFeldmanShare(commitmentSet []byte, shareBytes []byte, blindShareBytes
 		globalIdx := coeffOffset + ri
 
 		shareVal := int64(binary.LittleEndian.Uint64(shareBytes[ri*8 : ri*8+8]))
+		// Small-norm bound: |f(participantID)| <= eta * sum_{j<t} id^j.
+		maxAbs := big.NewInt(0)
+		power := big.NewInt(1)
+		idBigVal := big.NewInt(int64(participantID))
+		for j := 0; j < threshold; j++ {
+			term := new(big.Int).Mul(big.NewInt(int64(Dilithium3EtaPoly)), power)
+			maxAbs.Add(maxAbs, term)
+			power.Mul(power, idBigVal)
+		}
+		if new(big.Int).Abs(big.NewInt(shareVal)).Cmp(maxAbs) > 0 {
+			return fmt.Errorf("%w: share coefficient %d exceeds small-norm bound", ErrDKGVSSVerification, shareVal)
+		}
 		shareBig := new(big.Int).SetInt64(shareVal)
 		shareBig.Mod(shareBig, curveOrder)
 
@@ -348,12 +363,16 @@ func evalBlindPoly(blindings []*big.Int, id *big.Int, curveOrder *big.Int) *big.
 	return result
 }
 
-func randCoeffQ() (int32, error) {
-	var buf [4]byte
+// randSmallCoeff samples a coefficient in [-Dilithium3EtaPoly, Dilithium3EtaPoly].
+// Using small splitting-polynomial coefficients keeps every participant's
+// secret contribution small-norm instead of an arbitrary element mod Q.
+func randSmallCoeff() (int32, error) {
+	var buf [1]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return 0, fmt.Errorf("rand read: %w", err)
 	}
-	return int32(binary.LittleEndian.Uint32(buf[:]) % uint32(Q)), nil
+	span := uint32(2*Dilithium3EtaPoly + 1)
+	return int32(buf[0])%int32(span) - int32(Dilithium3EtaPoly), nil
 }
 
 // vecToBytesFull serializes a fullPolyVec with 8 bytes per coefficient (signed int64 LE).

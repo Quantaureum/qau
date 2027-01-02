@@ -35,7 +35,8 @@ type BridgeAPI struct {
 	// replay consumes the deadline-embedded nonce of a signed refund request
 	// at most once (namespace "bridge"). Without it the same signed request
 	// could be replayed until its deadline expires (audit memo on d327f6e).
-	replay *authReplayGuard
+	replay  *authReplayGuard
+	chainID uint64
 }
 
 // NewBridgeAPI creates a BridgeAPI. The bridge and config arguments may be
@@ -52,6 +53,13 @@ func NewBridgeAPI(b bridge.Bridge, cfg *bridge.BridgeConfig, refunder lockRefund
 }
 
 // SetAuthReplayStore wires the persistent replay cache shared by all RPC APIs.
+// SetChainID configures the chain ID bound into signed refund requests.
+func (api *BridgeAPI) SetChainID(chainID uint64) {
+	if api != nil {
+		api.chainID = chainID
+	}
+}
+
 func (api *BridgeAPI) SetAuthReplayStore(store *AuthReplayStore) {
 	if api.replay == nil {
 		api.replay = newAuthReplayGuard("bridge")
@@ -238,7 +246,7 @@ func (api *BridgeAPI) RefundFailedLock(ctx context.Context, params json.RawMessa
 	}
 
 	// SECURITY (audit N-22): the caller identity must be proven, not asserted.
-	deadline, err := verifySignedRefundRequest(caller, req.LockID, req.Nonce, req.Signature, req.PublicKey)
+	deadline, err := verifySignedRefundRequest(caller, req.LockID, req.Nonce, req.Signature, req.PublicKey, api.chainID)
 	if err != nil {
 		log.Printf("[SECURITY] qau_bridgeRefundFailedLock rejected lockId=%s claimedCaller=%s err=%v",
 			req.LockID, caller.ToHexAddress(), err)
@@ -283,7 +291,12 @@ func (api *BridgeAPI) RefundFailedLock(ctx context.Context, params json.RawMessa
 // state-mutating pattern: Dilithium3 pubkey ↔ address binding plus a
 // signature over a domain-separated message that includes the lock ID and a
 // deadline-embedded nonce (replay/freshness protection).
-func verifySignedRefundRequest(caller types.Address, lockID, nonce, signature, pubKeyHex string) (time.Time, error) {
+func escapeAuthField(v string) string {
+	v = strings.ReplaceAll(v, "\\", "\\\\")
+	return strings.ReplaceAll(v, "|", "\\|")
+}
+
+func verifySignedRefundRequest(caller types.Address, lockID, nonce, signature, pubKeyHex string, chainID ...uint64) (time.Time, error) {
 	if signature == "" || pubKeyHex == "" || nonce == "" {
 		return time.Time{}, fmt.Errorf("signature, publicKey and nonce are required: the caller address must be proven by a Dilithium3 signature (client-asserted caller is not accepted)")
 	}
@@ -315,7 +328,12 @@ func verifySignedRefundRequest(caller types.Address, lockID, nonce, signature, p
 
 	// Domain-separated so a signature collected for another RPC method (or
 	// another lock) cannot be replayed here.
-	message := []byte(fmt.Sprintf("QAU-qau_bridgeRefundFailedLock|%s|%s|%s", caller.ToHexAddress(), lockID, nonce))
+	var message []byte
+	if len(chainID) > 0 && chainID[0] > 0 {
+		message = []byte(fmt.Sprintf("QAU-qau_bridgeRefundFailedLock|%d|%s|%s|%s", chainID[0], caller.ToHexAddress(), escapeAuthField(lockID), escapeAuthField(nonce)))
+	} else {
+		message = []byte(fmt.Sprintf("QAU-qau_bridgeRefundFailedLock|%s|%s|%s", caller.ToHexAddress(), lockID, nonce))
+	}
 	if !crypto.Verify(pubKey, message, sigBytes) {
 		return time.Time{}, fmt.Errorf("invalid caller signature")
 	}
