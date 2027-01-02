@@ -289,6 +289,9 @@ func (mrl *messageRateLimiter) allow(peerID PeerID, msgType uint8) bool {
 					delete(mrl.limiters, k)
 				}
 			}
+			if len(mrl.limiters) >= mrl.maxEntries {
+				return false
+			}
 		}
 		mrl.limiters[key] = &timeWindowLimiter{
 			count:     1,
@@ -351,6 +354,9 @@ func (v *MessageValidator) cleanupLoop(ctx context.Context) {
 func (v *MessageValidator) cleanupExpired() {
 	if v.rateLimiter != nil {
 		v.rateLimiter.CleanupExpired()
+	}
+	if v.syncRateLimiter != nil {
+		v.syncRateLimiter.CleanupExpired()
 	}
 	// seenMessages: dedup window is 30s (see IsDuplicate).
 	seenCutoff := time.Now().Add(-30 * time.Second)

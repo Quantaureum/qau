@@ -292,7 +292,7 @@ func (q *QuantaureumChainAdapter) SetGasLimit(limit uint64, caller string) error
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if caller != q.governanceAddress {
+	if q.governanceAddress == "" || caller != q.governanceAddress {
 		return fmt.Errorf("unauthorized: only governance address can set gas limit")
 	}
 

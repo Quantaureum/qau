@@ -84,8 +84,7 @@ func (n *Node) markStateDerivationDiverged(detail string) {
 	if n == nil || n.stateTrust == nil {
 		return
 	}
-	wasClear := n.stateTrust.derivationDiverged == ""
-	n.stateTrust.breakDerivation(detail)
+	wasClear := n.stateTrust.breakDerivation(detail)
 	if wasClear {
 		nodeLog.Error("R63-STATE-TRUST: local root derivation diverged from the canonical chain (%s). "+
 			"This node will KEEP FOLLOWING the chain but will NOT PROPOSE blocks — a header stamped "+
@@ -102,8 +101,7 @@ func (n *Node) clearStateDerivationDiverged() {
 	if n == nil || n.stateTrust == nil {
 		return
 	}
-	if n.stateTrust.derivationDiverged != "" {
-		n.stateTrust.clearDerivation()
+	if n.stateTrust.clearDerivation() {
 		nodeLog.Info("R63-STATE-TRUST: rebuild verified the local derivation against the canonical " +
 			"header — derivation divergence cleared, block production re-enabled")
 	}

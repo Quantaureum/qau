@@ -1458,9 +1458,9 @@ func (alm *AssetLockManager) StartTimeoutWatcher(ctx context.Context, pollInterv
 	}
 	alm.timeoutStop = make(chan struct{})
 	alm.timeoutOn = true
+	alm.timeoutWG.Add(1)
 	alm.mu.Unlock()
 
-	alm.timeoutWG.Add(1)
 	go alm.timeoutWatcherLoop(ctx, pollInterval)
 	return nil
 }

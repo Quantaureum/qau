@@ -454,6 +454,11 @@ func ComputeWithdrawalLeafHash(withdrawer types.Address, amount *big.Int, txInde
 	var amountBuf [32]byte
 	if amount != nil {
 		amountBytes := amount.Bytes()
+		if len(amountBytes) > 32 {
+			// Values above 256 bits cannot be represented in a leaf; hash the
+			// low 256 bits rather than panicking on slice bounds.
+			amountBytes = amountBytes[len(amountBytes)-32:]
+		}
 		copy(amountBuf[32-len(amountBytes):], amountBytes)
 	}
 	h.Write(amountBuf[:])

@@ -171,21 +171,26 @@ func (t *stateTrust) recordMatch() {
 // the local derivation could not reproduce). Production is gated off while
 // this flag is set; following the chain is unaffected. Idempotent: the first
 // detail wins so operators see the original cause.
-func (t *stateTrust) breakDerivation(detail string) {
+func (t *stateTrust) breakDerivation(detail string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.derivationDiverged != "" {
-		return
+		return false
 	}
 	t.derivationDiverged = detail
+	return true
 }
 
 // clearDerivation records that a later rebuild VERIFIED the local derivation
 // against the canonical header, so proposing from local state is safe again.
-func (t *stateTrust) clearDerivation() {
+func (t *stateTrust) clearDerivation() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.derivationDiverged == "" {
+		return false
+	}
 	t.derivationDiverged = ""
+	return true
 }
 
 // ok reports whether local state is still trusted.

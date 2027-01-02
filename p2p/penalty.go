@@ -151,8 +151,12 @@ func (pm *PenaltyManager) RecordViolationWithIP(peerID PeerID, ip string, vType 
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
+	const maxPenaltyEntries = 100000
 	entry, exists := pm.entries[peerID]
 	if !exists {
+		if len(pm.entries) >= maxPenaltyEntries {
+			return PenaltyWarning
+		}
 		entry = &penaltyEntry{
 			totalScore:    0,
 			currentLevel:  PenaltyWarning,

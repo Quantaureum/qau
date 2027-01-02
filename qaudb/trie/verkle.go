@@ -3183,8 +3183,11 @@ func (t *VerkleTree) proveWalk(node TreeNode, stem [StemSize]byte, key []byte, d
 		if bytes.Equal(n.Key, key) {
 			return n
 		}
-		// AUDIT (2026) R3-DATA-01: Check suffix-indexed values.
-		if n.SuffixValues != nil {
+		// AUDIT (2026) R3-DATA-01: Check suffix-indexed values, but only when
+		// the queried key shares this leaf's 31-byte stem. Matching by suffix
+		// alone would return a leaf for a completely different stem.
+		if n.SuffixValues != nil && len(n.Key) >= StemSize && len(stem) >= StemSize &&
+			bytes.Equal(n.Key[:StemSize], stem[:StemSize]) {
 			suffix := keyToSuffix(key)
 			if _, exists := n.SuffixValues[suffix]; exists {
 				return n

@@ -3434,8 +3434,9 @@ func (bp *BlockProducer) buildBlock(
 		// this set below).
 		var executedTxs []*encoding.Transaction
 		for _, tx := range txs {
-			// Safety check: stop if adding this tx would exceed block gas limit
-			if totalGasUsed+tx.GasLimit > bp.node.config.MaxGasLimit {
+			// Safety check: stop if adding this tx would exceed block gas limit.
+			// Compare without addition so a huge tx.GasLimit cannot wrap uint64.
+			if tx.GasLimit > bp.node.config.MaxGasLimit-totalGasUsed {
 				bpDebugLog("Block gas limit reached: %d + %d > %d, stopping\n",
 					totalGasUsed, tx.GasLimit, bp.node.config.MaxGasLimit)
 				break

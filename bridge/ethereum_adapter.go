@@ -407,7 +407,7 @@ func (e *ExternalChainAdapter) SetGasLimit(limit uint64, caller string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if caller != e.governanceAddress {
+	if e.governanceAddress == "" || caller != e.governanceAddress {
 		return fmt.Errorf("unauthorized: only governance address can set gas limit")
 	}
 
@@ -2083,7 +2083,13 @@ func parseEthAddressTopic(topic any) string {
 		return ""
 	}
 	topicStr = strings.TrimPrefix(topicStr, "0x")
-	if len(topicStr) < 64 {
+	if len(topicStr) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(topicStr); err != nil {
+		return ""
+	}
+	if strings.Trim(topicStr[:24], "0") != "" {
 		return ""
 	}
 	return "0x" + topicStr[24:]
