@@ -98,8 +98,11 @@ function quantityHex(v: unknown, field: string): string {
 }
 
 function hexToBytes(hex: string): Uint8Array {
-  let clean = hex.startsWith('0x') ? hex.slice(2) : hex;
+  let clean = hex.startsWith('0x') || hex.startsWith('0X') ? hex.slice(2) : hex;
   if (clean.length === 0) return new Uint8Array(0);
+  if (!/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error('Invalid hex string: contains non-hex characters');
+  }
   // Left-pad odd-length hex with a leading '0' so callers can pass `0x0` /
   // single-nibble values (Wallet.signTransaction emits `0x0` for zero value
   // and gasPrice via its bigIntToHex helper). Mirrors utils/hex.fromHex.

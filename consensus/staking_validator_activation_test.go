@@ -83,7 +83,7 @@ func TestActivateStakingValidator_PermanentlySlashedRejected(t *testing.T) {
 	}
 }
 
-func TestActivateStakingValidator_JailedRejectedUntilExpiry(t *testing.T) {
+func TestActivateStakingValidator_JailedRejectedFailClosed(t *testing.T) {
 	vm, addr := newStakingActivationValidator(t)
 	vm.SetCurrentBlockTime(1000)
 	vm.mu.Lock()
@@ -91,16 +91,23 @@ func TestActivateStakingValidator_JailedRejectedUntilExpiry(t *testing.T) {
 	vm.mu.Unlock()
 
 	if err := vm.ActivateStakingValidator(addr); err == nil {
-		t.Fatal("jailed validator must not be activated before jail expiry")
+		t.Fatal("jailed validator must not be activated")
 	}
-
+	// Even past the timestamp, activation must not consult wall-clock time or
+	// clear the slashing-owned jail flag; Unjail clears it.
 	vm.SetCurrentBlockTime(2001)
-	if err := vm.ActivateStakingValidator(addr); err != nil {
-		t.Fatalf("ActivateStakingValidator after jail expiry: %v", err)
+	if err := vm.ActivateStakingValidator(addr); err == nil {
+		t.Fatal("activation must stay fail-closed until the slashing subsystem clears the jail")
 	}
 	info, _ := vm.GetValidator(addr)
-	if !info.Active || info.JailedUntil != 0 {
-		t.Fatalf("expected active validator with cleared jail, got active=%v jailedUntil=%d", info.Active, info.JailedUntil)
+	if info.Active || info.JailedUntil != 2000 {
+		t.Fatalf("jail state mutated by activation: active=%v jailedUntil=%d", info.Active, info.JailedUntil)
+	}
+	vm.mu.Lock()
+	vm.validators[addr].JailedUntil = 0
+	vm.mu.Unlock()
+	if err := vm.ActivateStakingValidator(addr); err != nil {
+		t.Fatalf("ActivateStakingValidator after Unjail cleared jail: %v", err)
 	}
 }
 
@@ -114,17 +121,17 @@ func TestActivateStakingValidator_BelowMinStakeRejected(t *testing.T) {
 	}
 }
 
-func TestActivateStakingValidator_PreservesPendingDeactivation(t *testing.T) {
+func TestActivateStakingValidator_PendingDeactivationRejected(t *testing.T) {
 	vm, addr := newStakingActivationValidator(t)
 	vm.MarkPendingDeactivation(addr)
-	if err := vm.ActivateStakingValidator(addr); err != nil {
-		t.Fatalf("ActivateStakingValidator: %v", err)
+	if err := vm.ActivateStakingValidator(addr); err == nil {
+		t.Fatal("validator pending deactivation must not be activated")
 	}
-	// GetValidator's copy omits PendingDeactivation; inspect the stored entry.
 	vm.mu.RLock()
-	pending := vm.validators[addr].PendingDeactivation
+	info := vm.validators[addr]
+	pending, active := info.PendingDeactivation, info.Active
 	vm.mu.RUnlock()
-	if !pending {
-		t.Fatal("activation must not clear the slashing PendingDeactivation flag")
+	if !pending || active {
+		t.Fatalf("pending-deactivation state mutated: pending=%v active=%v", pending, active)
 	}
 }

@@ -4,6 +4,7 @@ package qtd
 import (
 	"crypto/subtle"
 	"fmt"
+	"math/bits"
 
 	"golang.org/x/crypto/sha3"
 
@@ -159,7 +160,7 @@ func PackGMQTDFullSignature(z PolyVec, hint PolyVec, ctilde [32]byte) []byte {
 }
 
 func CheckGMQTDFullSignature(pk *mode3.PublicKey, message, sig []byte) bool {
-	if len(sig) != 4064 {
+	if pk == nil || len(sig) != 4064 {
 		return false
 	}
 
@@ -185,9 +186,36 @@ func CheckGMQTDFullSignature(pk *mode3.PublicKey, message, sig []byte) bool {
 	if err != nil {
 		return false
 	}
+	t1Zero := true
+	for i := range t1 {
+		for j := 0; j < N; j++ {
+			if t1[i][j] != 0 {
+				t1Zero = false
+				break
+			}
+		}
+		if !t1Zero {
+			break
+		}
+	}
+	if t1Zero {
+		return false
+	}
 
 	z, err := VecFromBytes(zPacked, Dilithium3L)
 	if err != nil {
+		return false
+	}
+	// Module-SIS soundness bound: reject z outside the Dilithium3 rejection
+	// region ||z||_inf < gamma1 - beta.
+	if !CheckRejection(z, int64(Dilithium3Gamma1-Dilithium3Beta)) {
+		return false
+	}
+	hintCount := 0
+	for _, b := range hintBitmap {
+		hintCount += bits.OnesCount8(b)
+	}
+	if hintCount > Dilithium3Omega {
 		return false
 	}
 

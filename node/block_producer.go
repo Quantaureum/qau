@@ -4413,9 +4413,12 @@ func (bp *BlockProducer) postCommitBlock(
 		}
 	}
 
-	// Remove confirmed transactions from pool
+	// Remove confirmed transactions from pool. Only transactions actually
+	// included in newBlock may be removed: allTxs still contains initial pool
+	// candidates rejected during MEV replacement or the gas-limit cut, and
+	// evicting them dropped unmined user transactions.
 	if bp.node.txPool != nil {
-		for _, tx := range allTxs {
+		for _, tx := range newBlock.Transactions {
 			bp.node.txPool.Remove(tx.Hash())
 		}
 	}
@@ -4475,7 +4478,7 @@ func (bp *BlockProducer) signAndBroadcastCheckpoint(height uint64, blockHash, st
 		Height:    height,
 		BlockHash: blockHash,
 		StateRoot: stateRoot,
-		Timestamp: time.Now().Unix(),
+		Timestamp: int64(height),
 		Epoch:     height / bp.node.checkpointManager.Config().CheckpointInterval,
 	}
 

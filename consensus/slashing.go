@@ -1083,7 +1083,14 @@ func (sm *SlashingManager) slash(evidence *SlashingEvidence, timestamp int64) (*
 	offenseKey := sm.createOffenseKey(evidence)
 
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			sm.mu.Unlock()
+			locked = false
+		}
+	}
+	defer unlock()
 
 	// Check if already slashed
 	if sm.slashedOffenses[offenseKey] {
@@ -1186,30 +1193,24 @@ func (sm *SlashingManager) slash(evidence *SlashingEvidence, timestamp int64) (*
 			// pattern here. MarkPendingDeactivationAddr is in-memory only
 			// (no q.mu acquisition) so it can stay inline.
 			if sm.qpos != nil {
-				// MarkPendingDeactivationAddr only touches the
-				// pendingDeactivationAddrs map which uses its own mutex,
-				// not q.mu — safe to call inline.
-				sm.qpos.MarkPendingDeactivationAddr(evidence.ValidatorAddr)
-				// Queue the q.mu-acquiring call for the goroutine path.
+				// R1-A-05: both QPOS calls acquire q.mu. slash() holds sm.mu
+				// (normal lock order is q.mu -> sm.mu), so run them in the
+				// async goroutine below instead of inline.
 				addr := evidence.ValidatorAddr
-				// CONS- Capture permanent + jailUntil computed above
-				// and pass them to MarkValidatorSlashedByAddress so the QPOS
-				// entry correctly distinguishes permanent bans from temporary
-				// jails. Without this, every slash would be recorded as
-				// "temporary with jailUntil=0" — effectively no jail at all —
-				// allowing the validator to immediately unjail itself.
 				capturedPermanent := permanent
 				capturedJailUntil := jailUntil
+				qpos := sm.qpos
 				sm.pendingSlashedMu.Lock()
 				sm.pendingSlashedAddrs[addr] = true
 				sm.pendingSlashedMu.Unlock()
 				go func() {
 					defer func() {
 						if r := recover(); r != nil {
-							slashingLogger.Errorf("panic in SetActive-failure MarkValidatorSlashedByAddress goroutine for validator %x: %v", addr[:8], r)
+							slashingLogger.Errorf("panic in SetActive-failure MarkPendingDeactivationAddr goroutine for validator %x: %v", addr[:8], r)
 						}
 					}()
-					if err := sm.qpos.MarkValidatorSlashedByAddress(addr, capturedPermanent, capturedJailUntil); err != nil {
+					qpos.MarkPendingDeactivationAddr(addr)
+					if err := qpos.MarkValidatorSlashedByAddress(addr, capturedPermanent, capturedJailUntil); err != nil {
 						slashingLogger.Errorf("failed to sync slashed status to QPOS (SetActive failure path) for validator %x: %v", addr[:8], err)
 					} else {
 						sm.pendingSlashedMu.Lock()
@@ -1351,15 +1352,16 @@ func (sm *SlashingManager) slash(evidence *SlashingEvidence, timestamp int64) (*
 	// visibility. This is a best-effort recording — failures are logged but do
 	// NOT block the slashing. RecordSlashingExecution only records (no side
 	// effects), avoiding double-punishment.
+	// R1-A-05: release sm.mu before touching QPOS (lock order q.mu -> sm.mu)
+	// and keep the MinistryRevenue recording synchronous for callers.
+	unlock()
+
 	if sm.ministryRevenue != nil && sm.qpos != nil {
 		vs := sm.qpos.GetValidatorSet()
 		if vs != nil {
 			validatorIndex := vs.GetValidatorIndex(evidence.ValidatorAddr)
 			if validatorIndex >= 0 {
-				epoch := uint64(0)
-				if sm.qpos != nil {
-					epoch = sm.qpos.GetCurrentEpoch()
-				}
+				epoch := sm.qpos.GetCurrentEpoch()
 				if err := sm.ministryRevenue.RecordSlashingExecution(
 					sm.systemCaller, validatorIndex, evidence.Reason,
 					slashAmount, epoch, timestamp,
@@ -2960,16 +2962,23 @@ func (sm *SlashingManager) SubmitEvidence(evidence *SlashingEvidence, caller typ
 		if vs != nil {
 			index := vs.GetValidatorIndex(evidence.ValidatorAddr)
 			if index >= 0 && sm.qpos.IsSlashed(index) {
-				slashingLogger.Infof("validator %x already slashed by QPOS — recording offense only (no stake reduction)",
-					evidence.ValidatorAddr[:8])
-				sm.RecordOffenseOnly(evidence.ValidatorAddr, evidence.Reason, evidence.Height)
-				return &SlashingRecord{
-					ValidatorAddr: evidence.ValidatorAddr,
-					Reason:        evidence.Reason,
-					Height:        evidence.Height,
-					Timestamp:     timestamp,
-					Jailed:        true,
-				}, nil
+				// A temporary jail (e.g. 1% downtime slash) must not shield a
+				// validator from later permanent-ban evidence. Only skip when
+				// QPOS already holds a permanent slash, or when this evidence is
+				// itself non-permanent (double-punishment guard).
+				if sm.qpos.IsPermanentlySlashed(index) || !PermanentSlashEvidenceReason(evidence.Reason) {
+					slashingLogger.Infof("validator %x already slashed by QPOS — recording offense only (no stake reduction)",
+						evidence.ValidatorAddr[:8])
+					sm.RecordOffenseOnly(evidence.ValidatorAddr, evidence.Reason, evidence.Height)
+					return &SlashingRecord{
+						ValidatorAddr: evidence.ValidatorAddr,
+						Reason:        evidence.Reason,
+						Height:        evidence.Height,
+						Timestamp:     timestamp,
+						Jailed:        true,
+					}, nil
+				}
+				slashingLogger.Infof("validator %x temporarily jailed in QPOS — proceeding with permanent slash", evidence.ValidatorAddr[:8])
 			}
 		}
 	}

@@ -1801,8 +1801,12 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 			// epoch-unlock attack.
 			var verifyErr error
 			if qv, ok := electionVerifier.(*QPOSElectionVerifier); ok {
-				allowHeal := !qv.LocalAccumulatorMatchesHeader(parent)
-				verifyErr = qv.VerifyProposerWithHeal(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch, allowHeal)
+				// R2-C-07: do not enable the persistent-reject heal from block
+				// validation. The tip-scoped accumulator comparison cannot
+				// distinguish a legitimately older mid-epoch parent from a
+				// polluted local schedule, so allowing heal let mismatching
+				// blocks trip healedEpochs. Fail closed on proposer mismatch.
+				verifyErr = qv.VerifyProposerWithHeal(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch, false)
 			} else {
 				verifyErr = electionVerifier.VerifyProposer(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch)
 			}
@@ -2820,6 +2824,11 @@ func (v *BlockValidator) ValidateProposerEligibility(header *encoding.BlockHeade
 	v.mu.RUnlock()
 	if ev == nil {
 		return nil
+	}
+	// R2-C-07: skeleton headers arrive before anchor/timestamp validation, so
+	// this path must never mutate persistent heal state (healedEpochs).
+	if qv, ok := ev.(*QPOSElectionVerifier); ok {
+		return qv.VerifyProposerWithHeal(header.ProposerAddr, header.Slot, header.Epoch, false)
 	}
 	return ev.VerifyProposer(header.ProposerAddr, header.Slot, header.Epoch)
 }

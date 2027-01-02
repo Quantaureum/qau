@@ -135,8 +135,33 @@ func TestActivateScheduledValidator_SafetyChecks(t *testing.T) {
 			t.Fatal("failed activation must leave the validator pending for retry")
 		}
 		vm.SetCurrentBlockTime(2001)
+		if err := vm.ActivateScheduledValidator(addr, 14, nil); err == nil {
+			t.Fatal("activation must stay fail-closed until the slashing subsystem clears the jail")
+		}
+		vm.mu.Lock()
+		vm.validators[addr].JailedUntil = 0
+		vm.mu.Unlock()
 		if err := vm.ActivateScheduledValidator(addr, 14, nil); err != nil {
-			t.Fatalf("activation after jail expiry: %v", err)
+			t.Fatalf("activation after jail cleared: %v", err)
+		}
+	})
+
+	t.Run("pending deactivation", func(t *testing.T) {
+		vm := NewValidatorManager()
+		addr := newQueueTestValidator(t, vm)
+		if err := vm.ScheduleActivation(addr, 14); err != nil {
+			t.Fatalf("ScheduleActivation: %v", err)
+		}
+		vm.MarkPendingDeactivation(addr)
+		if err := vm.ActivateScheduledValidator(addr, 14, nil); err == nil {
+			t.Fatal("validator pending deactivation must not be activated from queue")
+		}
+		vm.mu.RLock()
+		info := vm.validators[addr]
+		pending, active, stillQueued := info.PendingDeactivation, info.Active, info.ActivationPending
+		vm.mu.RUnlock()
+		if !pending || active || !stillQueued {
+			t.Fatalf("pending-deactivation activation state changed: pending=%v active=%v queued=%v", pending, active, stillQueued)
 		}
 	})
 

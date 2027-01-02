@@ -329,7 +329,11 @@ func (mr *MinistryRevenue) ExecuteSlashing(caller types.Address, validatorIndex 
 				// `height`. The key mismatch defeated the guard. Now we pass
 				// `offenseHeight` (the block height at which the offense
 				// occurred), matching the key used by SubmitEvidence → slash.
-				if mr.qpos.IsSlashed(validatorIndex) {
+				permanent := reason == SlashingReasonDoubleSigning ||
+					reason == SlashingReasonSurroundVote ||
+					reason == SlashingReasonDoubleVote
+				// A temporary jail must not block a later permanent slash.
+				if mr.qpos.IsSlashed(validatorIndex) && (mr.qpos.IsPermanentlySlashed(validatorIndex) || !permanent) {
 					mr.errors++
 					return nil, fmt.Errorf("validator %d already slashed by QPOS — refusing double punishment (GOV B-1)", validatorIndex)
 				}
@@ -360,9 +364,6 @@ func (mr *MinistryRevenue) ExecuteSlashing(caller types.Address, validatorIndex 
 				// temporary jails, matching the SlashingManager.slash() path.
 				// Without this, every ministry-driven slash would be recorded
 				// as a temporary jail and could be cleared by Unjail.
-				permanent := reason == SlashingReasonDoubleSigning ||
-					reason == SlashingReasonSurroundVote ||
-					reason == SlashingReasonDoubleVote
 				var jailUntil int64
 				if sm := mr.qpos.slashingManager; sm != nil && sm.params != nil {
 					if sm.params.JailDuration > 0 && now.Unix() > math.MaxInt64-sm.params.JailDuration {

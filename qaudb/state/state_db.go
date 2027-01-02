@@ -2898,7 +2898,11 @@ func serializeAccount(acc *Account) ([]byte, error) {
 func (s *StateDB) Copy() *StateDB {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.copyLocked()
+}
 
+// copyLocked is the body of Copy; the caller must hold s.mu (read or write).
+func (s *StateDB) copyLocked() *StateDB {
 	newState := &StateDB{
 		db:                  s.db,
 		durableDisk:         s.durableDisk,
@@ -3031,33 +3035,47 @@ func deepCopyStateSnapshots(src map[uint64]types.Hash) map[uint64]types.Hash {
 func (s *StateDB) CopyForBuild() *StateDB {
 	s.mu.RLock()
 	base, parentBuffer, alreadyProvisional := s.db, s.capture, s.provisional
-	s.mu.RUnlock()
-
-	c := s.Copy()
-	if c == nil {
-		return nil
-	}
 
 	// A build copy taken from a build copy keeps buffering into the same write
-	// set — Copy() already carried the parent's buffer over as s.db, so only the
-	// bookkeeping has to be re-attached. Silently starting a fresh buffer here
-	// would strand the parent copy's staged block.
+	// set — the copy already carries the parent's buffer over as s.db, so only
+	// the bookkeeping has to be re-attached.
 	if alreadyProvisional {
+		c := s.copyLocked()
+		outerAnchor := s.buildAnchor
+		s.mu.RUnlock()
+		if c == nil {
+			return nil
+		}
 		c.provisional = true
 		c.capture = parentBuffer
 		// R8-01: the fence has to be the one the OUTER copy captured against the
 		// real base: this copy's writes land in the shared buffer, and promoting it
 		// replays that buffer onto the base, so its staleness is the outer copy's
 		// staleness.
-		c.buildAnchor = s.buildAnchor
+		c.buildAnchor = outerAnchor
 		return c
 	}
 
-	// R8-01: remember what the base reports as durable RIGHT NOW. Promote
-	// refuses to replay unless it still reports the same thing — otherwise this
-	// copy's data would be written on top of a state that has moved on (a block
-	// imported by the sync path, or a fork rollback).
-	c.buildAnchor = readDurableAnchor(base)
+	// R2-C-01 / R1-C-01 TOCTOU fix: take the copy while holding the durable
+	// writer gate (lock order StateDB.mu -> durableDisk.gate) and read the
+	// durable anchor under the same gate. Previously Copy() and
+	// readDurableAnchor() were separated by an unlock, so a concurrent commit
+	// from another StateDB could pair an old in-memory snapshot with a newer
+	// anchor and bypass Promote's staleness fence.
+	unlockGate := s.lockDurableGate()
+	c := s.copyLocked()
+	var anchor durableAnchor
+	if c != nil {
+		anchor = readDurableAnchor(base)
+	}
+	unlockGate()
+	s.mu.RUnlock()
+	if c == nil {
+		return nil
+	}
+	// R8-01: remember what the base reported as durable at snapshot time.
+	// Promote refuses to replay unless it still reports the same thing.
+	c.buildAnchor = anchor
 
 	buffer := db.NewCapture(base)
 	c.db = buffer
@@ -3351,7 +3369,27 @@ func (s *StateDB) RevertToSnapshot(id int) {
 	// audit-fix CRITICAL: deep-copy to prevent aliasing
 	// Previous code directly assigned snapshot maps to dirty state, causing
 	// subsequent modifications to corrupt the snapshot data.
+	// R24-CRITICAL: accountCache and dirtyAccounts can share *Account pointers
+	// (getAccountLocked returns the cached pointer, which SetBalance/SetNonce
+	// mutate in place and store in dirtyAccounts). Restoring dirtyAccounts
+	// alone leaves the reverted mutations visible through the cache. Drop
+	// cache entries whose dirty state existed only after the snapshot and
+	// re-point cached entries at the restored copies.
+	oldDirty := s.dirtyAccounts
 	s.dirtyAccounts = s.deepCopyAccountsMap(snap.dirtyAccounts)
+	for addr := range oldDirty {
+		if _, stillDirty := s.dirtyAccounts[addr]; !stillDirty {
+			delete(s.accountCache, addr)
+			delete(s.cacheAccessTime, addr)
+		}
+	}
+	for addr, acc := range s.dirtyAccounts {
+		if _, cached := s.accountCache[addr]; cached {
+			accCopy := *acc
+			accCopy.Balance = new(big.Int).Set(acc.Balance)
+			s.accountCache[addr] = &accCopy
+		}
+	}
 	s.dirtyStorage = s.deepCopyStorageMap(snap.dirtyStorage)
 	// STATE- (2026-07-20): Restore storageCache to its state at
 	// snapshot time. Without this, cache entries populated during the
@@ -5701,7 +5739,12 @@ func (s *StateDB) FinalizeSelfDestructs() (int, error) {
 		return 0, nil
 	}
 	count := 0
+	addrs := make([]types.Address, 0, len(s.selfDestructs))
 	for addr := range s.selfDestructs {
+		addrs = append(addrs, addr)
+	}
+	sort.Slice(addrs, func(i, j int) bool { return bytes.Compare(addrs[i][:], addrs[j][:]) < 0 })
+	for _, addr := range addrs {
 		acc, err := s.getAccountLocked(addr)
 		if err != nil {
 			if err == ErrAccountNotFound {

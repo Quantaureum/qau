@@ -79,6 +79,9 @@ func (n *Node) syncStakingValidatorQueued(tx *encoding.Transaction, totalStake *
 	exists := err == nil && info != nil
 
 	if exists && info.Active {
+		if syncErr := n.validatorManager.SyncStakeFromChain(tx.From, totalStake); syncErr != nil {
+			nodeLog.Warn("Failed to sync validator stake in ValidatorManager: addr=%x, err=%v", tx.From[:8], syncErr)
+		}
 		if qpos != nil {
 			if added := qpos.AddStakingValidator(tx.From, totalStake); added {
 				nodeLog.Info("🟢 New validator added to QPOS set: addr=%x, stake=%s", tx.From[:8], totalStake.String())
@@ -95,6 +98,9 @@ func (n *Node) syncStakingValidatorQueued(tx *encoding.Transaction, totalStake *
 	}
 
 	if exists && info.ActivationPending {
+		if syncErr := n.validatorManager.SyncStakeFromChain(tx.From, totalStake); syncErr != nil {
+			nodeLog.Warn("Failed to sync pending validator stake in ValidatorManager: addr=%x, err=%v", tx.From[:8], syncErr)
+		}
 		nodeLog.Info("⏳ Validator activation pending: stake top-up recorded in ledger (QPOS update deferred): addr=%x totalStake=%s activationEpoch=%d",
 			tx.From[:8], totalStake.String(), info.ActivationEpoch)
 		return
@@ -206,4 +212,75 @@ func sortedQueueActivatedAddrs(addrs []types.Address, epochs map[types.Address]u
 		return bytes.Compare(out[i][:], out[j][:]) < 0
 	})
 	return out
+}
+
+// syncStakingValidatorLegacy mirrors one successful legacy stake transaction
+// (queue gate not active at this block epoch). ValidatorManager validation now
+// happens BEFORE QPOS admission: an invalid public key or failed AddValidator/
+// activation must not leave a validator in the consensus set without a
+// matching ValidatorManager entry. Existing validators get their VM stake
+// synchronised with the chain ledger on top-ups and re-stakes.
+func (n *Node) syncStakingValidatorLegacy(tx *encoding.Transaction, totalStake *big.Int, header *encoding.BlockHeader) {
+	if tx == nil || header == nil {
+		return
+	}
+	qpos := n.qposForVK()
+	vm := n.validatorManager
+	if vm == nil {
+		if qpos != nil {
+			qpos.AddStakingValidator(tx.From, totalStake)
+			if len(tx.PublicKey) > 0 {
+				qpos.AttachValidatorPublicKey(tx.From, tx.PublicKey)
+			}
+		}
+		return
+	}
+
+	info, err := vm.GetValidator(tx.From)
+	exists := err == nil && info != nil
+	if !exists {
+		if len(tx.PublicKey) == 0 {
+			nodeLog.Warn("Staking tx has no public key, cannot register validator in ValidatorManager: addr=%x", tx.From[:8])
+			return
+		}
+		pubKey, pkErr := crypto.PublicKeyFromBytes(tx.PublicKey)
+		if pkErr != nil {
+			nodeLog.Error("Failed to parse validator public key from staking tx: addr=%x, err=%v", tx.From[:8], pkErr)
+			return
+		}
+		if vmErr := vm.AddValidator(tx.From, tx.From, pubKey, totalStake, 100, header.Height); vmErr != nil {
+			nodeLog.Error("Failed to add validator to ValidatorManager: addr=%x, err=%v", tx.From[:8], vmErr)
+			return
+		}
+		nodeLog.Info("🔐 New validator registered in ValidatorManager: addr=%x, stake=%s", tx.From[:8], totalStake.String())
+		if saErr := vm.ActivateStakingValidator(tx.From); saErr != nil {
+			nodeLog.Error("Failed to activate validator: addr=%x, err=%v", tx.From[:8], saErr)
+			return
+		}
+		nodeLog.Info("✅ Validator activated: addr=%x", tx.From[:8])
+	} else {
+		if syncErr := vm.SyncStakeFromChain(tx.From, totalStake); syncErr != nil {
+			nodeLog.Warn("Failed to sync validator stake in ValidatorManager: addr=%x, err=%v", tx.From[:8], syncErr)
+		}
+		if !info.Active {
+			if saErr := vm.ActivateStakingValidator(tx.From); saErr != nil {
+				nodeLog.Warn("Failed to reactivate validator in ValidatorManager: addr=%x, err=%v", tx.From[:8], saErr)
+				return
+			}
+			nodeLog.Info("✅ Validator reactivated in ValidatorManager: addr=%x", tx.From[:8])
+		}
+	}
+
+	if qpos != nil {
+		if added := qpos.AddStakingValidator(tx.From, totalStake); added {
+			nodeLog.Info("🟢 New validator added to QPOS set: addr=%x, stake=%s", tx.From[:8], totalStake.String())
+		} else {
+			nodeLog.Info("🔄 Existing validator stake updated in QPOS: addr=%x, stake=%s", tx.From[:8], totalStake.String())
+		}
+		if len(tx.PublicKey) > 0 {
+			if qpos.AttachValidatorPublicKey(tx.From, tx.PublicKey) {
+				nodeLog.Info("🔏 Validator identity key attached to QPOS set: addr=%x", tx.From[:8])
+			}
+		}
+	}
 }
