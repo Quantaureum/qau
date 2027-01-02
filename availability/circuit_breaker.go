@@ -143,12 +143,29 @@ func (cb *CircuitBreaker) allowRequest() bool {
 
 // allowHalfOpenRequest checks if a request should be allowed in half-open state
 func (cb *CircuitBreaker) allowHalfOpenRequest() bool {
-	current := cb.halfOpenRequests.Add(1)
-	if current > int32(cb.config.MaxConcurrent) { //nolint:gosec,G115
-		cb.halfOpenRequests.Add(-1)
-		return false
+	for {
+		current := cb.halfOpenRequests.Load()
+		if current >= int32(cb.config.MaxConcurrent) { //nolint:gosec,G115
+			return false
+		}
+		if cb.halfOpenRequests.CompareAndSwap(current, current+1) {
+			return true
+		}
 	}
-	return true
+}
+
+// releaseHalfOpen decrements the in-flight half-open counter without ever
+// underflowing when a concurrent state transition reset the counter.
+func (cb *CircuitBreaker) releaseHalfOpen() {
+	for {
+		current := cb.halfOpenRequests.Load()
+		if current <= 0 {
+			return
+		}
+		if cb.halfOpenRequests.CompareAndSwap(current, current-1) {
+			return
+		}
+	}
 }
 
 // recordResult records the result of a request
@@ -156,7 +173,7 @@ func (cb *CircuitBreaker) recordResult(err error) {
 	state := CircuitState(cb.state.Load())
 
 	if state == CircuitHalfOpen {
-		cb.halfOpenRequests.Add(-1)
+		cb.releaseHalfOpen()
 	}
 
 	if err != nil {
@@ -202,18 +219,22 @@ func (cb *CircuitBreaker) recordSuccess() {
 
 // transitionTo transitions to a new state
 func (cb *CircuitBreaker) transitionTo(newState CircuitState) {
-	oldState := CircuitState(cb.state.Swap(int32(newState)))
-
-	if oldState != newState {
+	for {
+		oldState := CircuitState(cb.state.Load())
+		if oldState == newState {
+			return
+		}
+		if !cb.state.CompareAndSwap(int32(oldState), int32(newState)) {
+			continue
+		}
 		// Reset counters on state change
 		cb.failures.Store(0)
 		cb.successes.Store(0)
 		cb.halfOpenRequests.Store(0)
-
-		// Call state change callback
 		if cb.config.OnStateChange != nil {
 			cb.config.OnStateChange(cb.config.Name, oldState, newState)
 		}
+		return
 	}
 }
 

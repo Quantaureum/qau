@@ -119,6 +119,12 @@ Supports both plaintext (dilithium3:hex...) and encrypted JSON formats.`,
 }
 
 // deployValidatorKey reads a local key file and deploys it to a remote server via SSH.
+// shellQuote returns s as a POSIX single-quoted shell word so operator-supplied
+// remote paths cannot inject commands into the SSH shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
 func deployValidatorKey(keyFile, serverIP, sshKeyFile, sshUser, remotePath string, restart, backup bool) error {
 	// 1. Read and validate the local key file
 	_, address, err := readAndValidateKeyFile(keyFile)
@@ -141,7 +147,7 @@ func deployValidatorKey(keyFile, serverIP, sshKeyFile, sshUser, remotePath strin
 	// 3. Backup existing key if requested
 	if backup {
 		backupPath := remotePath + ".bak"
-		cmd := fmt.Sprintf("cp %s %s 2>/dev/null || true", remotePath, backupPath)
+		cmd := fmt.Sprintf("cp %s %s 2>/dev/null || true", shellQuote(remotePath), shellQuote(backupPath))
 		if err := sshRun(client, cmd); err != nil {
 			fmt.Printf("Warning: backup failed: %v\n", err)
 		} else {
@@ -163,7 +169,7 @@ func deployValidatorKey(keyFile, serverIP, sshKeyFile, sshUser, remotePath strin
 	}
 
 	session.Stdin = bytes.NewReader(origData)
-	err = session.Run(fmt.Sprintf("cat > %s && chmod 600 %s", remotePath, remotePath))
+	err = session.Run(fmt.Sprintf("cat > %s && chmod 600 %s", shellQuote(remotePath), shellQuote(remotePath)))
 	session.Close()
 
 	if err != nil {

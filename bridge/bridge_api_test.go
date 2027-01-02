@@ -100,7 +100,14 @@ func TestBRDG_R7_04_ClientIP(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			api := NewBridgeAPI(qb, nil, nil, nil, "test-key")
-			api.SetTrustProxy(c.trustProxy)
+			if c.trustProxy {
+				// Explicit proxy allowlist is required; direct peer is 10.0.0.1 when XFF is tested.
+				if c.xff != "" {
+					api.SetTrustedProxies([]string{"10.0.0.1"})
+				} else {
+					api.SetTrustProxy(true)
+				}
+			}
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			req.RemoteAddr = c.remote
 			if c.xff != "" {

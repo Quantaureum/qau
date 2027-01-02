@@ -191,7 +191,13 @@ var errDefiSignatureMismatch = errors.New("signature verification failed")
 //
 //	"QAU-" + method + "|" + chainID + "|" + user + "|" + nonce + "|" + defiAuthParams(...)
 func defiAuthParams(fields ...string) string {
-	return strings.Join(fields, "|")
+	escaped := make([]string, len(fields))
+	for i, f := range fields {
+		f = strings.ReplaceAll(f, "\\", "\\\\")
+		f = strings.ReplaceAll(f, "|", "\\|")
+		escaped[i] = f
+	}
+	return strings.Join(escaped, "|")
 }
 
 // minLPTokensField renders an optional *big.Int slippage bound as a

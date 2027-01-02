@@ -67,6 +67,7 @@ type P2PDKGTransport struct {
 	resolvePeer func(participantID int) (p2p.PeerID, bool)
 
 	mu          sync.Mutex
+	digests     map[int]*qtd.Round1CommitmentMessage
 	commitments map[int]*qtd.Round1CommitmentMessage
 	shares      map[int]*qtd.Round1OpenMessage
 	waitTimeout time.Duration
@@ -80,6 +81,7 @@ func NewP2PDKGTransport(host *p2p.Host, participantID int, sessionID []byte) *P2
 		host:          host,
 		participantID: participantID,
 		sessionID:     append([]byte(nil), sessionID...),
+		digests:       make(map[int]*qtd.Round1CommitmentMessage),
 		commitments:   make(map[int]*qtd.Round1CommitmentMessage),
 		shares:        make(map[int]*qtd.Round1OpenMessage),
 		waitTimeout:   dkgDefaultWaitTimeout,
@@ -264,6 +266,23 @@ func (t *P2PDKGTransport) SendCommitment(peerID int, msg *qtd.Round1CommitmentMe
 	return nil
 }
 
+// SendCommitDigest broadcasts the commit-phase digest over the same DKG
+// commitment message type; the payload carries DigestOnly=true so the
+// receiver routes it into the digest buffer instead of the commitment buffer.
+func (t *P2PDKGTransport) SendCommitDigest(peerID int, msg *qtd.Round1CommitmentMessage) error {
+	if t.host == nil {
+		return fmt.Errorf("p2p dkg transport: no P2P host wired; cannot send commit digest to participant %d", peerID)
+	}
+	data, err := marshalDKGEnvelope(t.sessionID, msg)
+	if err != nil {
+		return fmt.Errorf("p2p dkg transport: marshal commit digest: %w", err)
+	}
+	if err := t.host.BroadcastTSS(p2p.MsgTypeTSSDKGCommitment, data); err != nil {
+		return fmt.Errorf("p2p dkg transport: broadcast commit digest: %w", err)
+	}
+	return nil
+}
+
 // SendShare delivers the Round1 open + Shamir share point-to-point to the
 // recipient participant. Shares are private key material — they MUST NOT be
 // broadcast. The recipient is resolved to a P2P peer via SetPeerResolver and
@@ -300,6 +319,10 @@ func (t *P2PDKGTransport) IngestCommitment(msg *qtd.Round1CommitmentMessage) {
 	if msg == nil || msg.ParticipantID <= 0 {
 		return
 	}
+	if msg.DigestOnly {
+		t.digests[msg.ParticipantID] = msg
+		return
+	}
 	t.commitments[msg.ParticipantID] = msg
 }
 
@@ -328,6 +351,43 @@ func (t *P2PDKGTransport) WaitCommitments(ctx context.Context, total int) (map[i
 // participant ID.
 func (t *P2PDKGTransport) WaitShares(ctx context.Context, total int) (map[int]*qtd.Round1OpenMessage, error) {
 	return t.waitShares(ctx, total, t.currentWaitTimeout())
+}
+
+// WaitCommitDigests blocks until the total-1 commit digests from other
+// participants arrive, the wait timeout expires, or ctx is canceled.
+func (t *P2PDKGTransport) WaitCommitDigests(ctx context.Context, total int) (map[int]*qtd.Round1CommitmentMessage, error) {
+	timeout := t.currentWaitTimeout()
+	deadline := time.Now().Add(timeout)
+	for {
+		t.mu.Lock()
+		others := 0
+		for pid := range t.digests {
+			if pid != t.participantID {
+				others++
+			}
+		}
+		if others >= total-1 {
+			out := make(map[int]*qtd.Round1CommitmentMessage, total-1)
+			for pid, m := range t.digests {
+				if pid != t.participantID {
+					out[pid] = m
+				}
+			}
+			t.mu.Unlock()
+			return out, nil
+		}
+		t.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("p2p dkg transport: commit digest wait canceled (have %d/%d): %w", others, total-1, err)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("p2p dkg transport: timed out waiting for %d commit digests (have %d)", total-1, others)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(dkgWaitPollInterval):
+		}
+	}
 }
 
 func (t *P2PDKGTransport) waitCommitments(ctx context.Context, total int, timeout time.Duration) (map[int]*qtd.Round1CommitmentMessage, error) {

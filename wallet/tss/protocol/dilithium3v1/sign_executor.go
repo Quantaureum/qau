@@ -1160,6 +1160,9 @@ func signingExecutorCombine(
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %v", errInvalidSigningAttempt, err)
 	}
+	if vectorT1AllZero(t1) {
+		return nil, "", fmt.Errorf("%w: degenerate all-zero t1 public key", errInvalidSigningAttempt)
+	}
 	var hints HintVector
 	weight := 0
 	for row := 0; row < K; row++ {

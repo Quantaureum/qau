@@ -372,10 +372,11 @@ func TestMinistryJusticeResolveDispute_RollbackOnSlashingFailure(t *testing.T) {
 		t.Fatalf("precondition: status = %v, want Verified", c.Status)
 	}
 
-	// Step 3: Pre-mark validator as slashed so ExecuteSlashing's
-	// double-punishment guard triggers.
+	// Step 3: Pre-mark validator as PERMANENTLY slashed so ExecuteSlashing's
+	// double-punishment guard triggers (a temporary jail must not shield a
+	// validator from a later permanent slash; R1-A-01).
 	// CONS-R12-002: slashedValidators now stores *SlashedEntry.
-	qpos.slashedValidators[1] = &SlashedEntry{Epoch: 0} // validator index 1 already slashed
+	qpos.slashedValidators[1] = &SlashedEntry{Epoch: 0, Permanent: true} // validator index 1 already permanently slashed
 
 	// Step 4: ResolveDispute should fail because ExecuteSlashing detects
 	// the validator is already slashed (double-punishment guard GOV B-1).

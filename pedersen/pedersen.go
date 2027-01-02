@@ -102,8 +102,18 @@ func (gen *Generator) ScalarMulCommitment(c *Commitment, scalar *big.Int) *Commi
 }
 
 func (gen *Generator) VerifyBalance(inputCommitments, outputCommitments []*Commitment, feeCommitment *Commitment) bool {
-	if len(inputCommitments) == 0 {
+	if len(inputCommitments) == 0 || feeCommitment == nil {
 		return false
+	}
+	for _, c := range inputCommitments {
+		if c == nil {
+			return false
+		}
+	}
+	for _, c := range outputCommitments {
+		if c == nil {
+			return false
+		}
 	}
 
 	var inputSum bls12381.G1Affine

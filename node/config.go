@@ -235,6 +235,11 @@ type Config struct {
 	// network — a divergent value changes the accepted block set at the
 	// activation epoch and forks the chain. See consensus_hardening.go.
 	ConsensusHardeningActivationEpoch uint64 `json:"consensusHardeningActivationEpoch,omitempty"`
+	// SlashingEvidenceV2ActivationEpoch is the first epoch at which slashing
+	// evidence verification honors rotated session keys and cross-slot
+	// attestation conflicts. Zero uses the compiled-in mainnet default;
+	// non-mainnet networks default to legacy verification.
+	SlashingEvidenceV2ActivationEpoch uint64 `json:"slashingEvidenceV2ActivationEpoch,omitempty"`
 	// R123-GHSA-x52v: first epoch at which QTD seal signatures bind the sealer
 	// list into the signed message. 0 / unset = bound from epoch 0
 	// (fail-closed). MUST be identical on every node of the network — seal
@@ -1031,26 +1036,27 @@ func DefaultConfig() *Config {
 		// mainnet is below this at the time of the upgrade and every node
 		// must carry the same value before the epoch boundary.
 		EpochRewardsCanonicalOrderActivationEpoch: DefaultCanonicalOrderActivationEpoch,
-		ListenAddr:      "127.0.0.1:9000", // FIX: bind to localhost by default; use 0.0.0.0:9000 + ExternalIP for production
-		MaxPeers:        50,
-		EnableDHT:       true, // Enable DHT discovery by default (like Ethereum discv4)
-		NodeDBPath:      "",   // Empty = auto-derive from DataDir
-		RPCEnabled:      true,
-		RPCAuthEnabled:  true,
-		RPCAddr:         "127.0.0.1:8545", // bind loopback by default; use 0.0.0.0 only behind a reverse proxy with TLS
-		WSEnabled:       true,
-		WSAddr:          "127.0.0.1:8546",
-		MetricsEnabled:  true,
-		MetricsAddr:     "127.0.0.1:9090", // MED-003 FIX: bind to localhost only; 0.0.0.0 would expose metrics publicly
-		MetricsPath:     "/metrics",
-		FrontendEnabled: true,
-		FrontendAddr:    "127.0.0.1:8088",
-		HealthEnabled:   true,
-		HealthAddr:      "127.0.0.1:8080",
-		CacheSize:       512,
-		MaxGasLimit:     30000000,
-		LogLevel:        "info",
-		LogFormat:       "json",
+		ListenAddr:                  "127.0.0.1:9000", // FIX: bind to localhost by default; use 0.0.0.0:9000 + ExternalIP for production
+		MaxPeers:                    50,
+		EnableDHT:                   true, // Enable DHT discovery by default (like Ethereum discv4)
+		NodeDBPath:                  "",   // Empty = auto-derive from DataDir
+		RPCEnabled:                  true,
+		RPCAuthEnabled:              true,
+		RPCAddr:                     "127.0.0.1:8545", // bind loopback by default; use 0.0.0.0 only behind a reverse proxy with TLS
+		WSEnabled:                   true,
+		WSAddr:                      "127.0.0.1:8546",
+		MetricsEnabled:              true,
+		MetricsAddr:                 "127.0.0.1:9090", // MED-003 FIX: bind to localhost only; 0.0.0.0 would expose metrics publicly
+		MetricsPath:                 "/metrics",
+		FrontendEnabled:             true,
+		FrontendAddr:                "127.0.0.1:8088",
+		HealthEnabled:               true,
+		HealthAddr:                  "127.0.0.1:8080",
+		CacheSize:                   512,
+		MaxGasLimit:                 30000000,
+		MultisigV2GasPricingEnabled: true,
+		LogLevel:                    "info",
+		LogFormat:                   "json",
 		// AUDIT (2026) NODE-04: GenesisFile defaults to empty so that
 		// ResolveNetworkConfig can select the correct genesis file based on
 		// the Network field (dev/testnet/mainnet). A non-empty default like

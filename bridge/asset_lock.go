@@ -1264,6 +1264,17 @@ func (alm *AssetLockManager) UnlockAsset(ctx context.Context, lockID string, bur
 	assetType := string(lock.AssetType)
 	amountStr := lock.Amount.String()
 
+	// R1-F-01: globally consume the burn proof before submitting the unlock so
+	// the same target-chain burn transaction cannot later be replayed to
+	// RefundFailedLockWithBurnProof (which claims the same registry key) for a
+	// second release of source-chain reserves. Same-lock retries remain
+	// idempotent (claim is bound to this lockID).
+	if alm.burnRegistry != nil {
+		if claimErr := alm.burnRegistry.claim(lock.TargetChain, strings.ToLower(strings.TrimSpace(resolvedBurnHash)), lock.ID, time.Now()); claimErr != nil {
+			return fmt.Errorf("unlock refused: burn proof already consumed: %w", claimErr)
+		}
+	}
+
 	msg := &BridgeMessage{
 		ID:            lock.ID + "-unlock",
 		SourceChain:   lock.TargetChain,
@@ -1447,9 +1458,9 @@ func (alm *AssetLockManager) StartTimeoutWatcher(ctx context.Context, pollInterv
 	}
 	alm.timeoutStop = make(chan struct{})
 	alm.timeoutOn = true
+	alm.timeoutWG.Add(1)
 	alm.mu.Unlock()
 
-	alm.timeoutWG.Add(1)
 	go alm.timeoutWatcherLoop(ctx, pollInterval)
 	return nil
 }

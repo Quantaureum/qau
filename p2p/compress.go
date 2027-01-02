@@ -4,7 +4,6 @@ package p2p
 
 import (
 	"errors"
-	"sync"
 
 	"github.com/golang/snappy"
 )
@@ -44,98 +43,42 @@ type Compressor interface {
 // SnappyCompressor implements Compressor using Snappy compression algorithm.
 // Snappy is optimized for speed rather than compression ratio, making it
 // ideal for P2P message compression where latency is critical.
-type SnappyCompressor struct {
-	mu sync.Mutex
-	// encodeBuffer is reused for encoding to reduce allocations
-	encodeBuffer []byte
-	// decodeBuffer is reused for decoding to reduce allocations
-	decodeBuffer []byte
-}
+type SnappyCompressor struct{}
 
-// NewSnappyCompressor creates a new SnappyCompressor instance
-func NewSnappyCompressor() *SnappyCompressor {
-	return &SnappyCompressor{
-		encodeBuffer: make([]byte, 0, 64*1024), // 64KB initial capacity
-		decodeBuffer: make([]byte, 0, 64*1024), // 64KB initial capacity
-	}
-}
+// NewSnappyCompressor creates a new SnappyCompressor instance.
+func NewSnappyCompressor() *SnappyCompressor { return &SnappyCompressor{} }
 
-// Compress compresses the input data using Snappy algorithm.
-// Returns the compressed data or an error if compression fails.
-// Thread-safe: protected by internal mutex.
+// Compress compresses the input data using Snappy algorithm. The encoder is
+// stateless and allocates per call, avoiding a global mutex and giant retained
+// scratch buffers.
 func (c *SnappyCompressor) Compress(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, ErrEmptyData
 	}
-
 	if len(data) > MaxCompressSize {
 		return nil, ErrDataTooLarge
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Calculate the maximum encoded length
-	maxLen := snappy.MaxEncodedLen(len(data))
-
-	// Ensure buffer has sufficient capacity
-	if cap(c.encodeBuffer) < maxLen {
-		c.encodeBuffer = make([]byte, maxLen)
-	} else {
-		c.encodeBuffer = c.encodeBuffer[:maxLen]
-	}
-
-	// Compress the data
-	compressed := snappy.Encode(c.encodeBuffer, data)
-
-	// Return a copy to avoid buffer reuse issues
-	result := make([]byte, len(compressed))
-	copy(result, compressed)
-
-	return result, nil
+	return snappy.Encode(nil, data), nil
 }
 
 // Decompress decompresses the input data using Snappy algorithm.
-// Returns the decompressed data or an error if decompression fails.
-// Thread-safe: protected by internal mutex.
 func (c *SnappyCompressor) Decompress(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, ErrEmptyData
 	}
-
-	// R40-M4 FIX: Check decoded length against maxDecompressedSize (16 MB) before
-	// allocating to prevent decompression bombs. A small compressed payload could
-	// claim a very large uncompressed size, exhausting memory.
 	decodedLen, err := snappy.DecodedLen(data)
 	if err != nil {
 		return nil, ErrDecompressionFailed
 	}
-
 	if decodedLen > maxDecompressedSize {
 		return nil, ErrDataTooLarge
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Ensure buffer has sufficient capacity
-	if cap(c.decodeBuffer) < decodedLen {
-		c.decodeBuffer = make([]byte, decodedLen)
-	} else {
-		c.decodeBuffer = c.decodeBuffer[:decodedLen]
-	}
-
-	// Decompress the data
-	decompressed, err := snappy.Decode(c.decodeBuffer, data)
+	dst := make([]byte, decodedLen)
+	decompressed, err := snappy.Decode(dst, data)
 	if err != nil {
 		return nil, ErrDecompressionFailed
 	}
-
-	// Return a copy to avoid buffer reuse issues
-	result := make([]byte, len(decompressed))
-	copy(result, decompressed)
-
-	return result, nil
+	return decompressed, nil
 }
 
 // CompressedDecodedLen reports the uncompressed length a compressed payload

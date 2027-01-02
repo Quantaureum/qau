@@ -114,6 +114,9 @@ func (uo *UserOperation) hashBytes(entryPoint types.Address, chainID uint64) []b
 }
 
 func (uo *UserOperation) RequiredPrefund() *big.Int {
+	if uo == nil || uo.MaxFeePerGas == nil {
+		return nil
+	}
 	// CRITICAL FIX: Check for uint64 overflow before addition.
 	// Three uint64 values added can overflow silently if all are near MaxUint64.
 	gasTotal := uo.CallGasLimit + uo.VerificationGasLimit
@@ -129,10 +132,16 @@ func (uo *UserOperation) RequiredPrefund() *big.Int {
 }
 
 func (uo *UserOperation) EffectiveGasPrice(baseFee *big.Int) *big.Int {
-	priorityFee := uo.MaxPriorityFeePerGas
+	if uo == nil || uo.MaxFeePerGas == nil {
+		return big.NewInt(0)
+	}
 	maxFee := uo.MaxFeePerGas
 	if baseFee == nil {
 		return maxFee
+	}
+	priorityFee := uo.MaxPriorityFeePerGas
+	if priorityFee == nil {
+		priorityFee = new(big.Int)
 	}
 	effective := new(big.Int).Add(baseFee, priorityFee)
 	if effective.Cmp(maxFee) > 0 {

@@ -457,6 +457,13 @@ type QPOS struct {
 	// shouldSwitch in node.go), so all honest nodes agree on the contents.
 	epochVRFAccumulator map[uint64]types.Hash // epoch -> XOR of VRF outputs
 
+	// Height of the canonical block whose header produced the stored
+	// accumulator for each epoch. 0 means unknown (checkpoint restore or the
+	// legacy incremental path). The proposer-heal gate reads it to compare a
+	// parent header's accumulator with the local value recorded at that same
+	// height instead of the running head value of the epoch.
+	epochVRFAccumulatorHeight map[uint64]uint64 // epoch -> header height
+
 	// VDF seed hardening (stage-2 spec; see vdf_seed.go). nil = disabled:
 	// the shuffle seed derivation stays byte-identical to the pre-VDF
 	// behavior. When enabled (shuffle epoch >= ActivationEpoch), the seed
@@ -479,7 +486,9 @@ type QPOS struct {
 	// if the R52 block replay is skipped or interrupted. Kept as a callback
 	// (not a db handle) so the consensus package stays free of storage
 	// dependencies; nil = persistence disabled (tests / standalone QPOS).
-	vrfPersist func(epoch uint64, acc types.Hash)
+	// The height is the producing header's height (0 = unknown) so a restart
+	// can restore it alongside the value for the run-14 heal gate.
+	vrfPersist func(epoch uint64, acc types.Hash, height uint64)
 
 	// R38-P1-08 DEEP FIX (2026-08-02): Per-block-hash idempotency set
 	// recording which canonical block headers have already been replayed
@@ -735,33 +744,34 @@ func NewQPOS(validators *ValidatorSet) (*QPOS, error) {
 		return nil, fmt.Errorf("failed to create slashing validator: %w", err)
 	}
 	q := &QPOS{
-		validators:              validators,
-		attestations:            make(map[uint64][]*Attestation),
-		aggregatedAttestations:  make(map[uint64]*AggregatedAttestation),
-		validatorAttestations:   make(map[int]map[uint64]*Attestation),
-		slashedValidators:       make(map[int]*SlashedEntry),
-		shuffleCache:            make(map[uint64][]int),
-		weightedProposerCutover: math.MaxUint64, // R102: opt-in via config
-		weightedCumCache:        make(map[uint64]*weightedEpochTable),
-		coldStartEpochs:         make(map[uint64]struct{}), // R45-PoA-FIX
-		committeeCache:          make(map[uint64][]*Validator),
-		epochRewards:            make(map[uint64]*EpochRewards),
-		epochBlockRoots:         make(map[uint64]types.Hash),
-		slotBlockRoots:          make(map[uint64]types.Hash),     // AUDIT (2026) GOV-05
-		epochVRFAccumulator:     make(map[uint64]types.Hash),     // AUDIT (2026) R4-CORE-01
-		vdfSeedCache:            make(map[vdfSeedKey]types.Hash), // stage-2 VDF seed hardening
-		vdfSeedBusy:             make(map[vdfSeedKey]struct{}),   // stage-2 VDF seed hardening
-		vdfSeedCfg:              vdfSeedConfigFromEnv(),          // nil unless QAU_VDF_SEED_ACTIVATION_EPOCH is set
-		appliedBlockRoots:       make(map[types.Hash]struct{}),   // R38-P1-08 DEEP FIX
-		randaoMix:               types.Hash{},
-		authorizedCallers:       NewAuthorizedCallers(),
-		stakeChecker:            NewStakeConsistencyChecker(),
-		slashingValidator:       sv,
-		slashingAuditLog:        NewSlashingAuditLog(),
-		vkReg:                   newVKRegistry(), // R131
-		epochStakePenalties:     make(map[types.Address]*big.Int),
-		evidenceQueue:           make([]*SlashingEvidence, 0),
-		stopCh:                  make(chan struct{}),
+		validators:                validators,
+		attestations:              make(map[uint64][]*Attestation),
+		aggregatedAttestations:    make(map[uint64]*AggregatedAttestation),
+		validatorAttestations:     make(map[int]map[uint64]*Attestation),
+		slashedValidators:         make(map[int]*SlashedEntry),
+		shuffleCache:              make(map[uint64][]int),
+		weightedProposerCutover:   math.MaxUint64, // R102: opt-in via config
+		weightedCumCache:          make(map[uint64]*weightedEpochTable),
+		coldStartEpochs:           make(map[uint64]struct{}), // R45-PoA-FIX
+		committeeCache:            make(map[uint64][]*Validator),
+		epochRewards:              make(map[uint64]*EpochRewards),
+		epochBlockRoots:           make(map[uint64]types.Hash),
+		slotBlockRoots:            make(map[uint64]types.Hash),     // AUDIT (2026) GOV-05
+		epochVRFAccumulator:       make(map[uint64]types.Hash),     // AUDIT (2026) R4-CORE-01
+		epochVRFAccumulatorHeight: make(map[uint64]uint64),         // run-14 heal gate
+		vdfSeedCache:              make(map[vdfSeedKey]types.Hash), // stage-2 VDF seed hardening
+		vdfSeedBusy:               make(map[vdfSeedKey]struct{}),   // stage-2 VDF seed hardening
+		vdfSeedCfg:                vdfSeedConfigFromEnv(),          // nil unless QAU_VDF_SEED_ACTIVATION_EPOCH is set
+		appliedBlockRoots:         make(map[types.Hash]struct{}),   // R38-P1-08 DEEP FIX
+		randaoMix:                 types.Hash{},
+		authorizedCallers:         NewAuthorizedCallers(),
+		stakeChecker:              NewStakeConsistencyChecker(),
+		slashingValidator:         sv,
+		slashingAuditLog:          NewSlashingAuditLog(),
+		vkReg:                     newVKRegistry(), // R131
+		epochStakePenalties:       make(map[types.Address]*big.Int),
+		evidenceQueue:             make([]*SlashingEvidence, 0),
+		stopCh:                    make(chan struct{}),
 		// R40-P0 FIX (2026-08-04): Wire the Dilithium3 verifier into the sync
 		// committee manager. Without this, SubmitSyncCommitteeSignature
 		// fail-closed and dropped every signature with "no verifier configured",
@@ -957,6 +967,17 @@ func (q *QPOS) CanSeal(validatorIndex int, epoch uint64) bool {
 	// SECURITY (audit P2-): Slashed validators must not seal blocks.
 	if q.slashedValidators != nil {
 		if _, slashed := q.slashedValidators[validatorIndex]; slashed {
+			return false
+		}
+	}
+
+	// Audit run-07: inactive validators must not seal blocks.
+	if q.validators != nil {
+		validators := q.validators.Validators()
+		if validatorIndex < 0 || validatorIndex >= len(validators) {
+			return false
+		}
+		if v := validators[validatorIndex]; v == nil || !v.Active {
 			return false
 		}
 	}

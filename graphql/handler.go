@@ -175,6 +175,16 @@ func (rl *rateLimiter) allow(key string) bool {
 	now := time.Now()
 	entry, exists := rl.entries[key]
 	if !exists || now.After(entry.resetAt) {
+		if !exists && len(rl.entries) >= 100000 {
+			for k, e := range rl.entries {
+				if now.After(e.resetAt) {
+					delete(rl.entries, k)
+				}
+			}
+			if len(rl.entries) >= 100000 {
+				return false
+			}
+		}
 		rl.entries[key] = &rateLimitEntry{count: 1, resetAt: now.Add(rl.window)}
 		return true
 	}
@@ -199,7 +209,15 @@ func (rl *rateLimiter) allow(key string) bool {
 func clientIPWithTrust(r *http.Request, trustedProxies []string) string {
 	// R30: share the hardened resolver (every XFF header line, broad-CIDR
 	// entries rejected) instead of the first-line-only walk.
-	return rpc.ResolveClientIPWithTrust(r, trustedProxies)
+	ip := rpc.ResolveClientIPWithTrust(r, trustedProxies)
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return ip
+	}
+	if v6 := parsed.To16(); v6 != nil && parsed.To4() == nil {
+		return v6.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip
 }
 
 // directPeerHost returns the host portion of an http.Request RemoteAddr,
@@ -708,7 +726,21 @@ func (h *Handler) verifyHMAC(r *http.Request, body []byte, apiKey string) bool {
 	}
 
 	// Record the nonce AFTER successful verification so a failed check
-	// does not burn a nonce (allowing legitimate retry).
+	// does not burn a nonce (allowing legitimate retry). Bound the cache so
+	// authenticated traffic cannot grow it without limit.
+	const maxSeenNonces = 100000
+	if len(h.seenNonces) >= maxSeenNonces {
+		var oldestKey string
+		var oldest time.Time
+		for n, at := range h.seenNonces {
+			if oldestKey == "" || at.Before(oldest) {
+				oldestKey, oldest = n, at
+			}
+		}
+		if oldestKey != "" {
+			delete(h.seenNonces, oldestKey)
+		}
+	}
 	h.seenNonces[nonce] = time.Now()
 	return true
 }
@@ -719,8 +751,71 @@ func (h *Handler) verifyHMAC(r *http.Request, body []byte, apiKey string) bool {
 // and `query ...` documents are always read-only. Used by the SV-04 fix
 // to keep auth-disabled mode strictly read-only.
 func isMutationOperation(q string) bool {
-	trimmed := strings.TrimLeft(q, " \t\r\n")
-	return strings.HasPrefix(trimmed, "mutation")
+	// Lex the document outside strings/comments and look for a top-level
+	// `mutation` operation keyword. A naive prefix check misses leading
+	// comments/whitespace and rejects queries whose field names start with
+	// "mutation".
+	var b strings.Builder
+	inString, escaped, inComment := false, false, false
+	for i := 0; i < len(q); i++ {
+		c := q[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '#':
+			inComment = true
+		case '"':
+			inString = true
+		default:
+			b.WriteByte(c)
+		}
+	}
+	cleaned := b.String()
+	depth := 0
+	for i := 0; i < len(cleaned); {
+		c := cleaned[i]
+		switch {
+		case c == '{':
+			depth++
+			i++
+		case c == '}':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+			j := i + 1
+			for j < len(cleaned) && (cleaned[j] == '_' || cleaned[j] >= 'a' && cleaned[j] <= 'z' || cleaned[j] >= 'A' && cleaned[j] <= 'Z' || cleaned[j] >= '0' && cleaned[j] <= '9') {
+				j++
+			}
+			if depth == 0 && cleaned[i:j] == "mutation" {
+				return true
+			}
+			i = j
+		default:
+			i++
+		}
+	}
+	return false
 }
 
 // parseRequest parses a GraphQL request from an HTTP request.

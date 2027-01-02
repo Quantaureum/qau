@@ -44,6 +44,22 @@ type DKGTransport interface {
 	WaitShares(ctx context.Context, total int) (map[int]*qtd.Round1OpenMessage, error)
 }
 
+// DKGCommitRevealTransport is the optional commit-phase transport. When both
+// the runner and transport implement commit-reveal, runDistributedDKGRounds
+// collects every participant's commit digest before revealing any Round1
+// commitment.
+type DKGCommitRevealTransport interface {
+	SendCommitDigest(peerID int, msg *qtd.Round1CommitmentMessage) error
+	WaitCommitDigests(ctx context.Context, total int) (map[int]*qtd.Round1CommitmentMessage, error)
+}
+
+// dkgCommitRevealRunner is the optional commit-reveal runner capability.
+type dkgCommitRevealRunner interface {
+	InitiateRound1Commit(participantID, threshold, totalParticipants int) (*qtd.Round1CommitmentMessage, error)
+	SubmitCommitDigest(msg *qtd.Round1CommitmentMessage) error
+	RevealRound1() (*qtd.Round1CommitmentMessage, error)
+}
+
 // SetDKGTransport injects the cross-party DKG message transport (nil by default). In distributed-DKG mode
 // it must be injected together with SetDistributedDKGRunner: the runner owns the protocol state machine, the transport
 // owns message exchange. Missing either, GenerateKeyShares() cannot take the distributed path.
@@ -186,8 +202,50 @@ func (m *TSSManager) generateKeySharesDistributed(ctx context.Context) ([]*KeySh
 func runDistributedDKGRounds(ctx context.Context, runner qtd.DistributedDKGRunner, transport DKGTransport, threshold, total int) (*qtd.DKGResult, error) {
 	myPid := transport.ParticipantID()
 
-	// Round 1: sample local secrets and broadcast the commitment (self-delivery follows the same path).
-	myCommitment, err := runner.InitiateRound1(myPid, threshold, total)
+	// Round 1: sample local secrets and, when supported, run the two-phase
+	// commit-reveal exchange so no participant can choose its commitment after
+	// seeing another participant's reveal.
+	var myCommitment *qtd.Round1CommitmentMessage
+	var err error
+	if crRunner, okR := runner.(dkgCommitRevealRunner); okR {
+		if crTransport, okT := transport.(DKGCommitRevealTransport); okT {
+			myDigest, derr := crRunner.InitiateRound1Commit(myPid, threshold, total)
+			if derr != nil {
+				return nil, fmt.Errorf("distributed DKG commit: %w", derr)
+			}
+			for peer := 1; peer <= total; peer++ {
+				if peer == myPid {
+					continue
+				}
+				if err := crTransport.SendCommitDigest(peer, myDigest); err != nil {
+					return nil, fmt.Errorf("distributed DKG: send commit digest to pid %d: %w", peer, err)
+				}
+			}
+			othersDigests, werr := crTransport.WaitCommitDigests(ctx, total)
+			if werr != nil {
+				return nil, fmt.Errorf("distributed DKG commit: %w", werr)
+			}
+			if err := crRunner.SubmitCommitDigest(myDigest); err != nil {
+				return nil, fmt.Errorf("distributed DKG: submit self commit digest: %w", err)
+			}
+			for pid, msg := range othersDigests {
+				if msg == nil || msg.ParticipantID != pid {
+					return nil, fmt.Errorf("distributed DKG: commit digest pid mismatch for map key %d", pid)
+				}
+				if err := crRunner.SubmitCommitDigest(msg); err != nil {
+					return nil, fmt.Errorf("distributed DKG: submit commit digest from pid %d: %w", pid, err)
+				}
+			}
+			myCommitment, err = crRunner.RevealRound1()
+			if err != nil {
+				return nil, fmt.Errorf("distributed DKG reveal: %w", err)
+			}
+		} else {
+			myCommitment, err = runner.InitiateRound1(myPid, threshold, total)
+		}
+	} else {
+		myCommitment, err = runner.InitiateRound1(myPid, threshold, total)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("distributed DKG round1: %w", err)
 	}

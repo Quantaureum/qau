@@ -2549,6 +2549,10 @@ func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMe
 			// failures to burn nonces could only burn their own).
 			delete(q.messagesBySourceChain[msg.SourceChain], msg.ID)
 			delete(q.messagesByTargetChain[msg.TargetChain], msg.ID)
+			delete(q.messages, msg.ID)
+			if m := q.messagesByStatus[MessageStatusPending]; m != nil {
+				delete(m, msg.ID)
+			}
 			// Note: not deleting from q.messages — q.messages is keyed
 			// differently (status-keyed via map[status]map[id]) and is
 			// serialized through q.SetMessageStatus / q.AddMessage
@@ -4437,6 +4441,7 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 					// post-sweep nonce state) — batch retry path counterpart of
 					// the checkpoint after the main execution path.
 					q.checkpointNoncesLocked()
+					q.markFinalized(msg.ID)
 					if q.store != nil {
 						// FIX: Log the error instead of silently ignoring it.
 						// P3-3 (2026-07-15): structured log replaces log.Printf.
@@ -4446,6 +4451,9 @@ func (q *QuantumBridge) processPendingBatch(sem chan struct{}) {
 								"error":      err.Error(),
 							})
 						}
+					}
+					if vn := q.validatorNetwork; vn != nil {
+						vn.GetSignatureAggregator().ClearMessage(msg.ID)
 					}
 				}
 				// R43-BRIDGE-MSG-01 FIX (2026-08-03): this goroutine

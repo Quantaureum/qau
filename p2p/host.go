@@ -7254,22 +7254,7 @@ func (h *Host) SendBlockToPeer(peerID PeerID, data []byte) error {
 	if err != nil {
 		return err
 	}
-
-	h.peersMu.RLock()
-	peer, exists := h.peers[peerID]
-	h.peersMu.RUnlock()
-
-	if !exists || !peer.Connected {
-		return fmt.Errorf("peer %s not found or not connected", peerID)
-	}
-
-	select {
-	case peer.sendCh <- msg:
-		peer.chargeLargeBytes(msg)
-		return nil
-	default:
-		return fmt.Errorf("send channel full for peer %s", peerID)
-	}
+	return h.SendRaw(peerID, msg)
 }
 
 // SendBatchToPeer sends a batch message to a specific peer.
@@ -7278,22 +7263,7 @@ func (h *Host) SendBatchToPeer(peerID PeerID, data []byte) error {
 	if err != nil {
 		return err
 	}
-
-	h.peersMu.RLock()
-	peer, exists := h.peers[peerID]
-	h.peersMu.RUnlock()
-
-	if !exists || !peer.Connected {
-		return fmt.Errorf("peer %s not found or not connected", peerID)
-	}
-
-	select {
-	case peer.sendCh <- msg:
-		peer.chargeLargeBytes(msg)
-		return nil
-	default:
-		return fmt.Errorf("send channel full for peer %s", peerID)
-	}
+	return h.SendRaw(peerID, msg)
 }
 
 // SendRaw sends a pre-encoded message to a specific peer.

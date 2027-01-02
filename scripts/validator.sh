@@ -472,6 +472,9 @@ prepare_key() {
     [[ -f "$IMPORT_PASSWORD_FILE" ]] || die "--import-key requires --password-file (the keystore password) or QAU_KEY_PASSWORD_FILE"
     ADDRESS_BECH32="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "$IMPORT_KEY" 2>/dev/null || true)"
     [[ -n "$ADDRESS_BECH32" ]] || die "cannot read the keystore address from $IMPORT_KEY (expected a qauctl encrypted keystore JSON)"
+    # R1-E-04: never derive a filesystem path from an unvalidated address
+    # string (path traversal); accept only canonical QAU base32 or 0x hex.
+    [[ "$ADDRESS_BECH32" =~ ^(QAU[A-Z0-9]{20,80}|0x[0-9a-fA-F]{40})$ ]] || die "invalid keystore address: ${ADDRESS_BECH32}"
     KEYSTORE_PATH="$STATE_DIR/keystore/$(echo "$ADDRESS_BECH32" | tr 'A-Z' 'a-z').json"
     if [[ ! -f "$KEYSTORE_PATH" ]]; then
       install -m 0600 "$IMPORT_KEY" "$KEYSTORE_PATH"
@@ -552,15 +555,17 @@ claim_faucet() {
     log "previous faucet claim is still pending; checking balance"
   else
     log "requesting 100 testnet QAU from ${FAUCET_URL}"
-    local resp http_code body
-    local curl_args=(-sS -m 120 -o /tmp/qau-faucet-resp.json -w '%{http_code}' -X POST "$FAUCET_URL" \
+    local resp http_code body resp_file
+    resp_file="$(mktemp /tmp/qau-faucet-resp.XXXXXX)"
+    chmod 600 "$resp_file"
+    local curl_args=(-sS -m 120 -o "$resp_file" -w '%{http_code}' -X POST "$FAUCET_URL" \
       -H 'Content-Type: application/json' -d "{\"address\":\"${ADDRESS_HEX}\"}")
     if [[ -n "$FAUCET_API_KEY" ]]; then
       curl_args+=(-H "X-API-Key: ${FAUCET_API_KEY}")
     fi
     http_code="$(curl "${curl_args[@]}" || true)"
-    body="$(cat /tmp/qau-faucet-resp.json 2>/dev/null || true)"
-    rm -f /tmp/qau-faucet-resp.json
+    body="$(cat "$resp_file" 2>/dev/null || true)"
+    rm -f "$resp_file"
     case "$http_code" in
       200|202)
         ok "faucet accepted the request: $(printf '%s' "$body" | head -c 200)"
@@ -650,7 +655,7 @@ stake_validator() {
   stake_json="$(get_stake_json)"
   found="$(printf '%s' "$stake_json" | json_field result found)"
   amount="$(printf '%s' "$stake_json" | json_field result amount)"
-  if [[ "$found" == "true" && -n "$amount" && "$(python3 -c "print(1 if int('${amount:-0}') >= ${STAKE_WEI} else 0)")" == "1" ]]; then
+  if [[ "$found" == "true" && -n "$amount" && "$(python3 -c 'import sys; print(1 if int(sys.argv[1]) >= int(sys.argv[2]) else 0)' "${amount:-0}" "$STAKE_WEI")" == "1" ]]; then
     ok "stake already on-chain ($(format_qau "${amount:-0}") QAU); skipping submission"
   else
     local nonce_hex account_nonce
@@ -658,9 +663,12 @@ stake_validator() {
       || die "failed to read the account nonce from ${RPC_URL}"
     account_nonce="$(hex_to_int "$nonce_hex")"
 
-    local signed
-    signed="$(sign_stake "$KEYSTORE_PATH" "$PASS_FILE" "$ADDRESS_HEX" "$STAKE_WEI" "$account_nonce" stake "$CHAIN_ID" "$COMMISSION" 2>/tmp/qau-sign-err.txt)" \
-      || die "sign_stake failed: $(cat /tmp/qau-sign-err.txt 2>/dev/null | head -3)"
+    local signed sign_err_file
+    sign_err_file="$(mktemp /tmp/qau-sign-err.XXXXXX)"
+    chmod 600 "$sign_err_file"
+    signed="$(sign_stake "$KEYSTORE_PATH" "$PASS_FILE" "$ADDRESS_HEX" "$STAKE_WEI" "$account_nonce" stake "$CHAIN_ID" "$COMMISSION" 2>"$sign_err_file")" \
+      || die "sign_stake failed: $(head -3 "$sign_err_file" 2>/dev/null; rm -f "$sign_err_file")"
+    rm -f "$sign_err_file"
 
     local payload
     payload="$(SIGNED_JSON="$signed" python3 - "$ADDRESS_HEX" "$STAKE_WEI" "$COMMISSION" <<'PY'
@@ -756,7 +764,7 @@ cfg = {
     "wsEnabled": True,
     "wsAddr": "127.0.0.1:" + os.environ["QAU_CFG_WS_PORT"],
     "healthEnabled": True,
-    "healthAddr": "0.0.0.0:" + os.environ["QAU_CFG_HEALTH_PORT"],
+    "healthAddr": "127.0.0.1:" + os.environ["QAU_CFG_HEALTH_PORT"],
     "metricsEnabled": False,
     "validatorEnabled": True,
     "validatorKey": os.environ["QAU_CFG_KEYSTORE"],

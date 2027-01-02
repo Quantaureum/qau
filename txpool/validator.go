@@ -241,7 +241,7 @@ func (v *TxValidator) validateBasicFields(tx *encoding.Transaction) error {
 	// GHSA-xwvp-f45j-9xvq (H-14): Solidity/EVM contract deployment is
 	// disabled at the RPC/txpool boundary; only QASM native bytecode is
 	// supported on-chain.
-	if tx.Type == encoding.TxTypeCreate && qvm.IsEVMBytecode(tx.Data) {
+	if (tx.Type == encoding.TxTypeCreate || (tx.Type == encoding.TxTypeDynamicFee && tx.To == nil)) && qvm.IsEVMBytecode(tx.Data) {
 		return errors.New("EVM contract deployment is disabled; deploy QASM bytecode instead")
 	}
 

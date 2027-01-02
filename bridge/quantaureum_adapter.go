@@ -292,7 +292,7 @@ func (q *QuantaureumChainAdapter) SetGasLimit(limit uint64, caller string) error
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if caller != q.governanceAddress {
+	if q.governanceAddress == "" || caller != q.governanceAddress {
 		return fmt.Errorf("unauthorized: only governance address can set gas limit")
 	}
 
@@ -1184,7 +1184,11 @@ func decodeBurnCalldata(hexInput string) (*r38P1_11DecodedBurn, error) {
 		}
 	}
 	copy(out.validatorAddr[:], args[12+32:32+32]) // last 20 of word 1 (left-pad)
-	out.fundingEpoch = new(big.Int).SetBytes(args[2*32 : 3*32]).Uint64()
+	epochWord := new(big.Int).SetBytes(args[2*32 : 3*32])
+	if !epochWord.IsUint64() {
+		return nil, fmt.Errorf("burn calldata fundingEpoch exceeds uint64")
+	}
+	out.fundingEpoch = epochWord.Uint64()
 	copy(out.beneficiary[:], args[4*32+12:5*32]) // last 20 of word 4
 	// signature is dynamic — its offset (in bytes from start of args) is
 	// at word 3.
@@ -1198,14 +1202,22 @@ func decodeBurnCalldata(hexInput string) (*r38P1_11DecodedBurn, error) {
 	// is capped well above any real Dilithium3 signature (3293 bytes).
 	const maxBurnSignatureLen = 8192
 	argsLen := uint64(len(args))
-	sigOff := new(big.Int).SetBytes(args[3*32 : 4*32]).Uint64()
+	sigOffWord := new(big.Int).SetBytes(args[3*32 : 4*32])
+	if !sigOffWord.IsUint64() {
+		return nil, fmt.Errorf("burn calldata signature offset exceeds uint64")
+	}
+	sigOff := sigOffWord.Uint64()
 	// Audit 2026-12-15: sigOff==0 or an out-of-range signature offset/length
 	// is a malformed burn calldata and must fail closed (previously skipped
 	// silently, leaving decoded.signature empty).
 	if sigOff == 0 || sigOff > argsLen || sigOff+32 > argsLen {
 		return nil, fmt.Errorf("burn calldata signature offset %d out of range", sigOff)
 	}
-	sigLen := new(big.Int).SetBytes(args[sigOff : sigOff+32]).Uint64()
+	sigLenWord := new(big.Int).SetBytes(args[sigOff : sigOff+32])
+	if !sigLenWord.IsUint64() {
+		return nil, fmt.Errorf("burn calldata signature length exceeds uint64")
+	}
+	sigLen := sigLenWord.Uint64()
 	if sigLen == 0 || sigLen > maxBurnSignatureLen {
 		return nil, fmt.Errorf("burn calldata signature length %d invalid (max %d)", sigLen, maxBurnSignatureLen)
 	}
@@ -1254,6 +1266,14 @@ func burnIntentSigningMessage(req *BurnVerificationRequest) []byte {
 	binary.BigEndian.PutUint64(epochBytes[:], req.FundingEpoch)
 	_, _ = h.Write(epochBytes[:])
 	_, _ = h.Write(req.Beneficiary[:])
+	// Bind the lock context into the validator-signed intent so one burn
+	// cannot be replayed to unlock a different lock/token/owner.
+	lockID := []byte(req.LockID)
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(lockID)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(lockID)
+	_, _ = h.Write(req.Token[:])
+	_, _ = h.Write(req.Owner[:])
 	var amountWord [32]byte
 	if req.Amount != nil && req.Amount.Sign() >= 0 && req.Amount.BitLen() <= 256 {
 		req.Amount.FillBytes(amountWord[:])
@@ -2011,7 +2031,11 @@ func (q *QuantaureumChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*B
 
 // parseBridgeLog parses a single EVM log entry into a fully-populated BridgeMessage.
 func (q *QuantaureumChainAdapter) parseBridgeLog(logEntry map[string]any, height uint64) (*BridgeMessage, error) {
-	if addr, ok := logEntry["address"].(string); ok && strings.TrimSpace(q.bridgeContractAddress) != "" &&
+	addr, ok := logEntry["address"].(string)
+	if !ok || strings.TrimSpace(addr) == "" {
+		return nil, fmt.Errorf("log missing address field")
+	}
+	if strings.TrimSpace(q.bridgeContractAddress) != "" &&
 		!strings.EqualFold(strings.TrimSpace(addr), strings.TrimSpace(q.bridgeContractAddress)) {
 		return nil, fmt.Errorf("log address %s does not match bridge contract", addr)
 	}

@@ -91,6 +91,19 @@ func AssembleMode3PublicKey(
 	return publicKey, sha3.Sum256(transcript), nil
 }
 
+// vectorT1AllZero reports whether a decoded t1 vector is all zero (degenerate
+// public key that enables keyless verification forgeries).
+func vectorT1AllZero(t1 VectorK) bool {
+	for i := range t1 {
+		for j := range t1[i] {
+			if t1[i][j] != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // decodeMode3T1 expands the public-key t1 packing: four ten-bit coefficients in
 // five bytes per group, six rows after the 32-byte rho. It is the inverse of
 // encodeMode3T1 and is used by signing to rebuild the public verification

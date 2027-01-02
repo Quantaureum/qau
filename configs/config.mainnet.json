@@ -26,8 +26,9 @@
   "shutdownTimeout": 30,
   "devMode": false,
   "blockInterval": 12,
+  "multisigV2GasPricingEnabled": true,
   "parallelExecution": {
-    "enabled": true,
+    "enabled": false,
     "numWorkers": 4,
     "maxRetries": 3
   },

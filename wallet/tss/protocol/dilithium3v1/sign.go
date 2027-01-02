@@ -262,6 +262,9 @@ func newSigningAttempt(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errInvalidSigningAttempt, err)
 	}
+	if vectorT1AllZero(t1) {
+		return nil, fmt.Errorf("%w: degenerate all-zero t1 public key", errInvalidSigningAttempt)
+	}
 	for index := range randomness {
 		if err := validateSigningRandomness(randomness[index], params); err != nil {
 			return nil, fmt.Errorf("%w: randomness %d: %v", errInvalidSigningAttempt, index, err)

@@ -594,6 +594,7 @@ func removeStatusIndex(sb *bolt.Bucket, msgID string) error {
 	statuses := []BridgeMessageStatus{
 		MessageStatusPending,
 		MessageStatusVerified,
+		MessageStatusExecuting,
 		MessageStatusExecuted,
 		MessageStatusFailed,
 		MessageStatusExpired,

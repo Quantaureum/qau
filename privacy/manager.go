@@ -3,6 +3,7 @@ package privacy
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -536,26 +537,23 @@ func computeNullifier(announcement *stealth.StealthAnnouncement) types.Hash {
 
 // computePrivacyTxHash computes a hash of the privacy transaction for signing.
 // The signature field itself is excluded from the hash (it's empty at signing time).
+func writeLenPrefixedHash(h interface{ Write([]byte) (int, error) }, b []byte) {
+	var lb [4]byte
+	binary.BigEndian.PutUint32(lb[:], uint32(len(b)))
+	_, _ = h.Write(lb[:])
+	_, _ = h.Write(b)
+}
+
 func computePrivacyTxHash(tx *PrivacyTransaction) types.Hash {
 	h := sha256.New()
 	h.Write([]byte{tx.Version, tx.Flags})
-	h.Write(tx.StealthData)
+	writeLenPrefixedHash(h, tx.StealthData)
 	if tx.Announcement != nil {
-		h.Write(tx.Announcement.EphemeralPubKey)
+		writeLenPrefixedHash(h, tx.Announcement.EphemeralPubKey)
 		h.Write(tx.Announcement.StealthAddrHash[:])
-		h.Write(tx.Announcement.KemCiphertext)
-		// AUDIT-FULL SV-07 FIX (2026-08-15): bind the one-time sender key
-		// (and its announcement signature) into the signed digest.
-		// Previously SenderPubKey/SenderSignature were NOT hashed, so an
-		// attacker could swap in their own one-time key pair, re-sign the
-		// unchanged txHash, and take over the announcement's signature —
-		// defeating the "prove ownership of funds" intent of the stealth
-		// announcement. With the key bound into the digest, any public-key
-		// substitution changes txHash and invalidates the original
-		// signature; only the holder of the original one-time private key
-		// can produce a valid signature for a modified announcement.
-		h.Write(tx.Announcement.SenderPubKey)
-		h.Write(tx.Announcement.SenderSignature)
+		writeLenPrefixedHash(h, tx.Announcement.KemCiphertext)
+		writeLenPrefixedHash(h, tx.Announcement.SenderPubKey)
+		writeLenPrefixedHash(h, tx.Announcement.SenderSignature)
 	}
 	// R11-PRIV-002 FIX: Include ConfidentialTx in the hash to prevent
 	// signature replay across transactions with different confidential data.
@@ -570,8 +568,8 @@ func computePrivacyTxHash(tx *PrivacyTransaction) types.Hash {
 
 func computeNullifierWithDomain(announcement *stealth.StealthAnnouncement, domain []byte) types.Hash {
 	h := sha256.New()
-	h.Write(domain)
-	h.Write(announcement.EphemeralPubKey)
+	writeLenPrefixedHash(h, domain)
+	writeLenPrefixedHash(h, announcement.EphemeralPubKey)
 	h.Write(announcement.StealthAddrHash[:])
 	digest := h.Sum(nil)
 
@@ -586,8 +584,8 @@ func computeNullifierFromAddr(addr *stealth.StealthAddress) types.Hash {
 
 func computeNullifierFromAddrWithDomain(addr *stealth.StealthAddress, domain []byte) types.Hash {
 	h := sha256.New()
-	h.Write(domain)
-	h.Write(addr.EphemeralPubKey)
+	writeLenPrefixedHash(h, domain)
+	writeLenPrefixedHash(h, addr.EphemeralPubKey)
 	h.Write(addr.AddressHash[:])
 	digest := h.Sum(nil)
 

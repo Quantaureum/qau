@@ -112,6 +112,9 @@ func DefaultRateLimitConfig() *RateLimitConfig {
 			// block ranges, consuming significant CPU and I/O. An attacker
 			// can abuse this to degrade node performance with broad queries.
 			"eth_getLogs": 10,
+			// R1-E-01/R1-E-02: full-state scans and 25M-gas traced execution.
+			"qau_getContractList":  1,
+			"eth_createAccessList": 2,
 
 			// Security-sensitive key operations (2-5 req/s): these methods
 			// handle private key material and should be called rarely.

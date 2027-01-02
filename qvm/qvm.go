@@ -530,6 +530,10 @@ func (i *Interpreter) EstimateGas(ctx *ExecutionContext, stateDB StateDB) (uint6
 			}
 		}()
 		snapshot := stateDB.Snapshot()
+		if snapshot < 0 {
+			ch <- estimateResult{gasUsed: 0, err: errors.New("estimateGas: state snapshot unavailable")}
+			return
+		}
 		result := i.Execute(&estimateCtx, stateDB)
 		stateDB.RevertToSnapshot(snapshot)
 
@@ -554,16 +558,10 @@ func (i *Interpreter) EstimateGas(ctx *ExecutionContext, stateDB StateDB) (uint6
 		// to terminate. The run loop checks this channel every 1024 opcodes
 		// and will exit early, preventing the goroutine from leaking.
 		close(abortCh)
-		// Wait for the goroutine to finish to ensure proper cleanup.
-		// Use a short grace period to avoid blocking too long.
-		select {
-		case <-ch:
-			// Goroutine finished after abort signal
-		case <-time.After(500 * time.Millisecond):
-			// Goroutine didn't finish within grace period; proceed anyway.
-			// The goroutine will eventually finish and send to the buffered
-			// channel (size 1), so it won't block forever.
-		}
+		// Wait for the worker to abort and revert its snapshot before
+		// returning. Returning while it still mutates stateDB races with the
+		// caller's subsequent state use.
+		<-ch
 		return 0, errors.New("gas estimation timed out after 5 seconds")
 	}
 }

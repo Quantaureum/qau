@@ -2220,7 +2220,7 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 		// ON-CHAIN header value (deterministic, path-independent). The old
 		// XOR-based AccumulateVRFOutput was path-asymmetric and caused the
 		// proposer divergence / chain fork.
-		bp.qpos.SetEpochVRFAccumulator(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator)
+		bp.qpos.SetEpochVRFAccumulatorAtHeight(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator, newBlock.Header.Height)
 		if newBlock.Header.RANDAOReveal != (types.Hash{}) && newBlock.Header.Slot%consensus.SlotsPerEpoch == 0 {
 			bp.qpos.SetEpochBlockRoot(newBlock.Header.Epoch, newBlockHash)
 		}
@@ -3434,8 +3434,9 @@ func (bp *BlockProducer) buildBlock(
 		// this set below).
 		var executedTxs []*encoding.Transaction
 		for _, tx := range txs {
-			// Safety check: stop if adding this tx would exceed block gas limit
-			if totalGasUsed+tx.GasLimit > bp.node.config.MaxGasLimit {
+			// Safety check: stop if adding this tx would exceed block gas limit.
+			// Compare without addition so a huge tx.GasLimit cannot wrap uint64.
+			if tx.GasLimit > bp.node.config.MaxGasLimit-totalGasUsed {
 				bpDebugLog("Block gas limit reached: %d + %d > %d, stopping\n",
 					totalGasUsed, tx.GasLimit, bp.node.config.MaxGasLimit)
 				break
@@ -4413,9 +4414,12 @@ func (bp *BlockProducer) postCommitBlock(
 		}
 	}
 
-	// Remove confirmed transactions from pool
+	// Remove confirmed transactions from pool. Only transactions actually
+	// included in newBlock may be removed: allTxs still contains initial pool
+	// candidates rejected during MEV replacement or the gas-limit cut, and
+	// evicting them dropped unmined user transactions.
 	if bp.node.txPool != nil {
-		for _, tx := range allTxs {
+		for _, tx := range newBlock.Transactions {
 			bp.node.txPool.Remove(tx.Hash())
 		}
 	}
@@ -4475,7 +4479,7 @@ func (bp *BlockProducer) signAndBroadcastCheckpoint(height uint64, blockHash, st
 		Height:    height,
 		BlockHash: blockHash,
 		StateRoot: stateRoot,
-		Timestamp: time.Now().Unix(),
+		Timestamp: int64(height),
 		Epoch:     height / bp.node.checkpointManager.Config().CheckpointInterval,
 	}
 
@@ -4724,7 +4728,7 @@ func (bp *BlockProducer) produceBlock(slot uint64) {
 		bp.qpos.SetSlotBlockRoot(newBlock.Header.Slot, newBlockHash)
 		// R54-ACC (2026-08-07): Record VRF accumulator from the on-chain header
 		// (DevMode path; see tryProduceBlock).
-		bp.qpos.SetEpochVRFAccumulator(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator)
+		bp.qpos.SetEpochVRFAccumulatorAtHeight(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator, newBlock.Header.Height)
 		if newBlock.Header.RANDAOReveal != (types.Hash{}) && newBlock.Header.Slot%consensus.SlotsPerEpoch == 0 {
 			bp.qpos.SetEpochBlockRoot(newBlock.Header.Epoch, newBlockHash)
 		}

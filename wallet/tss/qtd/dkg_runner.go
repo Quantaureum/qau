@@ -78,6 +78,13 @@ var ErrDistributedDKGNotImplemented = errors.New(
 // the Shamir polynomial for (poly p, coeff c) while hiding it (random blind).
 type Round1CommitmentMessage struct {
 	ParticipantID int
+	// DigestOnly marks the commit phase message: only CommitDigest is set and
+	// the participant reveals the full commitment in the next phase.
+	DigestOnly bool
+	// CommitDigest is SHA3-256 over the canonical Round1 commitment payload.
+	// All participants must publish and collect these digests before any
+	// participant reveals Commitment/PubContribution (commit-reveal).
+	CommitDigest [32]byte
 	// Commitment is the Pedersen VSS commitment set described above. The
 	// opening (the split polynomials and blinds) is kept private and never
 	// transmitted in plaintext.

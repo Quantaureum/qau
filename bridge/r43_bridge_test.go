@@ -322,7 +322,7 @@ func TestR43_BRIDGE_XFF_01_SpoofedXFFCannotBypassBan(t *testing.T) {
 func TestR43_BRIDGE_XFF_01_TrustProxyHonorsXFF(t *testing.T) {
 	qb := NewQuantumBridge(DefaultBridgeConfig()).(*QuantumBridge)
 	api := NewBridgeAPI(qb, nil, nil, nil, "test-key")
-	api.SetTrustProxy(true)
+	api.SetTrustedProxies([]string{"127.0.0.1"})
 
 	// Ban the XFF IP "198.51.100.7" via recordAuthFailure. We use the
 	// XFF value as the ban key directly (since TrustProxy=true would

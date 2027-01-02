@@ -599,18 +599,19 @@ func (vm *ValidatorManager) GetValidator(addr types.Address) (*ValidatorInfo, er
 	// `info.EverActivated` would always see false even after
 	// ActivateFromQueue set it to true internally.
 	return &ValidatorInfo{
-		Address:            v.Address,
-		PublicKey:          v.PublicKey,
-		Stake:              new(big.Int).Set(v.Stake),
-		Active:             v.Active,
-		Commission:         v.Commission,
-		JoinHeight:         v.JoinHeight,
-		PermanentlySlashed: v.PermanentlySlashed,
-		JailedUntil:        v.JailedUntil,
-		ExitHeight:         v.ExitHeight,
-		EverActivated:      v.EverActivated,
-		ActivationEpoch:    v.ActivationEpoch,
-		ActivationPending:  v.ActivationPending,
+		Address:             v.Address,
+		PublicKey:           v.PublicKey,
+		Stake:               new(big.Int).Set(v.Stake),
+		Active:              v.Active,
+		Commission:          v.Commission,
+		JoinHeight:          v.JoinHeight,
+		PermanentlySlashed:  v.PermanentlySlashed,
+		JailedUntil:         v.JailedUntil,
+		ExitHeight:          v.ExitHeight,
+		EverActivated:       v.EverActivated,
+		ActivationEpoch:     v.ActivationEpoch,
+		ActivationPending:   v.ActivationPending,
+		PendingDeactivation: v.PendingDeactivation,
 	}, nil
 }
 
@@ -1169,15 +1170,13 @@ func (vm *ValidatorManager) ActivateStakingValidator(addr types.Address) error {
 	if v.PermanentlySlashed {
 		return fmt.Errorf("cannot activate permanently slashed validator %x", addr)
 	}
+	if v.PendingDeactivation {
+		return fmt.Errorf("cannot activate validator %x while pending deactivation is set", addr)
+	}
 	if v.JailedUntil > 0 {
-		now := vm.currentBlockTime
-		if now == 0 {
-			now = time.Now().Unix() // fallback for tests / not-yet-set
-		}
-		if now < v.JailedUntil {
-			return fmt.Errorf("cannot activate jailed validator %x: jailed until %d", addr, v.JailedUntil)
-		}
-		v.JailedUntil = 0
+		// Fail closed without consulting wall-clock time: jail clearing is the
+		// slashing subsystem's responsibility (Unjail / SetJailedUntil(0)).
+		return fmt.Errorf("cannot activate jailed validator %x: jailed until %d", addr, v.JailedUntil)
 	}
 	if v.Stake == nil || v.Stake.Cmp(MinStakeAmount) < 0 {
 		return ErrInsufficientStake
@@ -1185,6 +1184,28 @@ func (vm *ValidatorManager) ActivateStakingValidator(addr types.Address) error {
 	v.Active = true
 	v.EverActivated = true
 	validatorMgrLogger.Infof("validator activated from staking tx: addr=%x stake=%s", addr, v.Stake.String())
+	return nil
+}
+
+// SyncStakeFromChain mirrors the chain-derived staking ledger balance into
+// ValidatorManager without the off-chain UpdateStake policy limits (50%
+// change cap / cooldown). It is used by the deterministic staking-tx mirror on
+// top-ups, unstakes, re-stakes and rescan so QPOS and ValidatorManager stake
+// never drift apart. It never changes Active state.
+func (vm *ValidatorManager) SyncStakeFromChain(addr types.Address, stake *big.Int) error {
+	if stake == nil || stake.Sign() < 0 {
+		return ErrInvalidStake
+	}
+	if stake.Cmp(MaxStakeAmount) > 0 {
+		return fmt.Errorf("stake %s exceeds maximum allowed %s", stake.String(), MaxStakeAmount.String())
+	}
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	v, exists := vm.validators[addr]
+	if !exists {
+		return ErrValidatorNotFound
+	}
+	v.Stake = new(big.Int).Set(stake)
 	return nil
 }
 
@@ -1213,6 +1234,9 @@ func (vm *ValidatorManager) ScheduleActivation(addr types.Address, activationEpo
 	}
 	if v.Active {
 		return fmt.Errorf("validator %x is already active", addr)
+	}
+	if v.PendingDeactivation {
+		return fmt.Errorf("cannot schedule activation for validator %x while pending deactivation is set", addr)
 	}
 	v.ActivationEpoch = activationEpoch
 	v.ActivationPending = true
@@ -1295,15 +1319,13 @@ func (vm *ValidatorManager) ActivateScheduledValidator(addr types.Address, curre
 	if v.PermanentlySlashed {
 		return fmt.Errorf("cannot activate permanently slashed validator %x", addr)
 	}
+	if v.PendingDeactivation {
+		return fmt.Errorf("cannot activate validator %x while pending deactivation is set", addr)
+	}
 	if v.JailedUntil > 0 {
-		now := vm.currentBlockTime
-		if now == 0 {
-			now = time.Now().Unix()
-		}
-		if now < v.JailedUntil {
-			return fmt.Errorf("cannot activate jailed validator %x: jailed until %d", addr, v.JailedUntil)
-		}
-		v.JailedUntil = 0
+		// Fail closed: do not consult wall-clock time and do not clear the
+		// slashing-owned jail flag from the activation path.
+		return fmt.Errorf("cannot activate jailed validator %x: jailed until %d", addr, v.JailedUntil)
 	}
 	effectiveStake := v.Stake
 	if stake != nil {
@@ -1324,7 +1346,6 @@ func (vm *ValidatorManager) ActivateScheduledValidator(addr types.Address, curre
 	v.Active = true
 	v.EverActivated = true
 	v.ActivationPending = false
-	v.PendingDeactivation = false
 	validatorMgrLogger.Infof("validator activated from queue: addr=%x epoch=%d stake=%s", addr, currentEpoch, v.Stake.String())
 	return nil
 }

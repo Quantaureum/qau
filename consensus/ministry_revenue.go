@@ -329,7 +329,11 @@ func (mr *MinistryRevenue) ExecuteSlashing(caller types.Address, validatorIndex 
 				// `height`. The key mismatch defeated the guard. Now we pass
 				// `offenseHeight` (the block height at which the offense
 				// occurred), matching the key used by SubmitEvidence → slash.
-				if mr.qpos.IsSlashed(validatorIndex) {
+				permanent := reason == SlashingReasonDoubleSigning ||
+					reason == SlashingReasonSurroundVote ||
+					reason == SlashingReasonDoubleVote
+				// A temporary jail must not block a later permanent slash.
+				if mr.qpos.IsSlashed(validatorIndex) && (mr.qpos.IsPermanentlySlashed(validatorIndex) || !permanent) {
 					mr.errors++
 					return nil, fmt.Errorf("validator %d already slashed by QPOS — refusing double punishment (GOV B-1)", validatorIndex)
 				}
@@ -338,12 +342,14 @@ func (mr *MinistryRevenue) ExecuteSlashing(caller types.Address, validatorIndex 
 					return nil, fmt.Errorf("offense (%x, %d, height %d) already slashed — refusing double punishment (GOV B-1)", addr[:8], reason, offenseHeight)
 				}
 
-				slashPercent := big.NewInt(int64(penaltyBasisPoints / 100))
-				if slashPercent.Cmp(big.NewInt(100)) > 0 {
-					slashPercent.Set(big.NewInt(100))
-				}
-				if slashPercent.Cmp(big.NewInt(0)) > 0 {
-					_, err := vm.SlashStake(mr.qpos.slashingManager.systemCaller, addr, slashPercent)
+				if penaltyBasisPoints > 0 {
+					// Use the basis-point entry point so sub-percent penalties
+					// (e.g. 10 bps downtime) are not truncated to zero.
+					slashBP := big.NewInt(int64(penaltyBasisPoints))
+					if slashBP.Cmp(big.NewInt(10000)) > 0 {
+						slashBP.Set(big.NewInt(10000))
+					}
+					_, err := vm.SlashStakeBasisPoints(mr.qpos.slashingManager.systemCaller, addr, slashBP)
 					if err != nil {
 						mr.errors++
 						return nil, fmt.Errorf("execute slashing failed: validator manager slash stake: %w", err)
@@ -360,9 +366,6 @@ func (mr *MinistryRevenue) ExecuteSlashing(caller types.Address, validatorIndex 
 				// temporary jails, matching the SlashingManager.slash() path.
 				// Without this, every ministry-driven slash would be recorded
 				// as a temporary jail and could be cleared by Unjail.
-				permanent := reason == SlashingReasonDoubleSigning ||
-					reason == SlashingReasonSurroundVote ||
-					reason == SlashingReasonDoubleVote
 				var jailUntil int64
 				if sm := mr.qpos.slashingManager; sm != nil && sm.params != nil {
 					if sm.params.JailDuration > 0 && now.Unix() > math.MaxInt64-sm.params.JailDuration {

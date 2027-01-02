@@ -475,7 +475,7 @@ func (plan *ReshareRotationPlan) AssembleLocalComponents(
 			return nil, fmt.Errorf("%w: delta source %06b does not match planned fold source %06b for target %06b", ErrReshareRotationInput, uint16(delta.Source), uint16(plannedSource), uint16(delta.Target))
 		}
 		if seen[delta.Target] {
-			continue
+			return nil, fmt.Errorf("%w: duplicate delta for target group %06b", ErrReshareRotationInput, uint16(delta.Target))
 		}
 		seen[delta.Target] = true
 		base, ok := out[delta.Target]

@@ -26,6 +26,7 @@ import (
 	"github.com/quantaureum/qau/encoding"
 	logging "github.com/quantaureum/qau/log"
 	"github.com/quantaureum/qau/params"
+	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
 	"golang.org/x/crypto/sha3"
 )
@@ -1801,8 +1802,12 @@ func (v *BlockValidator) ValidateBlock(block *encoding.Block, parent *encoding.B
 			// epoch-unlock attack.
 			var verifyErr error
 			if qv, ok := electionVerifier.(*QPOSElectionVerifier); ok {
-				allowHeal := !qv.LocalAccumulatorMatchesHeader(parent)
-				verifyErr = qv.VerifyProposerWithHeal(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch, allowHeal)
+				// R2-C-07: do not enable the persistent-reject heal from block
+				// validation. The tip-scoped accumulator comparison cannot
+				// distinguish a legitimately older mid-epoch parent from a
+				// polluted local schedule, so allowing heal let mismatching
+				// blocks trip healedEpochs. Fail closed on proposer mismatch.
+				verifyErr = qv.VerifyProposerWithHeal(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch, false)
 			} else {
 				verifyErr = electionVerifier.VerifyProposer(block.Header.ProposerAddr, block.Header.Slot, block.Header.Epoch)
 			}
@@ -2429,6 +2434,14 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 			return err
 		}
 
+		// R1-D-01/R2-C-08: EVM contract deployment is disabled. The txpool
+		// rejects it at admission, but a proposer could still mine a block
+		// containing EVM initcode directly, so consensus validation must
+		// enforce the same fail-closed rule for every creation transaction.
+		if (tx.Type == encoding.TxTypeCreate || (tx.Type == encoding.TxTypeDynamicFee && tx.To == nil)) && qvm.IsEVMBytecode(tx.Data) {
+			return fmt.Errorf("block tx %d: EVM contract deployment is disabled; deploy QASM bytecode instead", i)
+		}
+
 		// H-03: epoch-gated per-transaction ChainID equality. This runs even
 		// when signingVerifier is nil, because cross-chain replay protection
 		// must not depend on whether signatures are locally re-verified.
@@ -2820,6 +2833,11 @@ func (v *BlockValidator) ValidateProposerEligibility(header *encoding.BlockHeade
 	v.mu.RUnlock()
 	if ev == nil {
 		return nil
+	}
+	// R2-C-07: skeleton headers arrive before anchor/timestamp validation, so
+	// this path must never mutate persistent heal state (healedEpochs).
+	if qv, ok := ev.(*QPOSElectionVerifier); ok {
+		return qv.VerifyProposerWithHeal(header.ProposerAddr, header.Slot, header.Epoch, false)
 	}
 	return ev.VerifyProposer(header.ProposerAddr, header.Slot, header.Epoch)
 }

@@ -407,7 +407,7 @@ func (e *ExternalChainAdapter) SetGasLimit(limit uint64, caller string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if caller != e.governanceAddress {
+	if e.governanceAddress == "" || caller != e.governanceAddress {
 		return fmt.Errorf("unauthorized: only governance address can set gas limit")
 	}
 
@@ -1793,7 +1793,11 @@ func (e *ExternalChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*Brid
 // parseBridgeLog parses a single EVM log entry into a fully-populated BridgeMessage.
 // Verifies quantum signature embedded in the log data (topics or data field).
 func (e *ExternalChainAdapter) parseBridgeLog(logEntry map[string]any, height uint64) (*BridgeMessage, error) {
-	if addr, ok := logEntry["address"].(string); ok && strings.TrimSpace(e.bridgeContractAddress) != "" &&
+	addr, ok := logEntry["address"].(string)
+	if !ok || strings.TrimSpace(addr) == "" {
+		return nil, fmt.Errorf("log missing address field")
+	}
+	if strings.TrimSpace(e.bridgeContractAddress) != "" &&
 		!strings.EqualFold(strings.TrimSpace(addr), strings.TrimSpace(e.bridgeContractAddress)) {
 		return nil, fmt.Errorf("log address %s does not match bridge contract", addr)
 	}
@@ -2083,7 +2087,13 @@ func parseEthAddressTopic(topic any) string {
 		return ""
 	}
 	topicStr = strings.TrimPrefix(topicStr, "0x")
-	if len(topicStr) < 64 {
+	if len(topicStr) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(topicStr); err != nil {
+		return ""
+	}
+	if strings.Trim(topicStr[:24], "0") != "" {
 		return ""
 	}
 	return "0x" + topicStr[24:]

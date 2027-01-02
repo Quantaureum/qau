@@ -450,10 +450,10 @@ func (ws *WebSocketServer) wsClientIP(conn net.Conn, header http.Header) string 
 		ws.rpcServer.mu.RUnlock()
 		if len(trusted) > 0 {
 			r := &http.Request{RemoteAddr: conn.RemoteAddr().String(), Header: header}
-			return getClientIPWithTrust(r, trusted)
+			return rateLimitIPKey(getClientIPWithTrust(r, trusted))
 		}
 	}
-	return getClientIPFromConn(conn)
+	return rateLimitIPKey(getClientIPFromConn(conn))
 }
 
 // NewWebSocketServer creates a new WebSocket server
@@ -1269,9 +1269,7 @@ func (ws *WebSocketServer) readMessage(conn *WSConn) ([]byte, error) {
 						}
 					}()
 					defer func() { <-conn.pongSem }()
-					_ = conn.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 					_ = ws.writeControlFrame(conn, 0xA, p)
-					_ = conn.conn.SetWriteDeadline(time.Time{}) // clear deadline
 				}(payload)
 			default:
 				// AUDIT-FULL SV-03 FIX (2026-08-15): Semaphore full — a previous
@@ -1461,6 +1459,11 @@ func (ws *WebSocketServer) writeControlFrame(conn *WSConn, opcode byte, payload 
 		payload = payload[:125]
 	}
 
+	// Bound every control frame write so a slow/non-reading peer cannot
+	// block the connection mutex forever. Deadline is managed under conn.mu.
+	_ = conn.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = conn.conn.SetWriteDeadline(time.Time{}) }()
+
 	// FIN + control opcode (0x80 | opcode)
 	frame := make([]byte, 0, 2+len(payload))
 	frame = append(frame, 0x80|opcode)
@@ -1504,6 +1507,15 @@ func (ws *WebSocketServer) handleMessage(conn *WSConn, msg []byte) {
 	// (ping/pong) handling in readMessage. These are heartbeat bookkeeping
 	// and must not be dispatched as JSON-RPC requests.
 	if len(msg) == 0 {
+		return
+	}
+	// R2-B-NEW-04: bound JSON decoding work before per-method auth/rate
+	// limiting runs. Frame rate limiting already happened in the read loop;
+	// oversized single frames are rejected without a 10 MiB allocation-heavy
+	// unmarshal.
+	const maxWSMessagePreAuthBytes = 1 << 20
+	if len(msg) > maxWSMessagePreAuthBytes {
+		ws.sendError(conn, nil, NewError(ErrCodeInvalidRequest, "websocket message exceeds pre-authorization size limit"))
 		return
 	}
 

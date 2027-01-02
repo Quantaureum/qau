@@ -19,9 +19,29 @@ import (
 
 	logging "github.com/quantaureum/qau/log"
 
+	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/qaudb/db"
 	"github.com/quantaureum/qau/types"
 )
+
+// slashingEvidenceV2ActivationEpoch gates the session-key-aware and
+// cross-slot slashing evidence rules. Zero keeps the legacy verification
+// behavior for historical replay and existing test networks.
+var slashingEvidenceV2ActivationEpoch atomic.Uint64
+
+// SetSlashingEvidenceV2ActivationEpoch sets the first epoch whose votes are
+// verified with the v2 slashing evidence rules. Must be identical on every
+// node of a network.
+func SetSlashingEvidenceV2ActivationEpoch(epoch uint64) {
+	slashingEvidenceV2ActivationEpoch.Store(epoch)
+}
+
+// SlashingEvidenceV2Active reports whether the v2 slashing evidence rules
+// apply to a vote signed in the given epoch.
+func SlashingEvidenceV2Active(epoch uint64) bool {
+	n := slashingEvidenceV2ActivationEpoch.Load()
+	return n > 0 && epoch >= n
+}
 
 // slashingLogger is the package logger for slashing-related events.
 //
@@ -976,6 +996,44 @@ func (sm *SlashingManager) RecordVote(vote *Vote) (*SlashingEvidence, error) {
 	return nil, nil
 }
 
+// voteSigningEpoch derives the epoch at which a vote was signed.
+func voteSigningEpoch(v *Vote) uint64 {
+	if v == nil {
+		return 0
+	}
+	if v.Type == VoteTypeAttestation && v.TargetEpoch > 0 {
+		return v.TargetEpoch
+	}
+	return SlotToEpoch(v.Height)
+}
+
+// resolveVotePublicKey returns the effective signing public key for a vote.
+// Before the v2 activation epoch it verifies against the base identity key
+// exactly as the legacy rules require; from the activation epoch it honors
+// on-chain session-key rotation and revocation.
+func (sm *SlashingManager) resolveVotePublicKey(v *Vote) (*crypto.PublicKey, error) {
+	if v == nil {
+		return nil, ErrSlashingEvidenceInvalid
+	}
+	if sm.qpos != nil && SlashingEvidenceV2Active(voteSigningEpoch(v)) {
+		epoch := voteSigningEpoch(v)
+		if sm.qpos.IsValidatorRevokedAtEpoch(v.ValidatorAddr, epoch) {
+			return nil, ErrSlashingEvidenceInvalid
+		}
+		if sessionPK, ok := sm.qpos.EffectiveSessionPubKey(v.ValidatorAddr, epoch); ok {
+			pk, err := crypto.PublicKeyFromBytes(sessionPK)
+			if err != nil {
+				return nil, ErrSlashingEvidenceInvalid
+			}
+			return pk, nil
+		}
+	}
+	if sm.validatorMgr == nil {
+		return nil, fmt.Errorf("validator manager not configured")
+	}
+	return sm.validatorMgr.GetPublicKey(v.ValidatorAddr)
+}
+
 // VerifyDoubleSigningEvidence verifies that double signing evidence is valid
 func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidence) error {
 	if evidence == nil || evidence.Reason != SlashingReasonDoubleSigning {
@@ -1044,16 +1102,18 @@ func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidenc
 
 	// Get validator's public key
 	// R48-CS-05 FIX: Check validatorMgr is non-nil before using it.
-	if sm.validatorMgr == nil {
-		return fmt.Errorf("validator manager not configured")
-	}
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
+		if sm.validatorMgr == nil {
+			return fmt.Errorf("validator manager not configured")
+		}
 		return err
 	}
-
-	// Verify both signatures
 	if !vote1.Verify(pubKey) {
+		return ErrSlashingEvidenceInvalid
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
 	if !vote2.Verify(pubKey) {
@@ -1083,7 +1143,14 @@ func (sm *SlashingManager) slash(evidence *SlashingEvidence, timestamp int64) (*
 	offenseKey := sm.createOffenseKey(evidence)
 
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			sm.mu.Unlock()
+			locked = false
+		}
+	}
+	defer unlock()
 
 	// Check if already slashed
 	if sm.slashedOffenses[offenseKey] {
@@ -1186,30 +1253,24 @@ func (sm *SlashingManager) slash(evidence *SlashingEvidence, timestamp int64) (*
 			// pattern here. MarkPendingDeactivationAddr is in-memory only
 			// (no q.mu acquisition) so it can stay inline.
 			if sm.qpos != nil {
-				// MarkPendingDeactivationAddr only touches the
-				// pendingDeactivationAddrs map which uses its own mutex,
-				// not q.mu — safe to call inline.
-				sm.qpos.MarkPendingDeactivationAddr(evidence.ValidatorAddr)
-				// Queue the q.mu-acquiring call for the goroutine path.
+				// R1-A-05: both QPOS calls acquire q.mu. slash() holds sm.mu
+				// (normal lock order is q.mu -> sm.mu), so run them in the
+				// async goroutine below instead of inline.
 				addr := evidence.ValidatorAddr
-				// CONS- Capture permanent + jailUntil computed above
-				// and pass them to MarkValidatorSlashedByAddress so the QPOS
-				// entry correctly distinguishes permanent bans from temporary
-				// jails. Without this, every slash would be recorded as
-				// "temporary with jailUntil=0" — effectively no jail at all —
-				// allowing the validator to immediately unjail itself.
 				capturedPermanent := permanent
 				capturedJailUntil := jailUntil
+				qpos := sm.qpos
 				sm.pendingSlashedMu.Lock()
 				sm.pendingSlashedAddrs[addr] = true
 				sm.pendingSlashedMu.Unlock()
 				go func() {
 					defer func() {
 						if r := recover(); r != nil {
-							slashingLogger.Errorf("panic in SetActive-failure MarkValidatorSlashedByAddress goroutine for validator %x: %v", addr[:8], r)
+							slashingLogger.Errorf("panic in SetActive-failure MarkPendingDeactivationAddr goroutine for validator %x: %v", addr[:8], r)
 						}
 					}()
-					if err := sm.qpos.MarkValidatorSlashedByAddress(addr, capturedPermanent, capturedJailUntil); err != nil {
+					qpos.MarkPendingDeactivationAddr(addr)
+					if err := qpos.MarkValidatorSlashedByAddress(addr, capturedPermanent, capturedJailUntil); err != nil {
 						slashingLogger.Errorf("failed to sync slashed status to QPOS (SetActive failure path) for validator %x: %v", addr[:8], err)
 					} else {
 						sm.pendingSlashedMu.Lock()
@@ -1351,15 +1412,16 @@ func (sm *SlashingManager) slash(evidence *SlashingEvidence, timestamp int64) (*
 	// visibility. This is a best-effort recording — failures are logged but do
 	// NOT block the slashing. RecordSlashingExecution only records (no side
 	// effects), avoiding double-punishment.
+	// R1-A-05: release sm.mu before touching QPOS (lock order q.mu -> sm.mu)
+	// and keep the MinistryRevenue recording synchronous for callers.
+	unlock()
+
 	if sm.ministryRevenue != nil && sm.qpos != nil {
 		vs := sm.qpos.GetValidatorSet()
 		if vs != nil {
 			validatorIndex := vs.GetValidatorIndex(evidence.ValidatorAddr)
 			if validatorIndex >= 0 {
-				epoch := uint64(0)
-				if sm.qpos != nil {
-					epoch = sm.qpos.GetCurrentEpoch()
-				}
+				epoch := sm.qpos.GetCurrentEpoch()
 				if err := sm.ministryRevenue.RecordSlashingExecution(
 					sm.systemCaller, validatorIndex, evidence.Reason,
 					slashAmount, epoch, timestamp,
@@ -1492,7 +1554,9 @@ func (sm *SlashingManager) calculateWhistleblowerRewardLocked(evidence *Slashing
 	if sm.whistleblowerRewardEpochAccumulator == nil {
 		sm.whistleblowerRewardEpochAccumulator = big.NewInt(0)
 	}
-	cap := new(big.Int).SetUint64(MaxWhistleblowerRewardPerEpoch)
+	// Rewards and the accumulator are denominated in wei (1 QAU = 1e18 wei),
+	// so the per-epoch cap must be converted from QAU to wei as well.
+	cap := new(big.Int).Mul(big.NewInt(int64(MaxWhistleblowerRewardPerEpoch)), big.NewInt(1e18))
 	residual := new(big.Int).Sub(cap, sm.whistleblowerRewardEpochAccumulator)
 	if residual.Sign() <= 0 {
 		// Cap already saturated this epoch.
@@ -2564,13 +2628,15 @@ func (sm *SlashingManager) VerifySurroundVoteEvidence(evidence *SlashingEvidence
 		return ErrSlashingEvidenceInvalid
 	}
 
-	// Get validator's public key and verify signatures
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
 		return err
 	}
-
 	if !vote1.Verify(pubKey) {
+		return ErrInvalidVoteSignature
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
 		return ErrInvalidVoteSignature
 	}
 	if !vote2.Verify(pubKey) {
@@ -2659,7 +2725,10 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
-	if vote1.Height != vote2.Height {
+	v2Active := vote1.Type == VoteTypeAttestation &&
+		SlashingEvidenceV2Active(voteSigningEpoch(vote1)) &&
+		SlashingEvidenceV2Active(voteSigningEpoch(vote2))
+	if !v2Active && vote1.Height != vote2.Height {
 		return ErrSlashingEvidenceInvalid
 	}
 
@@ -2697,16 +2766,29 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
-	if vote1.BlockHash == vote2.BlockHash {
+	if v2Active {
+		sameSlotConflict := vote1.Height == vote2.Height && vote1.BlockHash != vote2.BlockHash
+		sourceConflict := vote1.SourceEpoch == vote2.SourceEpoch && vote1.SourceRoot != vote2.SourceRoot
+		targetConflict := vote1.TargetEpoch == vote2.TargetEpoch && vote1.TargetRoot != vote2.TargetRoot
+		if !sameSlotConflict && !sourceConflict && !targetConflict {
+			return ErrSlashingEvidenceInvalid
+		}
+	} else if vote1.BlockHash == vote2.BlockHash {
 		return ErrSlashingEvidenceInvalid
 	}
 
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
-
-	if !vote1.Verify(pubKey) || !vote2.Verify(pubKey) {
+	if !vote1.Verify(pubKey) {
+		return ErrSlashingEvidenceInvalid
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
+		return ErrSlashingEvidenceInvalid
+	}
+	if !vote2.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
 	}
 
@@ -2743,7 +2825,7 @@ func (sm *SlashingManager) VerifyInvalidVRFEvidence(evidence *SlashingEvidence) 
 	// Verify*Evidence functions. Without this, an attacker can forge
 	// SlashingReasonInvalidVRF evidence with a fabricated Vote1 signature
 	// to slash an innocent validator.
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
@@ -2960,16 +3042,23 @@ func (sm *SlashingManager) SubmitEvidence(evidence *SlashingEvidence, caller typ
 		if vs != nil {
 			index := vs.GetValidatorIndex(evidence.ValidatorAddr)
 			if index >= 0 && sm.qpos.IsSlashed(index) {
-				slashingLogger.Infof("validator %x already slashed by QPOS — recording offense only (no stake reduction)",
-					evidence.ValidatorAddr[:8])
-				sm.RecordOffenseOnly(evidence.ValidatorAddr, evidence.Reason, evidence.Height)
-				return &SlashingRecord{
-					ValidatorAddr: evidence.ValidatorAddr,
-					Reason:        evidence.Reason,
-					Height:        evidence.Height,
-					Timestamp:     timestamp,
-					Jailed:        true,
-				}, nil
+				// A temporary jail (e.g. 1% downtime slash) must not shield a
+				// validator from later permanent-ban evidence. Only skip when
+				// QPOS already holds a permanent slash, or when this evidence is
+				// itself non-permanent (double-punishment guard).
+				if sm.qpos.IsPermanentlySlashed(index) || !PermanentSlashEvidenceReason(evidence.Reason) {
+					slashingLogger.Infof("validator %x already slashed by QPOS — recording offense only (no stake reduction)",
+						evidence.ValidatorAddr[:8])
+					sm.RecordOffenseOnly(evidence.ValidatorAddr, evidence.Reason, evidence.Height)
+					return &SlashingRecord{
+						ValidatorAddr: evidence.ValidatorAddr,
+						Reason:        evidence.Reason,
+						Height:        evidence.Height,
+						Timestamp:     timestamp,
+						Jailed:        true,
+					}, nil
+				}
+				slashingLogger.Infof("validator %x temporarily jailed in QPOS — proceeding with permanent slash", evidence.ValidatorAddr[:8])
 			}
 		}
 	}

@@ -199,6 +199,10 @@ type contextKeyTimestamp struct{}
 // FIX: RequestID context key for end-to-end request tracing
 type contextKeyRequestID struct{}
 
+// contextKeyBatchAdminValidated marks an HTTP batch whose admin methods were
+// already authorized once before dispatch.
+type contextKeyBatchAdminValidated struct{}
+
 // requestIDCounter provides monotonic request IDs for RPC request tracing
 var requestIDCounter uint64
 
@@ -1197,6 +1201,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		batchCtx = context.WithValue(batchCtx, contextKeyRequestID{}, atomic.AddUint64(&requestIDCounter, 1))
 		batchCtx = context.WithValue(batchCtx, contextKeyHTTPRequest{}, r)
+		batchCtx = context.WithValue(batchCtx, contextKeyBatchAdminValidated{}, true)
 		s.handleBatch(w, batchCtx, batch)
 		return
 	}
@@ -1491,19 +1496,18 @@ func (s *Server) handleRequest(ctx context.Context, req *Request) *Response {
 		}
 		_, isHTTP := ctx.Value(contextKeyHTTPRequest{}).(*http.Request)
 		if isHTTP {
-			// HTTP transport already validated basic auth in handleHTTP,
-			// but we must verify admin-level permission here.
-			// The request object is stored in context; re-validate with admin awareness.
-			if httpReq, ok := ctx.Value(contextKeyHTTPRequest{}).(*http.Request); ok {
-				if s.authManager != nil {
-					// ValidateRequest checks API key permissions and IP whitelist,
-					// but admin methods need explicit admin authorization.
-					// We enforce this by checking admin IP whitelist + API key admin flag.
-					if err := s.authManager.ValidateAdminRequest(httpReq, req.Method); err != nil {
-						return &Response{
-							JSONRPC: JSONRPCVersion,
-							Error:   NewError(ErrCodeUnauthorized, err.Error()),
-							ID:      req.ID,
+			// HTTP transport already validated basic auth in handleHTTP, and
+			// HTTP batch pre-authorized admin methods once before dispatch.
+			batchValidated, _ := ctx.Value(contextKeyBatchAdminValidated{}).(bool)
+			if !batchValidated {
+				if httpReq, ok := ctx.Value(contextKeyHTTPRequest{}).(*http.Request); ok {
+					if s.authManager != nil {
+						if err := s.authManager.ValidateAdminRequest(httpReq, req.Method); err != nil {
+							return &Response{
+								JSONRPC: JSONRPCVersion,
+								Error:   NewError(ErrCodeUnauthorized, err.Error()),
+								ID:      req.ID,
+							}
 						}
 					}
 				}

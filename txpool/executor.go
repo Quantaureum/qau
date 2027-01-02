@@ -1024,9 +1024,12 @@ func (e *TxExecutor) executeMultiSigTransfer(tx *encoding.Transaction, state Sta
 	}
 
 	// Verify each member signature corresponding to a set bit in the bitmap.
-	// tx.MultiSigSignatures is indexed by signer index: Signatures[i] is the
-	// signature from signer i (or nil/empty if signer i did not sign).
+	// Signatures are PACKED: each set bitmap bit consumes the next entry of
+	// tx.MultiSigSignatures in ascending signer-index order. This matches
+	// encoding.VerifyMultiSigAuthorization (block validation); indexing by
+	// raw signerIdx here rejected every non-prefix quorum such as {0,2}.
 	verifiedCount := 0
+	sigIdx := 0
 	for signerIdx := 0; signerIdx < numSigners; signerIdx++ {
 		byteIdx := signerIdx / 8
 		bitIdx := uint(signerIdx % 8)
@@ -1034,15 +1037,16 @@ func (e *TxExecutor) executeMultiSigTransfer(tx *encoding.Transaction, state Sta
 			continue // this signer did not sign
 		}
 
-		// Get the signature for this signer.
-		if signerIdx >= len(tx.MultiSigSignatures) {
+		// Get the next packed signature for this signer.
+		if sigIdx >= len(tx.MultiSigSignatures) {
 			return 0, fmt.Errorf("missing signature for signer %d (bitmap indicates signed but no signature provided)", signerIdx)
 		}
-		sig := tx.MultiSigSignatures[signerIdx]
+		sig := tx.MultiSigSignatures[sigIdx]
 		if len(sig) != crypto.Dilithium3SignatureSize {
 			return 0, fmt.Errorf("invalid signature size for signer %d: got %d, expected %d",
 				signerIdx, len(sig), crypto.Dilithium3SignatureSize)
 		}
+		sigIdx++
 
 		// Get the signer's real public key from the wallet config.
 		pubKeyBytes := walletInfo.SignerPublicKeys[signerIdx]
@@ -1218,6 +1222,9 @@ func (e *TxExecutor) executeContractCall(tx *encoding.Transaction, state StateDB
 func (e *TxExecutor) executeContractCreate(tx *encoding.Transaction, state StateDB, blockCtx *BlockContext, effectiveGasPrice *big.Int, receipt *Receipt) (uint64, error) {
 	if len(tx.Data) == 0 {
 		return 0, errors.New("contract creation requires init code")
+	}
+	if qvm.IsEVMBytecode(tx.Data) {
+		return 0, errors.New("EVM contract deployment is disabled; deploy QASM bytecode instead")
 	}
 
 	// Convert types.Address to qvm.Address

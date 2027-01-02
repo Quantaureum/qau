@@ -1011,6 +1011,17 @@ func (q *QPOS) IsSlashed(validatorIndex int) bool {
 	return slashed
 }
 
+// IsPermanentlySlashed reports whether the validator index carries a permanent
+// (double-signing / surround / double-vote) slash entry. IsSlashed alone also
+// covers temporary jails; slashing paths that must not let a cheap temporary
+// jail shield a validator from permanent punishment use this predicate.
+func (q *QPOS) IsPermanentlySlashed(validatorIndex int) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	entry, slashed := q.slashedValidators[validatorIndex]
+	return slashed && entry != nil && entry.Permanent
+}
+
 // invalidateWeightedProposerTableLocked clears the cached per-epoch weighted
 // proposer tables after an in-place validator mutation (slash, deactivation,
 // or stake change) alters the inputs the tables were built from. Caller must

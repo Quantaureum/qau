@@ -297,6 +297,7 @@ func (n *Node) repairStakingScanCheckpointAfterFork(forkHeight uint64) {
 	cp.Stakes = stakingRecordsUpTo(cp.Stakes, newHeight)
 	cp.Unstakes = stakingRecordsUpTo(cp.Unstakes, newHeight)
 	cp.Rewards = stakingRecordsUpTo(cp.Rewards, newHeight)
+	cp.Withdraws = stakingRecordsUpTo(cp.Withdraws, newHeight)
 	out, err := json.Marshal(&cp)
 	if err != nil {
 		n.removeStakingScanCheckpoint()

@@ -196,7 +196,7 @@ func (c *Checkpoint) Verify(validatorMgr *ValidatorManager, minSignatures ...int
 		// GHSA-xwvp-f45j-9xvq (H-02): only active, non-permanently-slashed
 		// validators may count toward checkpoint quorum and stake weight.
 		vInfo, vErr := validatorMgr.GetValidator(sig.ValidatorAddr)
-		if vErr != nil || vInfo == nil || !vInfo.Active || vInfo.PermanentlySlashed {
+		if vErr != nil || vInfo == nil || !vInfo.Active || vInfo.PermanentlySlashed || vInfo.JailedUntil > 0 {
 			continue
 		}
 		if len(sig.Signature) == 0 {
@@ -366,6 +366,9 @@ func (cm *CheckpointManager) SetTrustedCheckpoint(cp *Checkpoint) error {
 	// case the distinct-count gate still applies.
 	distinct := make(map[types.Address]bool, len(cp.Signatures))
 	for _, sig := range cp.Signatures {
+		if sig == nil {
+			continue
+		}
 		distinct[sig.ValidatorAddr] = true
 	}
 	if len(distinct) < cm.ComputeMinSignatures() {
@@ -510,13 +513,28 @@ func (cm *CheckpointManager) FinalizeCheckpoint() (*Checkpoint, error) {
 	// HIGH FIX: Track unique signers to prevent duplicate signature stake calculation
 	seenSigners := make(map[types.Address]bool)
 	for validatorAddr, sig := range cm.pendingCheckpoint.Signatures {
+		if sig == nil {
+			continue
+		}
 		// Skip if we've already counted this validator's stake
 		if seenSigners[validatorAddr] {
 			continue
 		}
+		// Re-read live validator state: the stake captured when the
+		// signature arrived may be stale, and jailed/slashed/inactive
+		// validators must not count toward the 2/3 quorum.
+		vInfo, vErr := cm.validatorMgr.GetValidator(validatorAddr)
+		if vErr != nil || vInfo == nil || !vInfo.Active || vInfo.PermanentlySlashed || vInfo.JailedUntil > 0 {
+			continue
+		}
+		if vInfo.Stake == nil || vInfo.Stake.Sign() <= 0 {
+			continue
+		}
 		seenSigners[validatorAddr] = true
-		signatures = append(signatures, sig)
-		totalStake.Add(totalStake, sig.Stake)
+		sigCopy := *sig
+		sigCopy.Stake = new(big.Int).Set(vInfo.Stake)
+		signatures = append(signatures, &sigCopy)
+		totalStake.Add(totalStake, vInfo.Stake)
 	}
 
 	// audit-fix  verify signer weight exceeds 2/3 majority

@@ -678,6 +678,10 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 	p.mu.RLock()
 	validator := p.validator
 	state := p.state
+	knownHashes := make(map[types.Hash]struct{}, len(p.all))
+	for h := range p.all {
+		knownHashes[h] = struct{}{}
+	}
 	p.mu.RUnlock()
 
 	validTxs := make([]*encoding.Transaction, len(txs))
@@ -699,6 +703,10 @@ func (p *TxPool) BatchAdd(txs []*encoding.Transaction) []error {
 		txIndices := make([]int, 0, len(txs))
 		for i, tx := range txs {
 			if errs[i] != nil {
+				continue
+			}
+			if _, known := knownHashes[tx.Hash()]; known {
+				// Already known: skip expensive Dilithium3 verification.
 				continue
 			}
 			if state != nil {
@@ -1299,11 +1307,18 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 	// here (and re-pushing group[groupIndex+1] after each selection) duplicated
 	// entries and degenerated selection to quadratic heap work on a full pool.
 	for sender, group := range bySender {
-		if len(group) > 0 {
+		// Skip transactions whose nonce is already below the account cursor;
+		// they can never be selected and would otherwise block the sender's
+		// valid tail behind the stale head.
+		idx := 0
+		for idx < len(group) && group[idx].Nonce < accountCursor[sender] {
+			idx++
+		}
+		if idx < len(group) {
 			heap.Push(h, txSelection{
 				sender:     sender,
-				tx:         group[0],
-				groupIndex: 0,
+				tx:         group[idx],
+				groupIndex: idx,
 			})
 		}
 	}
@@ -1349,6 +1364,10 @@ func (p *TxPool) SelectTransactions(gasLimit uint64) []*encoding.Transaction {
 			// are deferred (waiting for reveal delay).
 			if p.commitReveal != nil && p.commitReveal.RequiresCommitment(sel.tx.Value) &&
 				isTransferLikeTx(sel.tx, p.state) {
+				if sel.tx.GasLimit > gasLimit-gasUsed {
+					deferred = append(deferred, sel)
+					continue
+				}
 				if !p.commitReveal.IsTxRevealed(sel.tx.Hash()) {
 					// Consume the commitment once the reveal delay has been
 					// satisfied; defer until then.
@@ -1544,6 +1563,9 @@ func (p *TxPool) evictLowest(newTx *encoding.Transaction) bool {
 func (p *TxPool) tryReplace(list *txList, newTx *encoding.Transaction) bool {
 	old := list.Get(newTx.Nonce)
 	if old == nil {
+		return false
+	}
+	if p.state != nil && newTx.Nonce < p.state.GetNonce(newTx.From) {
 		return false
 	}
 

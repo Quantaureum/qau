@@ -4067,6 +4067,7 @@ func (n *Node) initRPC() (retErr error) {
 		// the admin-only qau_bridgeRefundFailedLock RPC is available for
 		// emergency manual refunds when the relayer cannot complete them.
 		bridgeAPI := rpc.NewBridgeAPI(n.bridge, n.bridgeConfig, n.assetLockManager)
+		bridgeAPI.SetChainID(n.chainID)
 		bridgeAPI.SetAuthReplayStore(replayStore)
 		bridgeAPI.RegisterHandlers(n.rpcServer)
 		nodeLog.Info("Bridge API handlers registered")
@@ -6676,6 +6677,20 @@ func (n *Node) registerStakingValidatorFromRecord(rec stakingScanRecord) {
 		nodeLog.Info("🔐 Validator registered in ValidatorManager from chain sync: addr=%x, stake=%s, height=%d",
 			from[:8], stakeStr, rec.BlockHeight)
 	}
+	// Mirror the chain-derived staking ledger balance into ValidatorManager on
+	// every replayed stake record (top-ups and re-stakes included) so vm.Stake
+	// never lags QPOS after a restart/rescan.
+	totalStake := rec.bigIntValue()
+	if n.stakingManager != nil {
+		if si, sErr := n.stakingManager.GetStake(from); sErr == nil && si != nil && si.Amount != nil {
+			totalStake = new(big.Int).Set(si.Amount)
+		}
+	}
+	if totalStake != nil {
+		if syncErr := n.validatorManager.SyncStakeFromChain(from, totalStake); syncErr != nil {
+			nodeLog.Warn("Failed to sync validator stake from chain sync: addr=%x, err=%v", from[:8], syncErr)
+		}
+	}
 	info, giErr := n.validatorManager.GetValidator(from)
 	if giErr != nil || info == nil || info.Active || info.ActivationPending {
 		return
@@ -6698,8 +6713,11 @@ func (n *Node) registerStakingValidatorFromRecord(rec stakingScanRecord) {
 		return
 	}
 	if !epochOK && n.validatorQueueActivationEpoch() > 0 {
-		nodeLog.Warn("Staking record block %d unavailable for epoch lookup; falling back to legacy immediate activation: addr=%x",
+		// Fail closed: with the activation queue active a missing block/epoch
+		// lookup must not silently fall back to immediate activation.
+		nodeLog.Error("Staking record block %d unavailable for epoch lookup on queue-enabled network; leaving validator inactive: addr=%x",
 			rec.BlockHeight, from[:8])
+		return
 	}
 	if saErr := n.validatorManager.ActivateStakingValidator(from); saErr != nil {
 		nodeLog.Warn("Failed to activate validator from chain sync: addr=%x, err=%v",
@@ -6975,88 +6993,7 @@ func (n *Node) syncStakingFromBlock(blk *encoding.Block) {
 				if n.validatorQueueEnabledAt(blk.Header.Epoch) && n.validatorManager != nil {
 					n.syncStakingValidatorQueued(tx, totalStake, blk.Header)
 				} else {
-					// Also add to QPOS validator set so the node participates in consensus
-					if n.blockProducer != nil && n.blockProducer.QPOS() != nil {
-						if added := n.blockProducer.QPOS().AddStakingValidator(tx.From, totalStake); added {
-							nodeLog.Info("🟢 New validator added to QPOS set: addr=%x, stake=%s",
-								tx.From[:8], totalStake.String())
-						} else {
-							nodeLog.Info("🔄 Existing validator stake updated in QPOS: addr=%x, stake=%s",
-								tx.From[:8], totalStake.String())
-						}
-					}
-
-					// Register validator in ValidatorManager so blocks they produce are accepted
-					// by BlockValidator (which uses ValidatorLookup to check IsValidator/GetValidatorPublicKey).
-					// Registration only happens when the address is not yet known to the VM: a re-stake
-					// after a full unstake leaves the address in the set (as inactive), so re-registering
-					// would race with the deactivation. The QPOS key-attach below is deliberately NOT
-					// gated on this — see R77-KEY-ATTACH-FIX.
-					if n.validatorManager != nil && !n.validatorManager.IsValidator(tx.From) && len(tx.PublicKey) > 0 {
-						pubKey, pkErr := crypto.PublicKeyFromBytes(tx.PublicKey)
-						if pkErr != nil {
-							nodeLog.Error("Failed to parse validator public key from staking tx: addr=%x, err=%v",
-								tx.From[:8], pkErr)
-						} else {
-							// Use self-registration (caller == addr), same as genesis validators
-							commission := uint32(100) // 1% default, same as genesis validators
-							if vmErr := n.validatorManager.AddValidator(tx.From, tx.From, pubKey, totalStake, commission, blk.Header.Height); vmErr != nil {
-								nodeLog.Error("Failed to add validator to ValidatorManager: addr=%x, err=%v",
-									tx.From[:8], vmErr)
-							} else {
-								nodeLog.Info("🔐 New validator registered in ValidatorManager: addr=%x, stake=%s",
-									tx.From[:8], totalStake.String())
-								// Activate the ValidatorManager entry to match the QPOS
-								// consensus set that AddStakingValidator just updated.
-								if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
-									nodeLog.Error("Failed to activate validator: addr=%x, err=%v",
-										tx.From[:8], saErr)
-								} else {
-									nodeLog.Info("✅ Validator activated: addr=%x", tx.From[:8])
-								}
-							}
-						}
-					}
-
-					// A re-stake after a full unstake reactivates a validator that
-					// ValidatorManager still knows as inactive. QPOS.AddStakingValidator
-					// above already re-admitted it to the consensus set, so mirror
-					// the activation here instead of leaving the two layers split.
-					if n.validatorManager != nil && n.validatorManager.IsValidator(tx.From) {
-						if info, giErr := n.validatorManager.GetValidator(tx.From); giErr == nil && info != nil && !info.Active {
-							if saErr := n.validatorManager.ActivateStakingValidator(tx.From); saErr != nil {
-								nodeLog.Warn("Failed to reactivate validator in ValidatorManager: addr=%x, err=%v",
-									tx.From[:8], saErr)
-							} else {
-								nodeLog.Info("✅ Validator reactivated in ValidatorManager: addr=%x", tx.From[:8])
-							}
-						}
-					}
-
-					// R77-KEY-ATTACH-FIX: mirror the on-chain identity key into the QPOS validator
-					// set UNCONDITIONALLY on every staking-tx application, whether the address is a
-					// fresh join or a re-add after a full unstake. The original code nested this call
-					// inside the !IsValidator registration guard above, so a validator that was
-					// already known to the VM (a validator's own node, or one that re-staked after a
-					// full unstake that only deactivated it, not removed it) got its re-added QPOS
-					// entry left keyless. A keyless active validator makes every subsequent DKG
-					// epoch-roster capture fail closed ("no usable Dilithium3 identity key"),
-					// permanently stalling committee growth from that epoch on. AttachValidatorPublicKey
-					// is idempotent and at-most-once (an existing key wins), so calling it on an
-					// already-bound entry is a safe no-op.
-					if len(tx.PublicKey) > 0 {
-						// Audit 2026-12-15: nil guard for SyncOnlyMode nodes,
-						// where blockProducer is nil (panic on every stake tx
-						// with a public key).
-						if qpos := n.qposForVK(); qpos != nil {
-							if qpos.AttachValidatorPublicKey(tx.From, tx.PublicKey) {
-								nodeLog.Info("🔏 Validator identity key attached to QPOS set: addr=%x", tx.From[:8])
-							}
-						}
-					} else if n.validatorManager != nil && !n.validatorManager.IsValidator(tx.From) {
-						nodeLog.Warn("Staking tx has no public key, cannot register validator in ValidatorManager: addr=%x",
-							tx.From[:8])
-					}
+					n.syncStakingValidatorLegacy(tx, totalStake, blk.Header)
 				}
 			}
 		}
@@ -7335,6 +7272,9 @@ func (n *Node) syncValidatorSetAfterUnstake(addr types.Address) {
 			} else {
 				nodeLog.Info("🔻 Validator deactivated in ValidatorManager after dust/full unstake: addr=%x remaining=%s", addr[:8], remaining.String())
 			}
+			if syncErr := n.validatorManager.SyncStakeFromChain(addr, remaining); syncErr != nil {
+				nodeLog.Warn("Failed to sync validator stake in ValidatorManager after dust/full unstake: addr=%x, err=%v", addr[:8], syncErr)
+			}
 		}
 		return
 	}
@@ -7344,6 +7284,9 @@ func (n *Node) syncValidatorSetAfterUnstake(addr types.Address) {
 	// activation sweep reads that balance when the queue delay elapses.
 	if n.validatorManager != nil && n.validatorManager.IsValidator(addr) {
 		if info, giErr := n.validatorManager.GetValidator(addr); giErr == nil && info != nil && info.ActivationPending {
+			if syncErr := n.validatorManager.SyncStakeFromChain(addr, remaining); syncErr != nil {
+				nodeLog.Warn("Failed to sync pending validator stake after partial unstake: addr=%x, err=%v", addr[:8], syncErr)
+			}
 			nodeLog.Info("⏳ Queued validator partial unstake recorded; QPOS update deferred until activation: addr=%x remaining=%s",
 				addr[:8], remaining.String())
 			return
@@ -7354,7 +7297,9 @@ func (n *Node) syncValidatorSetAfterUnstake(addr types.Address) {
 		qpos.AddStakingValidator(addr, remaining)
 	}
 	if n.validatorManager != nil && n.validatorManager.IsValidator(addr) {
-		if err := n.validatorManager.UpdateStake(addr, addr, remaining); err != nil {
+		// Chain-derived stake sync (no off-chain 50%/cooldown policy limits):
+		// ValidatorManager must mirror the staking ledger on partial unstake.
+		if err := n.validatorManager.SyncStakeFromChain(addr, remaining); err != nil {
 			nodeLog.Warn("Failed to update validator stake after partial unstake: addr=%x, err=%v", addr[:8], err)
 		}
 	}
@@ -7416,7 +7361,12 @@ func (n *Node) syncQPOSValidatorsFromStaking() {
 						addr[:8], info.ActivationEpoch)
 					continue
 				}
-				if info.Active && info.ActivationEpoch > 0 {
+				if info.PermanentlySlashed || info.PendingDeactivation || !info.Active {
+					nodeLog.Warn("Skipping inactive/slashed validator while hydrating QPOS: addr=%x active=%v slashed=%v pendingDeactivation=%v",
+						addr[:8], info.Active, info.PermanentlySlashed, info.PendingDeactivation)
+					continue
+				}
+				if info.ActivationEpoch > 0 {
 					queueAddrs = append(queueAddrs, addr)
 					queueEpochs[addr] = info.ActivationEpoch
 					continue
@@ -7447,6 +7397,15 @@ func (n *Node) syncQPOSValidatorsFromStaking() {
 			if minStake.Sign() > 0 && validators[addr].Cmp(minStake) < 0 {
 				nodeLog.Warn("Skipping below-minimum staking validator while hydrating QPOS: addr=%x stake=%s", addr[:8], validators[addr].String())
 				continue
+			}
+			if n.validatorManager != nil {
+				if info, giErr := n.validatorManager.GetValidator(addr); giErr == nil && info != nil {
+					if !info.Active || info.PermanentlySlashed || info.PendingDeactivation {
+						nodeLog.Warn("Skipping inactive/slashed validator while hydrating QPOS: addr=%x active=%v slashed=%v pendingDeactivation=%v",
+							addr[:8], info.Active, info.PermanentlySlashed, info.PendingDeactivation)
+						continue
+					}
+				}
 			}
 			qpos.AddStakingValidator(addr, validators[addr])
 		}
@@ -8372,16 +8331,17 @@ func (n *Node) startServices() error {
 			// the live block-import path keeps the per-epoch debounced write.
 			var lastPersistEpoch uint64
 			var lastPersistAcc types.Hash
+			var lastPersistHeight uint64
 			var replayingVRF atomic.Bool
-			qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash) {
+			qpos.SetVRFPersistCallback(func(epoch uint64, acc types.Hash, height uint64) {
 				if n.blockStore == nil || replayingVRF.Load() {
 					return
 				}
-				if epoch == lastPersistEpoch && acc == lastPersistAcc {
+				if epoch == lastPersistEpoch && acc == lastPersistAcc && height == lastPersistHeight {
 					return
 				}
-				lastPersistEpoch, lastPersistAcc = epoch, acc
-				if err := n.blockStore.PutVRFAccumulator(epoch, acc); err != nil {
+				lastPersistEpoch, lastPersistAcc, lastPersistHeight = epoch, acc, height
+				if err := n.blockStore.PutVRFAccumulatorAtHeight(epoch, acc, height); err != nil {
 					nodeLog.Error("R58-VRF-PERSIST: failed to persist epoch %d accumulator: %v", epoch, err)
 				}
 			})
@@ -8406,6 +8366,11 @@ func (n *Node) startServices() error {
 			//     persisted entry is DISCARDED (fail-closed: cold-start guard
 			// R45 is safer than un-verifiable fork-local entropy).
 			persistedAccs, persistedErr := n.blockStore.LoadVRFAccumulators()
+			persistedHeights, persistedHeightsErr := n.blockStore.LoadVRFAccumulatorHeights()
+			if persistedHeightsErr != nil {
+				nodeLog.Warn("R58-VRF-PERSIST: failed to load persisted VRF accumulator heights: %v (heal gate stays closed)", persistedHeightsErr)
+				persistedHeights = nil
+			}
 			loadedFromPersisted := false // R111-VRF-FASTBOOT: set when the checkpoint is proven fresh
 			if persistedErr != nil {
 				nodeLog.Warn("R58-VRF-PERSIST: failed to load persisted VRF accumulators: %v (R52 replay will rebuild)", persistedErr)
@@ -8458,16 +8423,12 @@ func (n *Node) startServices() error {
 							// re-persisting them verbatim is pure waste; the
 							// in-memory assignment is all this path needs.
 							replayingVRF.Store(true)
-							for e, acc := range persistedAccs {
-								if e <= tipEpoch {
-									qpos.SetEpochVRFAccumulator(e, acc)
-								}
-							}
+							restored := restoreFastbootVRFAccumulators(qpos, persistedAccs, persistedHeights, tipEpoch, continuousTip)
 							replayingVRF.Store(false)
 							if cleared := qpos.ClearColdStartEpochs(); cleared > 0 {
 								nodeLog.Info("FIX: cleared %d stale QPOS cold-start epoch flags after R52 rebuild (chain tip=%d)", cleared, continuousTip)
 							}
-							nodeLog.Info("R111-VRF-FASTBOOT: restored %d epoch accumulator(s) from persisted checkpoint (tip=%d epoch=%d) — skipped %d-block replay", len(persistedAccs), continuousTip, tipEpoch, continuousTip)
+							nodeLog.Info("R111-VRF-FASTBOOT: restored %d epoch accumulator(s) from persisted checkpoint (tip=%d epoch=%d) — skipped %d-block replay", restored, continuousTip, tipEpoch, continuousTip)
 							loadedFromPersisted = true
 						}
 					}
@@ -8482,6 +8443,7 @@ func (n *Node) startServices() error {
 					// so the map ends up holding the last on-chain value per epoch —
 					// exactly what the per-block callback used to write.
 					replayAccs := make(map[uint64]types.Hash)
+					replayHeights := make(map[uint64]uint64)
 					replayingVRF.Store(true)
 					for h := uint64(1); h <= continuousTip; h++ {
 						blk, err := n.blockStore.GetBlockByHeight(h)
@@ -8492,8 +8454,9 @@ func (n *Node) startServices() error {
 						// R54-ACC (2026-08-07): Rebuild the per-epoch accumulator from
 						// the ON-CHAIN header value (deterministic across nodes), not
 						// by re-XOR-ing VRF outputs (path-asymmetric → fork).
-						qpos.SetEpochVRFAccumulator(blk.Header.Epoch, blk.Header.VRFAccumulator)
+						qpos.SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
 						replayAccs[blk.Header.Epoch] = blk.Header.VRFAccumulator
+						replayHeights[blk.Header.Epoch] = blk.Header.Height
 						if blk.Header.Epoch >= lastEpoch {
 							lastEpoch = blk.Header.Epoch
 							lastAcc = blk.Header.VRFAccumulator
@@ -8501,7 +8464,7 @@ func (n *Node) startServices() error {
 						count++
 					}
 					replayingVRF.Store(false)
-					if err := n.blockStore.PutVRFAccumulatorsBatch(replayAccs); err != nil {
+					if err := n.blockStore.PutVRFAccumulatorsBatchAtHeight(replayAccs, replayHeights); err != nil {
 						nodeLog.Error("R108-VRF-REPLAY-BATCH: failed to persist %d replayed epoch accumulator(s): %v", len(replayAccs), err)
 					}
 					nodeLog.Info("R52 FIX: Rebuilt VRF accumulator from %d canonical blocks (height 1..%d, lastOnChainEpoch=%d)", count, continuousTip, lastEpoch)
@@ -10432,7 +10395,7 @@ func (n *Node) blockInsertLoop() {
 						// asymmetry between those paths diverged the accumulator →
 						// different proposer → chain fork. The header value is
 						// identical on every node, so this converges deterministically.
-						n.blockProducer.QPOS().SetEpochVRFAccumulator(blk.Header.Epoch, blk.Header.VRFAccumulator)
+						n.blockProducer.QPOS().SetEpochVRFAccumulatorAtHeight(blk.Header.Epoch, blk.Header.VRFAccumulator, blk.Header.Height)
 						if blk.Header.RANDAOReveal != (types.Hash{}) {
 							if blk.Header.Slot%consensus.SlotsPerEpoch == 0 {
 								n.blockProducer.QPOS().SetEpochBlockRoot(blk.Header.Epoch, blockHash)
@@ -10997,7 +10960,7 @@ func (n *Node) broadcastCheckpointSignature(height uint64, blockHash, stateRoot 
 		Height:    height,
 		BlockHash: blockHash,
 		StateRoot: stateRoot,
-		Timestamp: time.Now().Unix(),
+		Timestamp: int64(height),
 		Epoch:     height / n.checkpointManager.Config().CheckpointInterval,
 	}
 
