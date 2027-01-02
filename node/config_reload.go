@@ -216,13 +216,15 @@ func (n *Node) reloadRPCRateLimits(old, newCfg *Config) {
 	// Carry the resolved list across (falling back to the previous config if
 	// the new list is malformed).
 	rlCfg := buildRateLimitConfig(newCfg)
-	if proxies, pErr := resolveRPCTrustedProxies(newCfg.RPCTrustedProxies, os.Getenv(rpcTrustedProxiesEnv)); pErr == nil {
-		rlCfg.TrustedProxies = proxies
-	} else {
-		nodeLog.Warn("Hot-reload: invalid rpcTrustedProxies (%v) — keeping previous trusted-proxy list", pErr)
-		if oldProxies, oErr := resolveRPCTrustedProxies(old.RPCTrustedProxies, os.Getenv(rpcTrustedProxiesEnv)); oErr == nil {
-			rlCfg.TrustedProxies = oldProxies
-		}
+	// Trusted-proxy policy is shared by the RPC server, AuthManager and rate
+	// limiter. Changing it only in the limiter during hot reload would make
+	// the three components disagree, so pin it to the startup policy; proxy
+	// list edits take effect after restart (warnRestartRequired flags them).
+	if oldProxies, oErr := resolveRPCTrustedProxies(old.RPCTrustedProxies, os.Getenv(rpcTrustedProxiesEnv)); oErr == nil {
+		rlCfg.TrustedProxies = oldProxies
+	}
+	if !equalStringSlices(old.RPCTrustedProxies, newCfg.RPCTrustedProxies) {
+		nodeLog.Warn("Hot-reload: rpcTrustedProxies changed — keeping startup trusted-proxy policy until restart")
 	}
 	rl.UpdateConfig(rlCfg)
 	nodeLog.Info("Hot-reload: RPC rate limits updated (requestsPerSecond=%d, perIpRequestsPerSecond=%d, burst=%d, violationsBeforeBan=%d, banDuration=%ds, exemptIPs=%v, maxConcurrentRequests=%d, requestTimeout=%ds)",

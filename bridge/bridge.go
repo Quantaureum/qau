@@ -2549,6 +2549,10 @@ func (q *QuantumBridge) submitMessageWithLane(ctx context.Context, msg *BridgeMe
 			// failures to burn nonces could only burn their own).
 			delete(q.messagesBySourceChain[msg.SourceChain], msg.ID)
 			delete(q.messagesByTargetChain[msg.TargetChain], msg.ID)
+			delete(q.messages, msg.ID)
+			if m := q.messagesByStatus[MessageStatusPending]; m != nil {
+				delete(m, msg.ID)
+			}
 			// Note: not deleting from q.messages — q.messages is keyed
 			// differently (status-keyed via map[status]map[id]) and is
 			// serialized through q.SetMessageStatus / q.AddMessage

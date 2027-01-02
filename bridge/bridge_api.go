@@ -224,7 +224,10 @@ func isSafeBridgeProxyEntry(entry string) bool {
 			return false
 		}
 		ones, bits := network.Mask.Size()
-		return ones > 0 && bits > 0
+		if bits == 32 {
+			return ones >= 8
+		}
+		return ones >= 48
 	}
 	return net.ParseIP(entry) != nil
 }
@@ -239,7 +242,7 @@ func isTrustedBridgeProxy(ipStr string, proxies []string) bool {
 			}
 			continue
 		}
-		if proxy == ipStr {
+		if proxyIP := net.ParseIP(proxy); proxyIP != nil && ip != nil && proxyIP.Equal(ip) {
 			return true
 		}
 	}
@@ -286,22 +289,21 @@ func (api *BridgeAPI) clientIP(r *http.Request) string {
 		remoteAddr = stripPort(remoteAddr)
 	}
 
+	// Direct exposure (no allowlist, TrustProxy off): ignore forwarding
+	// headers. With an allowlist, only a listed direct peer may forward.
+	// Legacy TrustProxy=true without allowlist is retained for compatibility
+	// but still parses the chain right-to-left.
 	if len(proxies) == 0 && !trustProxy {
 		if xff != "" {
 			api.warnXFFIgnored(remoteAddr)
 		}
-		return remoteAddr
+		return normalizeBridgeClientIP(remoteAddr)
 	}
-	// With an allowlist, only a direct connection from a listed proxy may
-	// supply forwarding headers. Without an allowlist (legacy TrustProxy),
-	// all peers are treated as proxies but the chain is still parsed from
-	// the right so a client cannot choose its own identity by prepending
-	// entries.
 	if len(proxies) > 0 && !isTrustedBridgeProxy(remoteAddr, proxies) {
 		if xff != "" {
 			api.warnXFFIgnored(remoteAddr)
 		}
-		return remoteAddr
+		return normalizeBridgeClientIP(remoteAddr)
 	}
 	entries := forwardedForEntries(r.Header)
 	for i := len(entries) - 1; i >= 0; i-- {
@@ -309,12 +311,24 @@ func (api *BridgeAPI) clientIP(r *http.Request) string {
 		if len(proxies) > 0 && isTrustedBridgeProxy(entry, proxies) {
 			continue
 		}
-		return entry
+		return normalizeBridgeClientIP(entry)
 	}
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xri) != nil {
-		return xri
+		return normalizeBridgeClientIP(xri)
 	}
-	return remoteAddr
+	return normalizeBridgeClientIP(remoteAddr)
+}
+
+// normalizeBridgeClientIP validates an IP and aggregates IPv6 peers by /64.
+func normalizeBridgeClientIP(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return raw
+	}
+	if v6 := ip.To16(); v6 != nil && ip.To4() == nil {
+		return v6.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip.String()
 }
 
 // warnXFFIgnored emits a throttled slog.Warn for a peer IP that sent an
