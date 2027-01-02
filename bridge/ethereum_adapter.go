@@ -1793,7 +1793,11 @@ func (e *ExternalChainAdapter) getBridgeMessagesAtHeight(height uint64) ([]*Brid
 // parseBridgeLog parses a single EVM log entry into a fully-populated BridgeMessage.
 // Verifies quantum signature embedded in the log data (topics or data field).
 func (e *ExternalChainAdapter) parseBridgeLog(logEntry map[string]any, height uint64) (*BridgeMessage, error) {
-	if addr, ok := logEntry["address"].(string); ok && strings.TrimSpace(e.bridgeContractAddress) != "" &&
+	addr, ok := logEntry["address"].(string)
+	if !ok || strings.TrimSpace(addr) == "" {
+		return nil, fmt.Errorf("log missing address field")
+	}
+	if strings.TrimSpace(e.bridgeContractAddress) != "" &&
 		!strings.EqualFold(strings.TrimSpace(addr), strings.TrimSpace(e.bridgeContractAddress)) {
 		return nil, fmt.Errorf("log address %s does not match bridge contract", addr)
 	}

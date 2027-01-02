@@ -694,20 +694,35 @@ func getClientIP(r *http.Request) string {
 		// (appended by the trusted proxy) — the FIRST entry is client-
 		// controlled and can be forged to bypass per-IP rate limiting.
 		if xri := r.Header.Get("X-Real-IP"); xri != "" {
-			return strings.TrimSpace(xri)
+			if v := normalizeRateLimitIP(strings.TrimSpace(xri)); v != "" {
+				return v
+			}
 		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
-			// Take the LAST non-empty entry (added by the trusted proxy)
+			// Take the LAST non-empty valid entry (added by the trusted proxy)
 			for i := len(parts) - 1; i >= 0; i-- {
-				ip := strings.TrimSpace(parts[i])
-				if ip != "" {
-					return ip
+				if v := normalizeRateLimitIP(strings.TrimSpace(parts[i])); v != "" {
+					return v
 				}
 			}
 		}
 	}
-	return host
+	return normalizeRateLimitIP(host)
+}
+
+// normalizeRateLimitIP validates an address and aggregates IPv6 clients by
+// their /64 prefix so one subscriber cannot rotate through 2^64 addresses.
+func normalizeRateLimitIP(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return ""
+	}
+	if v6 := ip.To16(); v6 != nil && ip.To4() == nil {
+		masked := v6.Mask(net.CIDRMask(64, 128))
+		return masked.String() + "/64"
+	}
+	return ip.String()
 }
 
 // isLocalhost reports whether the host is a loopback address.
