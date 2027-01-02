@@ -121,7 +121,7 @@ func (api *AccessListAPI) CreateAccessListWithContext(requestCtx context.Context
 	result := interpreter.Execute(ctx, stateDB)
 	close(doneCh)
 	if execCtx.Err() != nil {
-		return nil, fmt.Errorf("eth_createAccessList timed out or cancelled: %w", execCtx.Err())
+		return nil, fmt.Errorf("eth_createAccessList timed out or canceled: %w", execCtx.Err())
 	}
 	if accessTracer.overflow {
 		return nil, fmt.Errorf("eth_createAccessList access list exceeds limits")
