@@ -26,6 +26,7 @@ import (
 	"github.com/quantaureum/qau/encoding"
 	logging "github.com/quantaureum/qau/log"
 	"github.com/quantaureum/qau/params"
+	"github.com/quantaureum/qau/qvm"
 	"github.com/quantaureum/qau/types"
 	"golang.org/x/crypto/sha3"
 )
@@ -2431,6 +2432,14 @@ func (v *BlockValidator) validateTransactions(block *encoding.Block) error {
 		// the self-dealing vector identified by the audit.
 		if err := tx.Validate(); err != nil {
 			return err
+		}
+
+		// R1-D-01/R2-C-08: EVM contract deployment is disabled. The txpool
+		// rejects it at admission, but a proposer could still mine a block
+		// containing EVM initcode directly, so consensus validation must
+		// enforce the same fail-closed rule for every creation transaction.
+		if (tx.Type == encoding.TxTypeCreate || (tx.Type == encoding.TxTypeDynamicFee && tx.To == nil)) && qvm.IsEVMBytecode(tx.Data) {
+			return fmt.Errorf("block tx %d: EVM contract deployment is disabled; deploy QASM bytecode instead", i)
 		}
 
 		// H-03: epoch-gated per-transaction ChainID equality. This runs even

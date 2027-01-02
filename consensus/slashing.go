@@ -19,9 +19,29 @@ import (
 
 	logging "github.com/quantaureum/qau/log"
 
+	"github.com/quantaureum/qau/crypto"
 	"github.com/quantaureum/qau/qaudb/db"
 	"github.com/quantaureum/qau/types"
 )
+
+// slashingEvidenceV2ActivationEpoch gates the session-key-aware and
+// cross-slot slashing evidence rules. Zero keeps the legacy verification
+// behavior for historical replay and existing test networks.
+var slashingEvidenceV2ActivationEpoch atomic.Uint64
+
+// SetSlashingEvidenceV2ActivationEpoch sets the first epoch whose votes are
+// verified with the v2 slashing evidence rules. Must be identical on every
+// node of a network.
+func SetSlashingEvidenceV2ActivationEpoch(epoch uint64) {
+	slashingEvidenceV2ActivationEpoch.Store(epoch)
+}
+
+// SlashingEvidenceV2Active reports whether the v2 slashing evidence rules
+// apply to a vote signed in the given epoch.
+func SlashingEvidenceV2Active(epoch uint64) bool {
+	n := slashingEvidenceV2ActivationEpoch.Load()
+	return n > 0 && epoch >= n
+}
 
 // slashingLogger is the package logger for slashing-related events.
 //
@@ -976,6 +996,44 @@ func (sm *SlashingManager) RecordVote(vote *Vote) (*SlashingEvidence, error) {
 	return nil, nil
 }
 
+// voteSigningEpoch derives the epoch at which a vote was signed.
+func voteSigningEpoch(v *Vote) uint64 {
+	if v == nil {
+		return 0
+	}
+	if v.Type == VoteTypeAttestation && v.TargetEpoch > 0 {
+		return v.TargetEpoch
+	}
+	return SlotToEpoch(v.Height)
+}
+
+// resolveVotePublicKey returns the effective signing public key for a vote.
+// Before the v2 activation epoch it verifies against the base identity key
+// exactly as the legacy rules require; from the activation epoch it honours
+// on-chain session-key rotation and revocation.
+func (sm *SlashingManager) resolveVotePublicKey(v *Vote) (*crypto.PublicKey, error) {
+	if v == nil {
+		return nil, ErrSlashingEvidenceInvalid
+	}
+	if sm.qpos != nil && SlashingEvidenceV2Active(voteSigningEpoch(v)) {
+		epoch := voteSigningEpoch(v)
+		if sm.qpos.IsValidatorRevokedAtEpoch(v.ValidatorAddr, epoch) {
+			return nil, ErrSlashingEvidenceInvalid
+		}
+		if sessionPK, ok := sm.qpos.EffectiveSessionPubKey(v.ValidatorAddr, epoch); ok {
+			pk, err := crypto.PublicKeyFromBytes(sessionPK)
+			if err != nil {
+				return nil, ErrSlashingEvidenceInvalid
+			}
+			return pk, nil
+		}
+	}
+	if sm.validatorMgr == nil {
+		return nil, fmt.Errorf("validator manager not configured")
+	}
+	return sm.validatorMgr.GetPublicKey(v.ValidatorAddr)
+}
+
 // VerifyDoubleSigningEvidence verifies that double signing evidence is valid
 func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidence) error {
 	if evidence == nil || evidence.Reason != SlashingReasonDoubleSigning {
@@ -1044,16 +1102,18 @@ func (sm *SlashingManager) VerifyDoubleSigningEvidence(evidence *SlashingEvidenc
 
 	// Get validator's public key
 	// R48-CS-05 FIX: Check validatorMgr is non-nil before using it.
-	if sm.validatorMgr == nil {
-		return fmt.Errorf("validator manager not configured")
-	}
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
+		if sm.validatorMgr == nil {
+			return fmt.Errorf("validator manager not configured")
+		}
 		return err
 	}
-
-	// Verify both signatures
 	if !vote1.Verify(pubKey) {
+		return ErrSlashingEvidenceInvalid
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
 	if !vote2.Verify(pubKey) {
@@ -2566,13 +2626,15 @@ func (sm *SlashingManager) VerifySurroundVoteEvidence(evidence *SlashingEvidence
 		return ErrSlashingEvidenceInvalid
 	}
 
-	// Get validator's public key and verify signatures
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
 		return err
 	}
-
 	if !vote1.Verify(pubKey) {
+		return ErrInvalidVoteSignature
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
 		return ErrInvalidVoteSignature
 	}
 	if !vote2.Verify(pubKey) {
@@ -2661,7 +2723,10 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
-	if vote1.Height != vote2.Height {
+	v2Active := vote1.Type == VoteTypeAttestation &&
+		SlashingEvidenceV2Active(voteSigningEpoch(vote1)) &&
+		SlashingEvidenceV2Active(voteSigningEpoch(vote2))
+	if !v2Active && vote1.Height != vote2.Height {
 		return ErrSlashingEvidenceInvalid
 	}
 
@@ -2699,16 +2764,29 @@ func (sm *SlashingManager) VerifyDoubleVoteEvidence(evidence *SlashingEvidence) 
 		return ErrSlashingEvidenceInvalid
 	}
 
-	if vote1.BlockHash == vote2.BlockHash {
+	if v2Active {
+		sameSlotConflict := vote1.Height == vote2.Height && vote1.BlockHash != vote2.BlockHash
+		sourceConflict := vote1.SourceEpoch == vote2.SourceEpoch && vote1.SourceRoot != vote2.SourceRoot
+		targetConflict := vote1.TargetEpoch == vote2.TargetEpoch && vote1.TargetRoot != vote2.TargetRoot
+		if !sameSlotConflict && !sourceConflict && !targetConflict {
+			return ErrSlashingEvidenceInvalid
+		}
+	} else if vote1.BlockHash == vote2.BlockHash {
 		return ErrSlashingEvidenceInvalid
 	}
 
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote1.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote1)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}
-
-	if !vote1.Verify(pubKey) || !vote2.Verify(pubKey) {
+	if !vote1.Verify(pubKey) {
+		return ErrSlashingEvidenceInvalid
+	}
+	pubKey, err = sm.resolveVotePublicKey(vote2)
+	if err != nil {
+		return ErrSlashingEvidenceInvalid
+	}
+	if !vote2.Verify(pubKey) {
 		return ErrSlashingEvidenceInvalid
 	}
 
@@ -2745,7 +2823,7 @@ func (sm *SlashingManager) VerifyInvalidVRFEvidence(evidence *SlashingEvidence) 
 	// Verify*Evidence functions. Without this, an attacker can forge
 	// SlashingReasonInvalidVRF evidence with a fabricated Vote1 signature
 	// to slash an innocent validator.
-	pubKey, err := sm.validatorMgr.GetPublicKey(vote.ValidatorAddr)
+	pubKey, err := sm.resolveVotePublicKey(vote)
 	if err != nil {
 		return ErrSlashingEvidenceInvalid
 	}

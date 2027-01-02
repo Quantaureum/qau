@@ -235,6 +235,11 @@ type Config struct {
 	// network — a divergent value changes the accepted block set at the
 	// activation epoch and forks the chain. See consensus_hardening.go.
 	ConsensusHardeningActivationEpoch uint64 `json:"consensusHardeningActivationEpoch,omitempty"`
+	// SlashingEvidenceV2ActivationEpoch is the first epoch at which slashing
+	// evidence verification honours rotated session keys and cross-slot
+	// attestation conflicts. Zero uses the compiled-in mainnet default;
+	// non-mainnet networks default to legacy verification.
+	SlashingEvidenceV2ActivationEpoch uint64 `json:"slashingEvidenceV2ActivationEpoch,omitempty"`
 	// R123-GHSA-x52v: first epoch at which QTD seal signatures bind the sealer
 	// list into the signed message. 0 / unset = bound from epoch 0
 	// (fail-closed). MUST be identical on every node of the network — seal

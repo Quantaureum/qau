@@ -1223,6 +1223,9 @@ func (e *TxExecutor) executeContractCreate(tx *encoding.Transaction, state State
 	if len(tx.Data) == 0 {
 		return 0, errors.New("contract creation requires init code")
 	}
+	if qvm.IsEVMBytecode(tx.Data) {
+		return 0, errors.New("EVM contract deployment is disabled; deploy QASM bytecode instead")
+	}
 
 	// Convert types.Address to qvm.Address
 	var caller qvm.Address

@@ -199,15 +199,36 @@ func (v *QPOSElectionVerifier) VerifyProposerWithHeal(proposer types.Address, sl
 	return v.verifyProposer(proposer, slot, epoch, allowHeal)
 }
 
-// LocalAccumulatorMatchesHeader reports whether the local QPOS accumulator for
-// the parent's epoch equals the accumulator carried by the accepted parent
-// header. True means local schedule state is in sync with the canonical chain,
-// so a proposer mismatch must be rejected rather than healed.
+// LocalAccumulatorMatchesHeader reports whether the local QPOS accumulator is
+// consistent with the accepted parent header's accumulator. True means local
+// schedule state agrees with the canonical chain, so a proposer mismatch must
+// be rejected rather than healed.
+//
+// Run-14 audit: the stored per-epoch accumulator is the running value at the
+// newest local block of that epoch, while a header carries the value only up
+// to its own height. A parent that is not that newest block (for example the
+// head's parent, or any earlier block in the current epoch) therefore differs
+// from the local value on a fully consistent node. Comparing the two values
+// directly enabled the heal gate for those mid-epoch parents, so an unelected
+// validator could submit 8 mismatching blocks parented on one and permanently
+// unlock the epoch. The comparison is now like-for-like: values compared only
+// when the stored accumulator was recorded at or below the parent's height;
+// when it was recorded at a later height in the same epoch the difference is
+// expected drift and heal stays disabled. A stored accumulator whose
+// producing height is unknown (0, e.g. a legacy checkpoint restored without a
+// height) also keeps the heal gate closed, because drift cannot be ruled out.
 func (v *QPOSElectionVerifier) LocalAccumulatorMatchesHeader(parent *encoding.BlockHeader) bool {
 	if v == nil || v.qpos == nil || parent == nil {
 		return true
 	}
-	return v.qpos.GetEpochVRFAccumulator(parent.Epoch) == parent.VRFAccumulator
+	if v.qpos.GetEpochVRFAccumulator(parent.Epoch) == parent.VRFAccumulator {
+		return true
+	}
+	height := v.qpos.GetEpochVRFAccumulatorHeight(parent.Epoch)
+	if height == 0 {
+		return true
+	}
+	return height > parent.Height
 }
 
 func (v *QPOSElectionVerifier) verifyProposer(proposer types.Address, slot, epoch uint64, allowHeal bool) error {

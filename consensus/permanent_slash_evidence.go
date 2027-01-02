@@ -270,7 +270,15 @@ func VerifyPermanentSlashEvidence(ev *SlashingEvidence, blockTime int64, pubKeyL
 	if v1.ValidatorAddr != ev.ValidatorAddr || v2.ValidatorAddr != ev.ValidatorAddr || v1.ValidatorAddr != v2.ValidatorAddr {
 		return errPermanentSlashEvidenceInvalid
 	}
-	if v1.Height != v2.Height || v1.Round != v2.Round || v1.Type != v2.Type || v1.BlockHash == v2.BlockHash {
+	v2Slashing := SlashingEvidenceV2Active(voteSigningEpoch(v1)) && SlashingEvidenceV2Active(voteSigningEpoch(v2))
+	if ev.Reason == SlashingReasonSurroundVote && v2Slashing {
+		// Attestation votes record the attestation slot in Height; a
+		// surround pair may span different slots, so only round/type/hash
+		// are bound here and the FFG epoch relationship is checked below.
+		if v1.Round != v2.Round || v1.Type != v2.Type || v1.BlockHash == v2.BlockHash {
+			return errPermanentSlashEvidenceInvalid
+		}
+	} else if v1.Height != v2.Height || v1.Round != v2.Round || v1.Type != v2.Type || v1.BlockHash == v2.BlockHash {
 		return errPermanentSlashEvidenceInvalid
 	}
 	if ev.Reason == SlashingReasonSurroundVote {

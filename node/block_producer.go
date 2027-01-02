@@ -2220,7 +2220,7 @@ func (bp *BlockProducer) tryProduceBlock(slot uint64) {
 		// ON-CHAIN header value (deterministic, path-independent). The old
 		// XOR-based AccumulateVRFOutput was path-asymmetric and caused the
 		// proposer divergence / chain fork.
-		bp.qpos.SetEpochVRFAccumulator(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator)
+		bp.qpos.SetEpochVRFAccumulatorAtHeight(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator, newBlock.Header.Height)
 		if newBlock.Header.RANDAOReveal != (types.Hash{}) && newBlock.Header.Slot%consensus.SlotsPerEpoch == 0 {
 			bp.qpos.SetEpochBlockRoot(newBlock.Header.Epoch, newBlockHash)
 		}
@@ -4727,7 +4727,7 @@ func (bp *BlockProducer) produceBlock(slot uint64) {
 		bp.qpos.SetSlotBlockRoot(newBlock.Header.Slot, newBlockHash)
 		// R54-ACC (2026-08-07): Record VRF accumulator from the on-chain header
 		// (DevMode path; see tryProduceBlock).
-		bp.qpos.SetEpochVRFAccumulator(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator)
+		bp.qpos.SetEpochVRFAccumulatorAtHeight(newBlock.Header.Epoch, newBlock.Header.VRFAccumulator, newBlock.Header.Height)
 		if newBlock.Header.RANDAOReveal != (types.Hash{}) && newBlock.Header.Slot%consensus.SlotsPerEpoch == 0 {
 			bp.qpos.SetEpochBlockRoot(newBlock.Header.Epoch, newBlockHash)
 		}
