@@ -175,6 +175,16 @@ func (rl *rateLimiter) allow(key string) bool {
 	now := time.Now()
 	entry, exists := rl.entries[key]
 	if !exists || now.After(entry.resetAt) {
+		if !exists && len(rl.entries) >= 100000 {
+			for k, e := range rl.entries {
+				if now.After(e.resetAt) {
+					delete(rl.entries, k)
+				}
+			}
+			if len(rl.entries) >= 100000 {
+				return false
+			}
+		}
 		rl.entries[key] = &rateLimitEntry{count: 1, resetAt: now.Add(rl.window)}
 		return true
 	}
